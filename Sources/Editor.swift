@@ -49,7 +49,7 @@ final class EditorState: ObservableObject {
         guard let folder, let selected = folder.snippets.first(where: { $0.id == itemID }),
             query.isEmpty
                 || selected.matches(
-                    SearchWords(query), folder: folder.displayName, index: session.snippetIndex[selected.id])
+                    SearchWords(query).outside(folder.displayName), index: session.snippetIndex[selected.id])
         else { return nil }
         return selected
     }
@@ -57,7 +57,9 @@ final class EditorState: ObservableObject {
         guard let folder else { return [] }
         let q = SearchWords(query)
         if q.parts.isEmpty { return folder.snippets }
-        return folder.snippets.filter { $0.matches(q, folder: folder.displayName, index: session.snippetIndex[$0.id]) }
+        let needs = q.outside(folder.displayName)
+        if needs.isEmpty { return folder.snippets }
+        return folder.snippets.filter { $0.matches(needs, index: session.snippetIndex[$0.id]) }
     }
     func select(_ id: UUID?) {
         guard id != folderID else { return }
@@ -97,7 +99,7 @@ final class EditorState: ObservableObject {
             guard let idx = folder.snippets.firstIndex(where: { $0.id == id }) else { return }
             change(&folder.snippets[idx])
             if editing, !query.isEmpty,
-                !folder.snippets[idx].matches(SearchWords(query), folder: folder.displayName, index: nil)
+                !folder.snippets[idx].matches(SearchWords(query).outside(folder.displayName), index: nil)
             {
                 // Keep typing in the same item. Never switch to a different match mid-keystroke.
                 query = ""

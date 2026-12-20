@@ -87,10 +87,13 @@ final class HotKeys {
     private var handler: EventHandlerRef?
     private var registered = [String: (id: UInt32, ref: EventHotKeyRef, chord: KeyChord)]()
     private var sequence: UInt32 = 0
+    private var heldQueueKey: UInt32?
     var callback: ((String) -> Void)?
     var duringRecording: ((KeyChord) -> Void)?
     init() {
-        var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+        var spec = [kEventHotKeyPressed, kEventHotKeyReleased].map {
+            EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32($0))
+        }
         let ptr = Unmanaged.passUnretained(self).toOpaque()
         InstallEventHandler(
             GetApplicationEventTarget(),
@@ -104,12 +107,22 @@ final class HotKeys {
                 guard status == noErr, value.signature == 0x4350_5331 else { return OSStatus(eventNotHandledErr) }
                 let owner = Unmanaged<HotKeys>.fromOpaque(user).takeUnretainedValue()
                 let id = value.id
-                DispatchQueue.main.async { owner.pressed(id) }
+                let released = GetEventKind(event) == UInt32(kEventHotKeyReleased)
+                DispatchQueue.main.async { owner.handle(id, released: released) }
                 return noErr
-            }, 1, &spec, ptr, &handler)
+            }, spec.count, &spec, ptr, &handler)
     }
-    private func pressed(_ id: UInt32) {
+    private func handle(_ id: UInt32, released: Bool) {
+        if released {
+            if heldQueueKey == id { heldQueueKey = nil }
+            return
+        }
         guard let entry = registered.first(where: { $0.value.id == id }) else { return }
+        // A held global shortcut must not pour the entire queue into one field.
+        if entry.key == "nextPaste" {
+            guard heldQueueKey != id else { return }
+            heldQueueKey = id
+        }
         if let duringRecording { duringRecording(entry.value.chord) } else { callback?(entry.key) }
     }
     func isActive(_ action: String) -> Bool { registered[action] != nil }
@@ -136,6 +149,7 @@ final class HotKeys {
     func invalidate() {
         for entry in registered.values { UnregisterEventHotKey(entry.ref) }
         registered.removeAll()
+        heldQueueKey = nil
         duringRecording = nil
         if let handler { RemoveEventHandler(handler) }
         handler = nil

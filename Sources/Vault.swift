@@ -195,6 +195,7 @@ struct DeletedClip: Sendable {
 final class Library {
     private let vault: Vault
     private(set) var records: [Clip] = []
+    private var initialFolders: [Folder]?
     private var serial: Int64 = 0
     private(set) var unreadable = 0
     private(set) var unreadableFolders = false
@@ -207,19 +208,34 @@ final class Library {
         let available = Set(keys)
         for id in keys where id.hasPrefix("clip/") {
             do {
-                guard var clip = try vault.get(id, as: Clip.self), id == "clip/" + clip.id.uuidString,
+                guard let clip = try vault.get(id, as: Clip.self), id == "clip/" + clip.id.uuidString,
                     available.contains("body/" + clip.id.uuidString), clip.created < Int64.max,
                     clip.lastUse < Int64.max,
                     (0...Vault.maximumRecordBytes).contains(clip.size)
                 else { throw Issue.read }
                 serial = max(serial, clip.created, clip.lastUse)
-                clip.prepareSearch()
                 records.append(clip)
             } catch Issue.read { unreadable += 1 }
         }
+        prepareSearch()
         unreadable += keys.filter { $0.hasPrefix("body/") && !available.contains("clip/" + $0.dropFirst(5)) }.count
-        do { _ = try folders() } catch Issue.read { unreadableFolders = true }
+        do { initialFolders = try folders() } catch Issue.read { unreadableFolders = true }
         if unreadable > 0 || unreadableFolders { try enterRecovery() }
+    }
+
+    // The connection stays on its owner queue. Only the CPU work on independent values is parallel.
+    private func prepareSearch() {
+        guard records.count > 100,
+            records.reduce(0, { $0 + $1.title.utf8.count + ($1.recognized?.utf8.count ?? 0) }) > mebibyte
+        else {
+            for i in records.indices { records[i].prepareSearch() }
+            return
+        }
+        records = SearchWords.bulkIndex(records) { value in
+            var result = value
+            result.prepareSearch()
+            return result
+        }
     }
 
     private func enterRecovery() throws {
@@ -247,11 +263,27 @@ final class Library {
         if unreadableFolders { return [] }
         return try vault.get("folders", as: [Folder].self) ?? []
     }
-    func saveFolders(_ folders: [Folder]) throws { try vault.put(folders, at: "folders") }
+    // Opening the library already authenticated and decoded this snapshot to check recovery.
+    // Hand it to the first session once. Backups and later reads always go back to the vault.
+    func takeInitialFolders() throws -> [Folder] {
+        defer { initialFolders = nil }
+        return try initialFolders ?? folders()
+    }
+    func saveFolders(_ folders: [Folder]) throws {
+        initialFolders = nil
+        try vault.put(folders, at: "folders")
+    }
     func payload(_ id: UUID) throws -> Payload {
-        guard let row = records.first(where: { $0.id == id }) else { throw Issue.missing }
+        guard let index = records.firstIndex(where: { $0.id == id }) else { throw Issue.missing }
+        return try payload(at: index)
+    }
+    // A batch resolves all positions once on the same serial queue. Never retain a position across writes.
+    func payload(at index: Int) throws -> Payload {
+        guard records.indices.contains(index) else { throw Issue.missing }
+        let row = records[index]
         do {
-            guard let value = try vault.get("body/" + id.uuidString, as: Payload.self), value.fingerprint == row.digest
+            guard let value = try vault.get("body/" + row.id.uuidString, as: Payload.self),
+                value.fingerprint == row.digest
             else { throw Issue.read }
             return value
         } catch Issue.read {
@@ -302,17 +334,32 @@ final class Library {
             clip.scannedImages = nil
         }
         if let thumbnail, !body.concealed, prefs.thumbnails { clip.thumbnail = thumbnail }
-        let key = "body/" + clip.id.uuidString
-        let encrypted = try vault.seal(body, id: key)
-        clip.size = encrypted.count
         clip.prepareSearch()
-        try commit(clip, prefs: prefs, body: encrypted)
+        // The digest omits the source and sorts flavors. Only reuse a verified, identical body.
+        // Keep the extra decode bounded, even when the per-item limit is much higher.
+        if let prior = previous, prior.source == body.source, (mebibyte...16 * mebibyte).contains(body.byteCount),
+            try payload(prior.id) == body
+        {
+            try commit(clip, prefs: prefs)
+        } else {
+            let key = "body/" + clip.id.uuidString
+            let encrypted = try vault.seal(body, id: key)
+            clip.size = encrypted.count
+            try commit(clip, prefs: prefs, body: encrypted)
+        }
         return clip.id
     }
 
     func touch(_ id: UUID, prefs: Preferences) throws {
         guard var clip = records.first(where: { $0.id == id }) else { throw Issue.missing }
         clip.lastUse = next()
+        try commit(clip, prefs: prefs)
+    }
+    func setPinned(_ pinned: Bool, captureID: UUID, prefs: Preferences) throws {
+        guard var clip = records.first(where: { $0.captureID == captureID }) else { throw Issue.changed }
+        guard !clip.hidden, !pinned || !prefs.excludes(clip.source) else { throw Issue.privacy }
+        guard pinned != clip.isPinned else { return }
+        clip.pinnedAt = pinned ? Date() : nil
         try commit(clip, prefs: prefs)
     }
     func recognize(_ id: UUID, text: String, prefs: Preferences, revision: Data? = nil) throws {
@@ -368,12 +415,15 @@ final class Library {
         try vault.transaction { try erase(id) }
         records.removeAll { $0.id == id }
     }
-    func deleteCopies(_ captures: Set<UUID>) throws {
-        let ids = Set(records.filter { captures.contains($0.captureID) }.map(\.id))
+    func deleteCopies(_ captures: Set<UUID>, includingPinned: Bool = false) throws {
+        // A scheduled retry may refer to a copy pinned after the failed transaction.
+        let ids = Set(records.filter { (includingPinned || !$0.isPinned) && captures.contains($0.captureID) }.map(\.id))
         guard !ids.isEmpty else { return }
+        if ids.count == records.count { return try clear() }
         try vault.transaction { for id in ids { try erase(id) } }
         records.removeAll { ids.contains($0.id) }
     }
+    var unpinnedCaptures: Set<UUID> { Set(records.lazy.filter { !$0.isPinned }.map(\.captureID)) }
     func clear() throws {
         try vault.transaction { try vault.clearHistory() }
         records = []
@@ -392,19 +442,31 @@ final class Library {
             }
         }
         next.sort { prefs.sort == .created ? $0.created > $1.created : $0.lastUse > $1.lastUse }
-        var total = 0
+        // Reserve count and bytes before trimming, without reordering the macro history.
+        let pinned = next.filter(\.isPinned)
+        var slots = prefs.maxItems - pinned.count
+        var available = prefs.maxSize * mebibyte - pinned.reduce(0) { $0 + $1.footprint }
+        guard slots >= 0, available >= 0 else { throw Issue.pinnedLimit }
         var removed = [UUID]()
         var retained = [Clip]()
         for clip in next {
-            let fits = retained.count < prefs.maxItems && total + clip.footprint <= prefs.maxSize * mebibyte
-            if !fits || (prefs.protect && clip.hidden) {
+            if clip.isPinned {
+                retained.append(clip)
+                continue
+            }
+            let bytes = clip.footprint
+            if slots == 0 || bytes > available || (prefs.protect && clip.hidden) {
                 removed.append(clip.id)
             } else {
-                total += clip.footprint
+                slots -= 1
+                available -= bytes
                 retained.append(clip)
             }
         }
-        if let updated, removed.contains(updated.id) { throw Issue.size(updated.footprint, prefs.maxSize * mebibyte) }
+        if let updated, removed.contains(updated.id) {
+            if !pinned.isEmpty && updated.footprint <= prefs.maxSize * mebibyte { throw Issue.pinnedLimit }
+            throw Issue.size(updated.footprint, prefs.maxSize * mebibyte)
+        }
         if updated != nil || !removed.isEmpty {
             try vault.transaction {
                 if let clip = updated {

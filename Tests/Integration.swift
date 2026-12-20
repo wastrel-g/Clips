@@ -310,6 +310,7 @@ func checkTimers() throws {
     state.prefs.ocr = false
     var writer = BoardMonitor(board)
     state.startTimers()
+    try expect(state.pollerActive, "watcher starts when capture is allowed")
     var slowest = TimeInterval(0)
     for i in 1...12 {
         let start = Date()
@@ -325,15 +326,33 @@ func checkTimers() throws {
     try expect(state.history.count == 12, "distinct changes kept by real timer")
     print("Timer saw 12 of 12 sequential copies, longest observed delay \(Int(slowest * 1000)) ms")
     state.pause(seconds: 0.12)
+    try expect(!state.pollerActive, "a timed pause stops the fast polling timer")
+    state.startTimers()
+    try expect(!state.pollerActive, "starting timers twice cannot bypass a pause")
     try writer.write(Payload(text: "skip this"), to: board)
     RunLoop.main.run(until: Date().addingTimeInterval(0.38))
     try expect(
-        state.prefs.pausedUntil == nil && state.history.count == 12,
+        state.prefs.pausedUntil == nil && state.history.count == 12 && state.pollerActive,
         "temporary pause expires without recording paused content")
     try writer.write(Payload(text: "resumed"), to: board)
     RunLoop.main.run(until: Date().addingTimeInterval(0.30))
     try expect(state.history.first?.title == "resumed", "timed resume enables next copy")
+    state.suspend(Notification(name: NSWorkspace.screensDidSleepNotification))
+    state.suspend(Notification(name: NSWorkspace.sessionDidResignActiveNotification))
+    try writer.write(Payload(text: "asleep"), to: board)
+    state.resume(Notification(name: NSWorkspace.screensDidWakeNotification))
+    try expect(!state.pollerActive, "screen wake alone cannot override session lock")
+    state.resume(Notification(name: NSWorkspace.sessionDidBecomeActiveNotification))
+    try expect(state.pollerActive && state.monitor.count == board.changeCount, "wake resets board before polling")
+    state.togglePause()
+    try writer.write(Payload(text: "manual pause"), to: board)
+    try expect(!state.pollerActive, "indefinite pause stops polling")
+    state.togglePause()
+    state.poll(force: true)
+    try drain(state)
+    try expect(state.pollerActive && state.history.count == 13, "no paused or locked copies on manual resume")
     try state.finish()
+    try expect(!state.pollerActive, "finish invalidates polling")
     let name = "dev.wstrl.Clips.tests." + UUID().uuidString
     let prefs = try unwrap(UserDefaults(suiteName: name))
     defer { prefs.removePersistentDomain(forName: name) }

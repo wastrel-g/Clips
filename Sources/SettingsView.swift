@@ -247,27 +247,27 @@ struct SettingsView: View {
                 value: Binding(
                     get: { draftCount ?? session.prefs.maxItems },
                     set: { n in
-                        let value = min(1000, max(1, n))
+                        let value = min(1000, max(1, session.pinnedCount, n))
                         if value < session.history.count {
                             draftCount = value
                             confirmTrim = true
                         } else {
                             session.prefs.maxItems = value
                         }
-                    }), limits: 1...1000)
+                    }), limits: max(1, session.pinnedCount)...1000)
             Quantity(
                 label: localized("Общий размер истории", "History size"),
                 value: Binding(
                     get: { draftBytes ?? session.prefs.maxSize },
                     set: { n in
-                        let value = min(4096, max(8, n))
+                        let value = min(4096, max(minimumHistorySize, n))
                         if value * mebibyte < session.storageBytes {
                             draftBytes = value
                             confirmTrim = true
                         } else {
                             session.prefs.maxSize = value
                         }
-                    }), limits: 8...4096, unit: localized("МиБ", "MiB"))
+                    }), limits: minimumHistorySize...4096, unit: localized("МиБ", "MiB"))
             Quantity(
                 label: localized("Одна запись", "Per item"), value: $session.prefs.itemSize,
                 limits: 1...min(128, session.prefs.maxSize), unit: localized("МиБ", "MiB"))
@@ -286,7 +286,7 @@ struct SettingsView: View {
         }
         Section {
             Toggle(localized("Очищать при выходе из Clips", "Clear on quit"), isOn: $session.prefs.clearOnQuit)
-            Picker(localized("Очищать всю историю", "Clear all history"), selection: $session.prefs.clearEvery) {
+            Picker(localized("Очистка истории", "Clear history"), selection: $session.prefs.clearEvery) {
                 Text(localized("Вручную", "Manually")).tag(0)
                 Text(localized("Каждые 5 минут", "Every 5 minutes")).tag(300)
                 Text(localized("Каждые 30 минут", "Every 30 minutes")).tag(1800)
@@ -313,11 +313,13 @@ struct SettingsView: View {
         } footer: {
             note(
                 localized(
-                    "Лимит записи учитывает сумму форматов. Общий размер включает шифрование, заголовки и миниатюры. Очистка оставляет шаблоны и текущий буфер.",
-                    "Per item counts all formats. Total size includes encryption, titles and previews. Clearing history keeps snippets and the clipboard."
+                    "Лимит записи учитывает все форматы. Общий размер включает шифрование, заголовки и миниатюры. Закреплённые записи входят в оба лимита истории и остаются при автоматической очистке. Шаблоны и буфер сохраняются.",
+                    "Per item counts all formats. Total size includes encryption, titles and previews. Pinned items count toward both history limits and survive automatic cleanup. Clearing history keeps snippets and the clipboard."
                 ))
         }
     }
+
+    private var minimumHistorySize: Int { min(4096, max(8, (session.pinnedBytes + mebibyte - 1) / mebibyte)) }
 
     @ViewBuilder private var menu: some View {
         Section(localized("Обычное меню", "Standard menu")) {

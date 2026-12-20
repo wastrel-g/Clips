@@ -21,7 +21,7 @@ enum Issue: LocalizedError {
     case importFile, importOpen, conflict, unavailableFile
     case incomplete(Int, Int)
     case size(Int, Int)
-    case busy, recovery
+    case busy, recovery, pinnedLimit, queueTarget
     case xml(String)
     case storage, key, read, write, noText, noSelection, changed, tooLarge, format, duplicate, expression, permission,
         missing, target, tooBusy, shortcut, privacy, invalidUpdate
@@ -29,6 +29,14 @@ enum Issue: LocalizedError {
         switch self {
         case .conflict: return localized("Оставьте одну клавишу действия", "Hold only one action key")
         case .busy: return localized("Дождитесь завершения выбора", "Finishing the previous selection")
+        case .pinnedLimit:
+            return localized(
+                "Закреплённым записям нужно место. Увеличьте лимит истории или открепите запись",
+                "Pinned items need more room. Increase the history limits or unpin an item.")
+        case .queueTarget:
+            return localized(
+                "Приложение сменилось. Вернитесь в прежнее окно или выберите «Продолжить здесь» в Clips",
+                "The app changed. Return to the original app or choose “Continue here” in Clips.")
         case .recovery: return localized("Библиотека открыта только для чтения", "This library is read-only")
         case .xml(let reason): return reason
         case .unavailableFile: return localized("Исходный файл недоступен", "The original file is unavailable")
@@ -152,6 +160,7 @@ struct KeyChord: Hashable, Codable {
             ("snippets", localized("Шаблоны", "Snippets")), ("edit", localized("Редактор шаблонов", "Edit snippets")),
             ("settings", localized("Настройки", "Settings")), ("clear", localized("Очистить историю", "Clear history")),
             ("pause", localized("Пауза и продолжение", "Pause and resume")), ("search", localized("Поиск", "Search")),
+            ("nextPaste", localized("Следующая запись из очереди", "Next queued item")),
         ]
     }
 }
@@ -301,16 +310,43 @@ struct SearchWords {
     struct Word {
         let text: String
         let folded: Data
+        let canPrefilter: Bool
     }
     let parts: [Word]
     init(_ query: String) {
         parts = query.split(whereSeparator: \.isWhitespace).map {
             let word = String($0)
-            return Word(text: word, folded: Self.normalize(word))
+            return Word(text: word, folded: Self.normalize(word), canPrefilter: Self.canPrefilter(word))
         }
     }
     static func normalize(_ text: String) -> Data {
         Data(text.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: nil).utf8)
+    }
+
+    // Localized matching also handles compatibility forms (e.g. ① and 1), combining
+    // marks and variation selectors. Reject by bytes only for simple text on both sides.
+    static func canPrefilter(_ text: String) -> Bool {
+        text.unicodeScalars.allSatisfy {
+            switch $0.value {
+            case 0...127, 0x410...0x44f, 0x401, 0x451, 0xab, 0xbb, 0x2013, 0x2014: return true
+            default: return false
+            }
+        }
+    }
+
+    /// Partition only bulk indexing. Each worker returns independent values in the original order.
+    static func bulkIndex<Item: Sendable, Output: Sendable>(
+        _ items: [Item], transform: @Sendable (Item) -> Output
+    ) -> [Output] {
+        let pieces = min(4, max(1, ProcessInfo.processInfo.activeProcessorCount))
+        let chunks = OSAllocatedUnfairLock(initialState: [[Output]](repeating: [], count: pieces))
+        DispatchQueue.concurrentPerform(iterations: pieces) { index in
+            let low = items.count * index / pieces
+            let high = items.count * (index + 1) / pieces
+            let part = items[low..<high].map(transform)
+            chunks.withLock { $0[index] = part }
+        }
+        return chunks.withLock { $0 }.flatMap { $0 }
     }
 }
 
@@ -328,6 +364,9 @@ struct Clip: Identifiable, Codable, Equatable {
     var thumbnail: Data?
     var recognized: String?
     var copiedAt: Date?
+    // Kept in encrypted metadata. Pinning never changes the history ranks used by templates.
+    var pinnedAt: Date?
+    var isPinned: Bool { !hidden && pinnedAt != nil }
     // A repeat may reuse the row ID. A pending removal applies only to the copy that was seen.
     var copyID: UUID?
     var captureID: UUID { copyID ?? id }
@@ -367,7 +406,8 @@ struct Clip: Identifiable, Codable, Equatable {
     }
     private enum CodingKeys: String, CodingKey {
         case id, created, lastUse, date, digest, size, title, kind, hidden, source, thumbnail, recognized
-        case copiedAt, copyID, imageRevision, imageItems, scannedImages, objectCount, offersPlain, address, indexedText,
+        case copiedAt, pinnedAt, copyID, imageRevision, imageItems, scannedImages, objectCount, offersPlain, address,
+            indexedText,
             groupKinds
     }
 

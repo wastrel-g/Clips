@@ -92,11 +92,24 @@ extension String {
     }
 }
 
+extension SearchWords {
+    func outside(_ folder: String) -> [Word] {
+        parts.filter { !folder.localizedStandardContains($0.text) }
+    }
+}
+
 extension Snippet {
-    func matches(_ words: SearchWords, folder: String, index: Data?) -> Bool {
-        words.parts.allSatisfy { word in
-            if folder.localizedStandardContains(word.text) || name.localizedStandardContains(word.text) { return true }
-            if let index { return !word.folded.isEmpty && index.range(of: word.folded) != nil }
+    static let longTextBytes = 384
+    func matches(_ remaining: [SearchWords.Word], index: Data?) -> Bool {
+        remaining.allSatisfy { word in
+            if name.localizedStandardContains(word.text) { return true }
+            if let index {
+                let candidate = !word.folded.isEmpty && index.range(of: word.folded) != nil
+                if text.utf8.count > Self.longTextBytes { return candidate }
+                // Short snippets use the same localized comparison as small libraries.
+                // Folding alone can match only part of a composed character.
+                if word.canPrefilter && !candidate && !index.isEmpty && !word.folded.isEmpty { return false }
+            }
             return text.localizedStandardContains(word.text)
         }
     }
@@ -113,7 +126,14 @@ struct SearchSnapshot: Sendable {
         let tips = p.tooltips ? p.tipLength : 0
         var clips = [Row]()
         if scope == .main || scope == .history {
-            for clip in history {
+            var ordered = history
+            if history.contains(where: \.isPinned) {
+                let pins = history.filter(\.isPinned).sorted {
+                    ($0.pinnedAt ?? .distantPast) > ($1.pinnedAt ?? .distantPast)
+                }
+                ordered = pins + history.filter { !$0.isPinned }
+            }
+            for clip in ordered {
                 if Task.isCancelled { return [] }
                 guard clip.matches(words) else { continue }
                 let label = p.titleLength < 160 ? (clip.shortTitle ?? clip.label) : clip.label
@@ -130,9 +150,10 @@ struct SearchSnapshot: Sendable {
             for folder in folders where folder.enabled {
                 if case .folder(let id) = scope, folder.id != id { continue }
                 let title = folder.displayName
+                let needs = words.outside(title)
                 for item in folder.snippets where item.enabled && !item.text.isEmpty {
                     if Task.isCancelled { return [] }
-                    guard item.matches(words, folder: title, index: snippetIndex[item.id]) else { continue }
+                    guard needs.isEmpty || item.matches(needs, index: snippetIndex[item.id]) else { continue }
                     let name = item.name.isEmpty ? localized("Без названия", "Untitled") : item.name
                     snippets.append(
                         Row(
@@ -194,6 +215,7 @@ final class Menus: NSObject, NSMenuDelegate {
             name = p.icon == .normal ? "doc.on.clipboard" : "doc.on.clipboard.fill"
         }
         icon?.button?.image = symbol(name, label: "Clips", size: 15)
+        icon?.button?.title = session.pasteQueue.map { " \($0.remaining.count)" } ?? ""
         icon?.button?.toolTip =
             session.statusText ?? (session.blocked ? localized("Запись приостановлена", "Recording paused") : "Clips")
         icon?.button?.setAccessibilityLabel("Clips")
@@ -272,6 +294,13 @@ final class Menus: NSObject, NSMenuDelegate {
             header(localized("Clips приостановлен", "Clips is paused"), in: menu)
             return
         }
+        if scope == .main || scope == .history, let queue = session.pasteQueue {
+            let changed = pid != queue.destination
+            let title = changed ? localized("Продолжить здесь", "Continue here") : localized("Далее", "Next")
+            command(changed ? "continuePaste" : "nextPaste", "\(title)  \(queue.progress)", "forward.end", to: menu)
+            command("cancelQueue", localized("Отменить очередь", "Cancel queue"), "xmark.circle", to: menu)
+            menu.addItem(.separator())
+        }
         if scope == .main {
             if session.canUndoDeletion {
                 command(
@@ -320,6 +349,9 @@ final class Menus: NSObject, NSMenuDelegate {
         }
         if scope == .main || scope == .history {
             menu.addItem(.separator())
+            if session.pasteQueue == nil, !session.history.isEmpty {
+                command("selectMany", localized("Выбрать несколько…", "Select multiple…"), "checklist", to: menu)
+            }
             if !session.recordingPaused {
                 menu.addItem(pauseItem())
             } else if scope == .history {
@@ -359,24 +391,59 @@ final class Menus: NSObject, NSMenuDelegate {
             menu.addItem(item)
         }
     }
+    private final class DeferredMenu: NSMenu {
+        var pending: ArraySlice<Row> = []
+    }
+    private func deferRows(_ rows: ArraySlice<Row>, title: String) -> NSMenu {
+        let p = session.prefs
+        let sub = DeferredMenu(title: title)
+        sub.autoenablesItems = false
+        // AppKit can resolve a numeric key equivalent without ever opening the submenu.
+        let immediate =
+            rows.count <= 10
+            ? rows
+            : rows.prefix {
+                p.numericShortcuts && p.numbers && ($0.number ?? 11) < (p.startZero ? 10 : 11)
+            }
+        for row in immediate { addRow(row, to: sub) }
+        if immediate.count < rows.count {
+            sub.pending = rows.dropFirst(immediate.count)
+            sub.delegate = self
+            if immediate.isEmpty { sub.addItem(NSMenuItem(title: "…", action: nil, keyEquivalent: "")) }
+        }
+        return sub
+    }
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        guard let sub = menu as? DeferredMenu, !sub.pending.isEmpty else { return }
+        let rows = sub.pending
+        sub.pending = []
+        if sub.items.first?.representedObject == nil { sub.removeAllItems() }
+        for row in rows { addRow(row, to: sub) }
+    }
     private func addHistory(_ menu: NSMenu) {
         let rows = session.rows(.history)
-        let p = session.prefs
+        let pins = rows.prefix { $0.clip?.isPinned == true }
+        if !pins.isEmpty {
+            header(localized("Закреплённые", "Pinned"), in: menu)
+            addHistoryRows(pins, to: menu)
+            if pins.count == rows.count { return }
+        }
         header(
             rows.isEmpty ? localized("История пуста", "History is empty") : localized("История", "History"), in: menu)
+        addHistoryRows(rows.dropFirst(pins.count), to: menu)
+    }
+    private func addHistoryRows(_ rows: ArraySlice<Row>, to menu: NSMenu) {
+        let p = session.prefs
         for row in rows.prefix(p.inlineCount) { addRow(row, to: menu) }
-        var start = p.inlineCount
-        while start < rows.count {
-            let end = min(start + p.folderSize, rows.count)
+        var start = rows.startIndex + p.inlineCount
+        while start < rows.endIndex {
+            let end = min(start + p.folderSize, rows.endIndex)
             let offset = p.startZero ? 0 : 1
             let title = localized(
                 "С \(start + offset) по \(end - 1 + offset)", "From \(start + offset) to \(end - 1 + offset)")
             let group = NSMenuItem(title: title, action: nil, keyEquivalent: "")
             if p.icons { group.show(symbol("folder", size: CGFloat(p.menuIconSize))) }
-            let sub = NSMenu(title: title)
-            sub.autoenablesItems = false
-            for row in rows[start..<end] { addRow(row, to: sub) }
-            group.submenu = sub
+            group.submenu = deferRows(rows[start..<end], title: title)
             menu.addItem(group)
             start = end
         }
@@ -384,15 +451,14 @@ final class Menus: NSObject, NSMenuDelegate {
     private func addSnippets(_ menu: NSMenu) {
         var showed = false
         for folder in session.folders where folder.enabled {
-            let rows = session.rows(.folder(folder.id))
+            let rows = SearchSnapshot(history: [], folders: [folder], snippetIndex: [:], prefs: session.prefs)
+                .rows(.snippets)
             guard !rows.isEmpty else { continue }
             if !showed {
                 header(localized("Шаблоны", "Snippets"), in: menu)
                 showed = true
             }
-            let sub = NSMenu(title: folder.displayName)
-            sub.autoenablesItems = false
-            for row in rows { addRow(row, to: sub) }
+            let sub = deferRows(rows[...], title: folder.displayName)
             let group = NSMenuItem(title: folder.displayName, action: nil, keyEquivalent: "")
             if session.prefs.icons { group.show(symbol("folder", size: CGFloat(session.prefs.menuIconSize))) }
             group.submenu = sub
@@ -424,7 +490,21 @@ final class Menus: NSObject, NSMenuDelegate {
     }
     @objc private func handle(_ item: NSMenuItem) {
         guard let key = item.representedObject as? String else { return }
-        DispatchQueue.main.async { [weak self] in self?.session.command?(key) }
+        let origin = pid
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            if key == "continuePaste" || key == "nextPaste" {
+                guard origin == self.session.target else {
+                    self.session.report(Issue.target)
+                    return
+                }
+                self.session.updatePermissions()
+                self.session.poll()
+                self.session.nextPaste(pid: origin, confirmSwitch: key == "continuePaste")
+            } else {
+                self.session.command?(key)
+            }
+        }
     }
     @objc private func choose(_ item: NSMenuItem) {
         guard let pick = item.representedObject as? Pick else { return }

@@ -49,6 +49,8 @@ The app and installer are signed locally without a Developer ID certificate or A
 
 Search works across text, links and filenames. You can also find a copied screenshot by typing a few words from it. Clips recognizes text in images on your Mac.
 
+Press <kbd>⌘P</kbd> in the search panel to pin a history item. Press <kbd>⌘L</kbd> to [select several items](docs/README.en.md#working-with-several-items), join their text or paste them one at a time.
+
 Save email replies, signatures and addresses as snippets. Turn on **Substitutions** to insert the current date, the contents of the clipboard or several recent entries at once.
 
 <p align="center">

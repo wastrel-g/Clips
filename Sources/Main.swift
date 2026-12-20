@@ -23,6 +23,7 @@ final class AppController: NSObject, NSApplicationDelegate {
     private let relaunch = UpdateRelaunch(arguments: CommandLine.arguments)
     private var menuLanguage: Language = .automatic
     private var notice: ActionNotice?
+    private var batchFeedback: ActionNotice?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         installEditMenu()
@@ -110,7 +111,7 @@ final class AppController: NSObject, NSApplicationDelegate {
                     && !session.policyFailed && !session.clearFailed
                     && session.writeProblem == nil && self.menus?.isTracking != true
                     && !session.protectedSession && self.search?.visible != true
-                    && (!background || self.editor?.window.isKeyWindow != true)
+                    && (!background || (session.pasteQueue == nil && self.editor?.window.isKeyWindow != true))
                     && self.editor?.window.attachedSheet == nil
                     && self.settings?.window.attachedSheet == nil && NSApp.modalWindow == nil
             }
@@ -122,6 +123,15 @@ final class AppController: NSObject, NSApplicationDelegate {
             menus = Menus(session)
             session.missingFile = { [weak session] id in session?.offerMissingFile(id) }
             session.command = { [weak self] action in self?.handle(action) }
+            session.batchNotice = { [weak self] text in
+                guard let self else { return }
+                self.notice?.update(nil)
+                self.batchFeedback?.update(nil)
+                if let text {
+                    if self.batchFeedback == nil { self.batchFeedback = ActionNotice() }
+                    self.batchFeedback?.update(text)
+                }
+            }
             session.refreshUI = { [weak self] in
                 guard let self else { return }
                 self.menus?.update()
@@ -140,6 +150,7 @@ final class AppController: NSObject, NSApplicationDelegate {
                     self.editor?.window.title = localized("Шаблоны", "Snippets")
                 }
                 if self.session?.protectedSession == true {
+                    self.batchFeedback?.update(nil)
                     self.menus?.cancel()
                     self.search?.hide()
                     self.editor?.window.orderOut(nil)
@@ -258,12 +269,13 @@ final class AppController: NSObject, NSApplicationDelegate {
     private func show(_ scope: Scope, key: String) {
         guard let session, !session.protectedSession else { return }
         notice?.update(nil)
+        batchFeedback?.update(nil)
         session.updatePermissions()
         session.poll()
         let chord = session.prefs.shortcuts[key] ?? session.folders.first(where: { $0.hotKeyID == key })?.shortcut
-        if session.prefs.useSearch || key == "search" {
+        if session.prefs.useSearch || key == "search" || key == "selectMany" {
             if search == nil { search = SearchPanel(session) }
-            search?.open(scope, shortcut: chord)
+            search?.open(scope, shortcut: chord, selecting: key == "selectMany")
         } else {
             search?.hide()
             menus?.show(scope, shortcut: chord)
@@ -271,6 +283,7 @@ final class AppController: NSObject, NSApplicationDelegate {
     }
     private func handle(_ action: String) {
         guard let session, !session.protectedSession, !restarting else { return }
+        if action == "nextPaste" && session.pasteQueue == nil { return }
         if !["main", "search", "history", "snippets"].contains(action) && !action.hasPrefix("folder.") {
             search?.hide()
         }
@@ -283,6 +296,13 @@ final class AppController: NSObject, NSApplicationDelegate {
             editor?.show()
         case "main", "search": show(.main, key: action)
         case "history": show(.history, key: action)
+        case "selectMany": show(.history, key: action)
+        case "nextPaste":
+            let pid = session.target
+            session.updatePermissions()
+            session.poll()
+            session.nextPaste(pid: pid)
+        case "cancelQueue": session.cancelQueue()
         case "snippets": show(.snippets, key: action)
         case "pause": session.togglePause()
         case "5m": session.pause(seconds: 300)
@@ -318,6 +338,27 @@ final class AppController: NSObject, NSApplicationDelegate {
     }
     private func clearHistory() {
         guard let session, !session.history.isEmpty else { return }
+        let pins = session.pinnedCount
+        if pins > 0 {
+            let dialog = NSAlert()
+            dialog.messageText = localized("Очистить историю?", "Clear history?")
+            dialog.informativeText = localized(
+                "Закреплено записей — \(pins). Очистку нельзя отменить. Шаблоны и буфер обмена сохранятся.",
+                "\(pins) pinned. Clearing history can’t be undone. Snippets and the clipboard will be kept.")
+            dialog.addButton(withTitle: localized("Отмена", "Cancel")).keyEquivalent = "\u{1B}"
+            let others = dialog.addButton(withTitle: localized("Очистить, кроме закреплённых", "Clear unpinned items"))
+            others.isEnabled = pins < session.history.count
+            dialog.addButton(
+                withTitle: localized("Удалить всё, включая закреплённые", "Clear all, including pinned items")
+            )
+            .hasDestructiveAction = true
+            NSApp.bringClipsForward()
+            let result = dialog.runModal()
+            guard !session.protectedSession else { return }
+            if result == .alertSecondButtonReturn { session.clear() }
+            if result == .alertThirdButtonReturn { session.clear(includingPinned: true) }
+            return
+        }
         if session.prefs.confirmClear {
             let dialog = NSAlert()
             dialog.messageText = localized("Очистка истории", "Clear clipboard history")

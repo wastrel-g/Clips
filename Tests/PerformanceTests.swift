@@ -27,6 +27,19 @@ func measureResponsiveness(_ directory: URL) throws {
         let filler = String(repeating: "x", count: 10000 - marker.utf8.count)
         try source.insert(Payload(text: filler + marker), prefs: p)
     }
+    let reopen = try median(times: 5) {
+        let opened = try Library(vault)
+        try expect(
+            opened.records.count == 1000 && opened.records.allSatisfy { $0.searchIndex != nil },
+            "rebuild the full search index on open")
+    }
+    let order = source.records.reversed().map(\.captureID)
+    let expected = source.records.reversed().map(\.title).joined(separator: "\n")
+    let joined = try median(times: 5) {
+        let value = try source.batchPayload(order, separator: .line, prefs: p)
+        try expect(value.text == expected, "all 1000 full texts in selection order, without truncation")
+    }
+    print(String(format: "Median join of 1000 x 10000 characters including validation %.2f ms", joined))
     let sample = Folder(
         name: "Examples",
         snippets: (1...8000).map {
@@ -36,6 +49,16 @@ func measureResponsiveness(_ directory: URL) throws {
     let session = try Session(library: source, board: .withUniqueName(), defaults: defaults, demo: true)
     defer { try? session.finish() }
     let snapshot = session.snapshot
+    let menus = Menus(session)
+    let menu = NSMenu()
+    let topLevel = try median(times: 7) {
+        menus.populate(menu, .main)
+        try expect(menu.numberOfItems > 0, "main menu is available")
+    }
+    let examples = try unwrap(menu.items.first { $0.title == "Examples" }?.submenu)
+    examples.delegate?.menuNeedsUpdate?(examples)
+    try expect(examples.numberOfItems == 8000, "the deferred folder contains all snippets")
+    menu.removeAllItems()
     let blank = try median(times: 7) { try expect(snapshot.rows(.history).count == 1000, "all rows") }
     let common = try median(times: 7) {
         try expect(snapshot.rows(.history, matching: "marker").count == 1000, "all matching rows")
@@ -65,6 +88,36 @@ func measureResponsiveness(_ directory: URL) throws {
     }
     panel.hide()
     print(String(format: "Median query to selected result %.2f ms", display))
+
+    let templates = (0..<60).map { folder in
+        Folder(
+            name: "Replies \(folder)",
+            snippets: (0..<100).map {
+                Snippet(name: "Ответ \($0)", text: String(repeating: "Готовый ответ ", count: 10) + "\($0)")
+            })
+    }
+    try short.saveFolders(templates)
+    let sampleSession = try Session(library: short, board: .withUniqueName(), defaults: nil, demo: true)
+    let library = sampleSession.snapshot
+    let absent = try median(times: 9) {
+        try expect(library.rows(.main, matching: "ватрушка").isEmpty, "no false match in 6000 short snippets")
+    }
+    try sampleSession.finish()
+    let repeated = try Library(
+        Vault(url: directory.appendingPathComponent("repeat.sqlite"), key: SymmetricKey(size: .bits256)))
+    let body = Payload([[Flavor(BoardType.pdf.rawValue, Data(repeating: 4, count: 8 * mebibyte))]])
+    let original = try unwrap(repeated.insert(body, prefs: p))
+    let duplicate = try median(times: 11) {
+        let capture = repeated.records.first?.captureID
+        try expect(
+            try repeated.insert(body, prefs: p) == original && repeated.records.first?.captureID != capture,
+            "same record, new capture")
+    }
+    print(
+        String(
+            format:
+                "Medians in ms. Reindex 1000 items %.2f, top menu 1000 + 8000 %.2f, no match 30 + 6000 %.2f, repeat 8 MiB %.2f",
+            reopen, topLevel, absent, duplicate))
 
     let xml = try SnippetXML.encode([sample])
     let editor = EditorState(session)

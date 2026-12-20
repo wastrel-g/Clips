@@ -108,6 +108,7 @@ final class Session: NSObject, ObservableObject {
     private var recognitionIDs = [UUID: Data]()
     private var timer: Timer?
     private var housekeeping: Timer?
+    var pollerActive: Bool { timer?.isValid == true }
     private var lastPause = false
     private var polling = false
     private var waitingBytes = 0
@@ -120,11 +121,15 @@ final class Session: NSObject, ObservableObject {
     private var savedVersion = 0
     private var muted = false
     @Published private(set) var pendingPaste = false
+    @Published private(set) var pasteQueue: PasteQueue?
+    var batchNotice: ((String?) -> Void)?
     var target: pid_t? { NSWorkspace.shared.frontmostApplication?.processIdentifier }
     var activeApp: String? { NSWorkspace.shared.frontmostApplication?.bundleIdentifier }
     var blocked: Bool { protectedSession || recordingPaused || denied || readOnly || finishing }
     var recordingPaused: Bool { lastPause || prefs.paused }
     var storageBytes: Int { history.reduce(0) { $0 + $1.footprint } }
+    var pinnedCount: Int { history.count(where: \.isPinned) }
+    var pinnedBytes: Int { history.reduce(0) { $0 + ($1.isPinned ? $1.footprint : 0) } }
 
     init(
         library: Library, board: NSPasteboard, defaults: UserDefaults?, demo: Bool = false, updater: AppUpdater? = nil,
@@ -166,7 +171,7 @@ final class Session: NSObject, ObservableObject {
             // until the replacement has reported a usable session.
             if !startingUpdate, time <= Date() {
                 let ids = defaults?.stringArray(forKey: "clearRetryIDs")?.compactMap(UUID.init(uuidString:))
-                let batch = Set(ids ?? library.records.map(\.captureID))
+                let batch = ids.map { Set($0) } ?? library.unpinnedCaptures
                 do {
                     try library.deleteCopies(batch)
                     defaults?.removeObject(forKey: "clearRetryIDs")
@@ -197,7 +202,7 @@ final class Session: NSObject, ObservableObject {
         recoveringPreferences = invalid
         lastPause = p.paused
         history = library.records.filter { !p.protect || !$0.hidden }
-        folders = try library.folders()
+        folders = try library.takeInitialFolders()
         store = WorkQueue(library)
         monitor = BoardMonitor(board)
         super.init()
@@ -216,19 +221,47 @@ final class Session: NSObject, ObservableObject {
     }
 
     private func reindexSnippets(previous: [Folder]) {
-        let old = Dictionary(
-            previous.flatMap(\.snippets).map { ($0.id, $0.text) }, uniquingKeysWith: { first, _ in first })
-        var updated = [UUID: Data]()
-        for folder in folders where folder.enabled {
-            for item in folder.snippets where item.enabled && item.text.utf8.count > 384 {
-                if let index = snippetIndex[item.id], old[item.id] == item.text {
-                    updated[item.id] = index
-                } else {
-                    updated[item.id] = SearchWords.normalize(item.text)
+        func includeShort(_ list: [Folder]) -> Bool {
+            list.lazy.filter(\.enabled).flatMap(\.snippets)
+                .filter { $0.enabled && !$0.text.isEmpty }.prefix(201).count > 200
+        }
+        let short = includeShort(folders)
+        let samePolicy = short == includeShort(previous)
+        // Unedited folders share their snippet arrays. Only revisit them when the size
+        // threshold changes. Resolve removals last so a move can reuse its old index.
+        var old = [UUID: String]()
+        var changed = [Snippet]()
+        for i in 0..<max(previous.count, folders.count) {
+            let from = previous.indices.contains(i) ? previous[i] : nil
+            let to = folders.indices.contains(i) ? folders[i] : nil
+            if samePolicy && from?.enabled == to?.enabled && from?.snippets == to?.snippets { continue }
+            if let from, from.enabled {
+                for item in from.snippets where snippetIndex[item.id] != nil { old[item.id] = item.text }
+            }
+            if let to, to.enabled {
+                for item in to.snippets
+                where item.enabled && !item.text.isEmpty
+                    && (short || item.text.utf8.count > Snippet.longTextBytes)
+                {
+                    changed.append(item)
                 }
             }
         }
-        snippetIndex = updated
+        changed.removeAll { old.removeValue(forKey: $0.id) == $0.text }
+        for id in old.keys { snippetIndex.removeValue(forKey: id) }
+        @Sendable func build(_ item: Snippet) -> (UUID, Data) {
+            // An empty value caches the decision to use localized matching for this short
+            // string so an unrelated keystroke in the editor won't rescan the entire library.
+            let indexed = item.text.utf8.count > Snippet.longTextBytes || SearchWords.canPrefilter(item.text)
+            return (item.id, indexed ? SearchWords.normalize(item.text) : Data())
+        }
+        if changed.count > 200 && changed.reduce(0, { $0 + $1.text.utf8.count }) > mebibyte / 4 {
+            let indices = SearchWords.bulkIndex(changed, transform: build)
+            snippetIndex.reserveCapacity(snippetIndex.count + indices.count)
+            for (id, index) in indices { snippetIndex[id] = index }
+        } else {
+            for item in changed { snippetIndex[item.id] = build(item).1 }
+        }
     }
 
     func updateReady() {
@@ -242,7 +275,7 @@ final class Session: NSObject, ObservableObject {
 
     func start() {
         finishing = false
-        guard !demo, timer == nil else { return }
+        guard !demo, housekeeping == nil else { return }
         let hub = HotKeys()
         hub.callback = { [weak self] key in self?.command?(key) }
         hotKeys = hub
@@ -280,20 +313,30 @@ final class Session: NSObject, ObservableObject {
         refreshUI?()
     }
     func startTimers() {
-        guard timer == nil else { return }
+        guard housekeeping == nil, !finishing else { return }
         scheduleResume()
-        let poller = Timer(timeInterval: 0.075, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.poll() }
-        }
-        poller.tolerance = 0.012
-        RunLoop.main.add(poller, forMode: .common)
-        timer = poller
         let maintenance = Timer(timeInterval: 2, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.maintain() }
         }
         maintenance.tolerance = 0.4
         RunLoop.main.add(maintenance, forMode: .common)
         housekeeping = maintenance
+        refreshPoller()
+    }
+
+    private func refreshPoller() {
+        guard housekeeping != nil, !blocked else {
+            timer?.invalidate()
+            timer = nil
+            return
+        }
+        guard timer == nil else { return }
+        let poller = Timer(timeInterval: 0.075, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.poll() }
+        }
+        poller.tolerance = 0.012
+        RunLoop.main.add(poller, forMode: .common)
+        timer = poller
     }
 
     func finish(forUpdate: Bool = false) throws {
@@ -305,9 +348,10 @@ final class Session: NSObject, ObservableObject {
         let save = folderVersion != savedVersion
         try store.finish { library in
             if save { try library.saveFolders(copy) }
-            if clear { try library.clear() }
+            if clear { try library.deleteCopies(library.unpinnedCaptures) }
         }
         finishing = true
+        cancelQueue()
         pauseTimer?.invalidate()
         NotificationCenter.default.removeObserver(self)
         if !forUpdate { updater.stop() }
@@ -325,6 +369,8 @@ final class Session: NSObject, ObservableObject {
         if muted { return }
         muted = true
         var p = prefs
+        if p.maxItems != old.maxItems { p.maxItems = max(p.maxItems, pinnedCount) }
+        if p.maxSize != old.maxSize { p.maxSize = max(p.maxSize, (pinnedBytes + mebibyte - 1) / mebibyte) }
         p.normalize()
         if p != prefs { prefs = p }
         muted = false
@@ -340,8 +386,8 @@ final class Session: NSObject, ObservableObject {
         if p.pausedUntil != old.pausedUntil || p.protect != old.protect || p.excluded != old.excluded
             || p.excludeRemote != old.excludeRemote
         {
-            resetMonitor()
             lastPause = p.paused
+            resetMonitor()
             scheduleResume()
         } else if p.enabled != old.enabled || p.screenshots != old.screenshots
             || p.skipUnattributedScreenshots != old.skipUnattributedScreenshots
@@ -368,6 +414,10 @@ final class Session: NSObject, ObservableObject {
 
     private func receive(_ records: [Clip]) {
         history = prefs.protect ? records.filter { !$0.hidden } : records
+        if let pasteQueue, !Set(pasteQueue.remaining).isSubset(of: history.map(\.captureID)) {
+            cancelQueue()
+            batchNotice?(localized("Запись изменилась. Очередь отменена", "An item changed. Queue canceled."))
+        }
         if let pendingRemoval, !history.contains(where: { $0.captureID == pendingRemoval }) {
             self.pendingRemoval = nil
             if message == removalMessage { message = nil }
@@ -576,10 +626,12 @@ final class Session: NSObject, ObservableObject {
     }
     func resetMonitor() {
         captureEpoch &+= 1
+        cancelQueue()
         forgetDeletion()
         retryWrite = nil
         writeProblem = nil
         monitor.reset(board, active: demo ? nil : activeApp)
+        refreshPoller()
     }
     func poll(force: Bool = false) {
         guard !polling else { return }
@@ -915,8 +967,15 @@ final class Session: NSObject, ObservableObject {
         message = nil
         delete(item.id, expected: stamp)
     }
-    func clear(scheduled: Bool = false) {
+    func setPinned(_ pinned: Bool, captureID: UUID) {
+        guard !protectedSession, !readOnly, !finishing else { return }
+        let settings = prefs
+        modify { try $0.setPinned(pinned, captureID: captureID, prefs: settings) }
+    }
+
+    func clear(scheduled: Bool = false, includingPinned: Bool = false) {
         guard !readOnly, !clearing else { return }
+        cancelQueue()
         forgetDeletion()
         clearing = true
         pasteEpoch &+= 1
@@ -930,9 +989,10 @@ final class Session: NSObject, ObservableObject {
         let retry = scheduled ? retryClearIDs : nil
         store.perform(
             { lib -> ([Clip], Set<UUID>?) in
-                let ids = retry ?? Set(lib.records.map(\.captureID))
+                let ids =
+                    retry ?? (includingPinned && !scheduled ? Set(lib.records.map(\.captureID)) : lib.unpinnedCaptures)
                 do {
-                    try lib.deleteCopies(ids)
+                    try lib.deleteCopies(ids, includingPinned: !scheduled && includingPinned)
                     return (lib.records, nil)
                 } catch { return (lib.records, ids) }
             },
@@ -992,6 +1052,9 @@ extension Session {
     func setShortcut(_ id: String, chord: KeyChord?) throws {
         guard !readOnly, !finishing else { throw Issue.recovery }
         if id == "settings", chord == nil { throw Issue.shortcut }
+        if id == "nextPaste", let chord, chord.flags == KeyChord.cmd, chord.code == PasteTarget.pasteKeyCode() {
+            throw Issue.shortcut
+        }
         if let chord,
             prefs.shortcuts.contains(where: { $0.key != id && $0.value == chord })
                 || folders.contains(where: { $0.enabled && $0.hotKeyID != id && $0.shortcut == chord })
@@ -1188,23 +1251,8 @@ extension Session {
                             throw Issue.missing
                         }
                         if value.concealed && prefs.protect { throw Issue.privacy }
-                        let requested = !copyOnly && prefs.automatic && !demo
-                        if requested && pid != target { throw Issue.target }
-                        let automatic = requested && PasteTarget.canPaste(to: pid)
-                        try monitor.write(value, to: board, expected: count, localOnly: prefs.localOnly == true)
-                        message = nil
-                        refreshUI?()
                         let posted =
-                            automatic
-                            && PasteTarget.send(
-                                pid: pid ?? 0, cursor: cursor,
-                                length: cursor == nil ? 0 : (value.text?.utf16.count ?? 0),
-                                board: board, expected: monitor.count, expectedText: pid == getpid() ? value.text : nil)
-                        if requested && !posted {
-                            updatePermissions()
-                            guard board.changeCount == monitor.count else { throw Issue.changed }
-                            notify(Issue.permission.errorDescription ?? "⌘V")
-                        }
+                            try deliver(value, to: pid, count: count, copyOnly: copyOnly, cursor: cursor) == .sent
                         if case .history(let id) = pick {
                             if verb == .pasteRemove {
                                 if posted && pid == getpid() {
@@ -1235,6 +1283,158 @@ extension Session {
                     } catch { report(error) }
                 })
         } catch { report(error) }
+    }
+
+    private enum Delivery { case sent, copied, failedToSend }
+
+    private func deliver(
+        _ value: Payload, to pid: pid_t?, count: Int, copyOnly: Bool, cursor: Int? = nil
+    ) throws
+        -> Delivery
+    {
+        let requested = !copyOnly && prefs.automatic && !demo
+        if requested && pid != target { throw Issue.target }
+        let automatic = requested && PasteTarget.canPaste(to: pid)
+        try monitor.write(value, to: board, expected: count, localOnly: prefs.localOnly == true)
+        message = nil
+        refreshUI?()
+        if automatic
+            && PasteTarget.send(
+                pid: pid ?? 0, cursor: cursor, length: cursor == nil ? 0 : (value.text?.utf16.count ?? 0),
+                board: board, expected: monitor.count, expectedText: pid == getpid() ? value.text : nil)
+        {
+            return .sent
+        }
+        if requested {
+            updatePermissions()
+            guard board.changeCount == monitor.count else { throw Issue.changed }
+            notify(Issue.permission.errorDescription ?? "⌘V")
+        }
+        return automatic ? .failedToSend : .copied
+    }
+}
+
+extension Session {
+    private func checkBatch(_ copies: [UUID]) throws {
+        guard !finishing, !pendingPaste, !clearing else { throw Issue.busy }
+        guard !protectedSession, !denied else { throw Issue.privacy }
+        let wanted = Set(copies)
+        guard !copies.isEmpty, copies.count == wanted.count else { throw Issue.noSelection }
+        let current = history.filter { wanted.contains($0.captureID) }
+        guard current.count == copies.count else { throw Issue.missing }
+        guard current.allSatisfy({ $0.canGroup(prefs) }) else { throw Issue.privacy }
+    }
+
+    private func batchError(_ error: Error) {
+        guard !protectedSession, !finishing else { return }
+        report(error)
+        batchNotice?(message)
+    }
+
+    private func readBatch(
+        _ copies: [UUID], separator: JoinSeparator?, preview: Bool = false,
+        completion: @escaping (Payload, Int) throws -> Void
+    ) {
+        do { try checkBatch(copies) } catch {
+            batchError(error)
+            return
+        }
+        let epoch = pasteEpoch
+        let capture = captureEpoch
+        let count = board.changeCount
+        let settings = prefs
+        pendingPaste = true
+        store.perform(
+            { try $0.batchPayload(copies, separator: separator, prefs: settings, preview: preview) },
+            completion: { [weak self] result in
+                guard let self else { return }
+                pendingPaste = false
+                guard !finishing, !protectedSession, epoch == pasteEpoch, capture == captureEpoch else { return }
+                do {
+                    let body = try result.get()
+                    try checkBatch(copies)
+                    if separator != nil && body.byteCount > prefs.itemSize * mebibyte { throw Issue.tooLarge }
+                    try completion(body, count)
+                } catch { batchError(error) }
+            })
+    }
+
+    func previewBatch(_ copies: [UUID], separator: JoinSeparator, show: @escaping (String) -> Void) {
+        readBatch(copies, separator: separator, preview: true) { body, _ in
+            guard let text = body.text else { throw Issue.noText }
+            show(text)
+        }
+    }
+
+    func join(
+        _ copies: [UUID], separator: JoinSeparator, pid: pid_t?, copyOnly: Bool,
+        beforeWrite: @escaping () -> Bool = { true }
+    ) {
+        readBatch(copies, separator: separator) { [weak self] body, count in
+            guard let self else { return }
+            guard count == board.changeCount else { throw Issue.changed }
+            guard beforeWrite() else { return }
+            pendingRemoval = nil
+            let result = try deliver(body, to: pid, count: count, copyOnly: copyOnly)
+            if result != .sent && !copyOnly {
+                batchNotice?(localized("Текст в буфере. Нажмите ⌘V", "Text copied. Press ⌘V."))
+            }
+        }
+    }
+
+    func startQueue(_ copies: [UUID], pid: pid_t?) {
+        guard pasteQueue == nil else {
+            batchError(Issue.busy)
+            return
+        }
+        do { try checkBatch(copies) } catch {
+            batchError(error)
+            return
+        }
+        pasteQueue = PasteQueue(copies, destination: pid)
+        nextPaste(pid: pid)
+    }
+
+    func nextPaste(pid: pid_t?, confirmSwitch: Bool = false) {
+        guard var queue = pasteQueue, let capture = queue.remaining.first else { return }
+        guard pid == queue.destination || confirmSwitch else {
+            batchError(Issue.queueTarget)
+            return
+        }
+        guard !pendingPaste else { return }
+        readBatch([capture], separator: nil) { [weak self] body, count in
+            guard let self, pasteQueue == queue else { return }
+            guard demo || pid == target else { throw Issue.target }
+            pendingRemoval = nil
+            let result = try deliver(body, to: pid, count: count, copyOnly: false)
+            guard pasteQueue == queue else { return }
+            if result == .failedToSend {
+                batchNotice?(
+                    localized("Вставка не подтверждена. Повторите шаг", "Paste not confirmed. Retry this step."))
+                return
+            }
+            let step = queue.progress
+            queue.destination = pid
+            queue.remaining.removeFirst()
+            pasteQueue = queue.remaining.isEmpty ? nil : queue
+            let feedback =
+                result == .sent
+                ? localized("Отправлено \(step)", "Sent \(step)")
+                : localized("В буфере \(step). Нажмите ⌘V", "Copied \(step). Press ⌘V.")
+            let shortcut = keyErrors["nextPaste"] == nil ? prefs.shortcuts["nextPaste"]?.label : nil
+            let next = shortcut ?? localized("в Clips", "in Clips")
+            refreshUI?()
+            batchNotice?(
+                queue.remaining.isEmpty ? feedback : feedback + localized("  ·  Далее \(next)", "  ·  Next \(next)"))
+        }
+    }
+
+    func cancelQueue() {
+        guard pasteQueue != nil else { return }
+        pasteQueue = nil
+        if message == Issue.queueTarget.errorDescription { message = nil }
+        batchNotice?(nil)
+        refreshUI?()
     }
 }
 

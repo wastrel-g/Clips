@@ -13,10 +13,15 @@ enum Preview {
         let editor = EditorWindow(session)
         let menus = Menus(session)
         menus.update()
+        session.refreshUI = { [weak menus] in menus?.update() }
         session.command = { id in
             switch id {
             case "edit": editor.show()
             case "search": search.open(.main)
+            case "selectMany":
+                search.hide()
+                search.open(.history, selecting: true)
+            case "cancelQueue": session.cancelQueue()
             case "settings": settings.show()
             case "pause": session.togglePause()
             case "clear": session.clear()
@@ -143,14 +148,41 @@ enum Preview {
             guard let data = image.representation(using: .png, properties: [:]) else { throw Issue.write }
             try data.write(to: dir.appendingPathComponent(name + ".png"))
         }
-        func key(_ code: UInt16, _ chars: String = "", modifiers: NSEvent.ModifierFlags = []) throws {
+        func key(
+            _ code: UInt16, _ chars: String = "", modifiers: NSEvent.ModifierFlags = [], in picker: SearchPanel? = nil
+        ) throws {
+            let panel = picker ?? search
             guard
                 let event = NSEvent.keyEvent(
                     with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0,
-                    windowNumber: search.window.windowNumber, context: nil, characters: chars,
+                    windowNumber: panel.window.windowNumber, context: nil, characters: chars,
                     charactersIgnoringModifiers: chars,
-                    isARepeat: false, keyCode: code), search.route(event)
+                    isARepeat: false, keyCode: code), panel.route(event)
             else { throw Issue.noSelection }
+        }
+        func batchPreviews(_ panel: SearchPanel, _ session: Session, _ prefix: String) throws {
+            panel.open(.history)
+            try key(125, in: panel)
+            try key(35, modifiers: .command, in: panel)
+            try snapshot(panel.window, prefix + "-pinned", content: true)
+            guard panel.selection == 0, session.pinnedCount == 1 else { throw Issue.noSelection }
+            try key(37, modifiers: .command, in: panel)
+            for code: UInt16 in [49, 125, 125, 49, 125, 49] { try key(code, in: panel) }
+            try snapshot(panel.window, prefix + "-selection", content: true)
+            guard panel.marked.count == 3 else { throw Issue.noSelection }
+            try key(34, modifiers: .command, in: panel)
+            try snapshot(panel.window, prefix + "-joined", content: true)
+            guard panel.previewing else { throw Issue.noSelection }
+            try key(53, in: panel)
+            try key(36, modifiers: .option, in: panel)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+            guard session.pasteQueue?.remaining.count == 2, !panel.visible else { throw Issue.noSelection }
+            panel.open(.main)
+            try snapshot(panel.window, prefix + "-queue", content: true)
+            panel.hide()
+            session.cancelQueue()
+            if let pin = session.history.first(where: \.isPinned) { session.setPinned(false, captureID: pin.captureID) }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
         }
         for mode in [Theme.light, Theme.dark] {
             app.prefs.theme = mode
@@ -199,7 +231,7 @@ enum Preview {
             app.needsAccessibility = false
             settings.show(.about)
             let example = AppRelease(
-                identifier: "preview", version: "1.0.4", build: 5, size: 1, sha256: Data(count: 32))
+                identifier: "preview", version: "1.0.5", build: 6, size: 1, sha256: Data(count: 32))
             for (name, state) in [
                 ("check", AppUpdater.Status.checking), ("available", .available(example)), ("current", .current),
                 ("offline", .failed(.connection)),
@@ -225,6 +257,9 @@ enum Preview {
         guard !search.visible, app.board.string(forType: .string) == "Встреча в четверг в 11:30" else {
             throw Issue.write
         }
+        try batchPreviews(search, app, "light")
+        app.prefs.theme = .dark
+        try batchPreviews(search, app, "dark")
         app.prefs.language = .en
         app.prefs.theme = .light
         settings.refreshLanguage()
@@ -241,7 +276,7 @@ enum Preview {
         app.updater.preview(
             .available(
                 AppRelease(
-                    identifier: "preview", version: "1.0.4", build: 5, size: 1, sha256: Data(count: 32))))
+                    identifier: "preview", version: "1.0.5", build: 6, size: 1, sha256: Data(count: 32))))
         try snapshot(settings.window, "english-update")
         app.updater.preview(.idle)
         settings.window.setFrame(frame, display: false)
@@ -278,6 +313,7 @@ enum Preview {
             englishPanel.open(.main)
             try snapshot(englishPanel.window, theme.rawValue + "-panel-en", content: true)
             englishPanel.hide()
+            try batchPreviews(englishPanel, english, theme.rawValue + "-en")
             englishEditor.show()
             try snapshot(englishEditor.window, theme.rawValue + "-editor-en")
             englishEditor.window.orderOut(nil)

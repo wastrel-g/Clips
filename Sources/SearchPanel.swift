@@ -97,6 +97,10 @@ private final class ResultCell: NSTableCellView {
     let detail = NSTextField(labelWithString: "")
     let number = NSTextField(labelWithString: "")
     let art = NSImageView()
+    private let pin = NSImageView()
+    private var pinWidth: NSLayoutConstraint!
+    private var marking = false
+    private var marked = false
     private var artWidth: NSLayoutConstraint!
     private var numberWidth: NSLayoutConstraint!
 
@@ -106,25 +110,29 @@ private final class ResultCell: NSTableCellView {
         title.lineBreakMode = .byTruncatingTail
         number.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
         number.alignment = .right
+        pin.image = symbol("pin.fill", size: 11)
         detail.font = .systemFont(ofSize: 11)
         detail.lineBreakMode = .byTruncatingTail
         art.imageScaling = .scaleProportionallyDown
         title.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         title.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        for v in [number, art, title, detail] as [NSView] {
+        for v in [number, art, title, detail, pin] as [NSView] {
             v.translatesAutoresizingMaskIntoConstraints = false
             addSubview(v)
             v.centerYAnchor.constraint(equalTo: centerYAnchor).isActive = true
         }
         artWidth = art.widthAnchor.constraint(equalToConstant: 24)
         numberWidth = number.widthAnchor.constraint(equalToConstant: 22)
+        pinWidth = pin.widthAnchor.constraint(equalToConstant: 0)
         NSLayoutConstraint.activate([
             number.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4), numberWidth,
             art.leadingAnchor.constraint(equalTo: number.trailingAnchor, constant: 5),
             artWidth, art.heightAnchor.constraint(equalToConstant: 24),
             title.leadingAnchor.constraint(equalTo: art.trailingAnchor, constant: 7),
             title.trailingAnchor.constraint(equalTo: detail.leadingAnchor, constant: -8),
-            detail.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -9),
+            detail.trailingAnchor.constraint(equalTo: pin.leadingAnchor),
+            pin.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -9), pinWidth,
+            pin.heightAnchor.constraint(equalToConstant: 15),
             detail.widthAnchor.constraint(lessThanOrEqualToConstant: 124),
         ])
         textField = title
@@ -139,8 +147,27 @@ private final class ResultCell: NSTableCellView {
         detail.textColor = picked ? .alternateSelectedControlTextColor : .secondaryLabelColor
         number.textColor = detail.textColor
         art.contentTintColor = detail.textColor
+        pin.contentTintColor = detail.textColor
+        if marking && marked { number.textColor = picked ? .controlAccentColor : .alternateSelectedControlTextColor }
+        needsDisplay = true
     }
-    func configure(_ row: Row, _ settings: Preferences) {
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        guard marking else { return }
+        let picked = backgroundStyle == .emphasized
+        let width: CGFloat = number.stringValue.count > 2 ? 30 : 18
+        let rect = NSRect(x: number.frame.midX - width / 2, y: bounds.midY - 9, width: width, height: 18)
+        let badge = NSBezierPath(roundedRect: rect, xRadius: 9, yRadius: 9)
+        if marked {
+            (picked ? NSColor.alternateSelectedControlTextColor : NSColor.controlAccentColor).setFill()
+            badge.fill()
+        } else {
+            (picked ? NSColor.alternateSelectedControlTextColor : NSColor.secondaryLabelColor).setStroke()
+            badge.lineWidth = 1.2
+            badge.stroke()
+        }
+    }
+    func configure(_ row: Row, _ settings: Preferences, selecting: Bool, rank: Int?) {
         let display = row.image(settings, popup: true)
         art.image = display
         artWidth.constant = display == nil && !settings.icons ? 0 : 26
@@ -156,11 +183,26 @@ private final class ResultCell: NSTableCellView {
         }
         title.attributedStringValue = rich
         detail.stringValue = row.secondary ?? ""
-        number.stringValue = settings.numbers ? row.number.map(String.init) ?? "" : ""
-        numberWidth.constant = settings.numbers && row.number != nil ? (row.number ?? 0 > 99 ? 30 : 19) : 0
+        let pinned = row.clip?.isPinned == true
+        pinWidth.constant = pinned ? 20 : 0
+        pin.isHidden = !pinned
+        marking = selecting
+        marked = rank != nil
+        let value = selecting ? rank : (settings.numbers ? row.number : nil)
+        number.alignment = selecting ? .center : .right
+        number.stringValue = value.map(String.init) ?? ""
+        numberWidth.constant = selecting || value != nil ? ((value ?? 0) > 99 ? 30 : 19) : 0
+        recolor()
         toolTip = row.tip
         let type = row.clip?.typeLabel ?? localized("Шаблон", "Snippet")
-        setAccessibilityLabel([type, displayTitle, row.secondary].compactMap { $0 }.joined(separator: ", "))
+        var labels = [type, displayTitle, row.secondary].compactMap { $0 }
+        if pinned { labels.append(localized("Закреплено", "Pinned")) }
+        if let rank {
+            labels.append(localized("Выбрано, номер \(rank)", "Selected, number \(rank)"))
+        } else if selecting {
+            labels.append(localized("Не выбрано", "Not selected"))
+        }
+        setAccessibilityLabel(labels.joined(separator: ", "))
     }
 }
 
@@ -176,6 +218,24 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
     private let search = NSTextField()
     private let glass = NSImageView()
     private let clearButton = NSButton()
+    private let multiple = NSButton()
+    private var multipleWidth: NSLayoutConstraint!
+    private var footerHeight: NSLayoutConstraint!
+    private let batchBar = NSStackView()
+    private let joinSeparator = NSPopUpButton(frame: .zero, pullsDown: false)
+    private let reverse = NSButton()
+    private let preview = NSButton()
+    private let sequential = NSButton()
+    private let next = NSButton()
+    private let cancel = NSButton()
+    private let previewScroll = NSScrollView()
+    private let previewText = NSTextView()
+    private(set) var selecting = false
+    private(set) var marked = [UUID]() {
+        didSet { ranks = Dictionary(uniqueKeysWithValues: marked.enumerated().map { ($0.element, $0.offset + 1) }) }
+    }
+    private var ranks = [UUID: Int]()
+    var previewing: Bool { !previewScroll.isHidden }
     private let scroll = NSScrollView()
     private let empty = NSTextField(wrappingLabelWithString: "")
     private let more = NSButton()
@@ -253,6 +313,12 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
         clearButton.target = self
         clearButton.action = #selector(resetSearch)
         clearButton.setAccessibilityLabel(localized("Очистить поиск", "Clear search"))
+        multiple.image = symbol("checklist", size: 16)
+        multiple.isBordered = false
+        multiple.bezelStyle = .accessoryBarAction
+        multiple.target = self
+        multiple.action = #selector(toggleSelectionMode)
+        multipleWidth = multiple.widthAnchor.constraint(equalToConstant: 28)
         search.setAccessibilityLabel(localized("Поиск", "Search"))
         more.image = symbol("gearshape", label: localized("Действия", "Actions"), size: 16)
         more.isBordered = false
@@ -279,7 +345,11 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
         let bottomRule = NSBox()
         topRule.boxType = .separator
         bottomRule.boxType = .separator
-        for v in [glass, search, clearButton, more, scroll, empty, footer, footerAction, topRule, bottomRule]
+        configureBatchBar()
+        for v in [
+            glass, search, clearButton, multiple, more, scroll, empty, previewScroll, batchBar, footer, footerAction,
+            topRule, bottomRule,
+        ]
             as [NSView]
         {
             v.translatesAutoresizingMaskIntoConstraints = false
@@ -308,6 +378,7 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
         scroll.documentView = table
+        footerHeight = bottomRule.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -36)
         NSLayoutConstraint.activate([
             glass.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 15),
             glass.widthAnchor.constraint(equalToConstant: 20),
@@ -317,9 +388,12 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
             search.heightAnchor.constraint(equalToConstant: 26),
             search.trailingAnchor.constraint(equalTo: clearButton.leadingAnchor, constant: -4),
             clearButton.centerYAnchor.constraint(equalTo: glass.centerYAnchor),
-            clearButton.trailingAnchor.constraint(equalTo: more.leadingAnchor, constant: -3),
+            clearButton.trailingAnchor.constraint(equalTo: multiple.leadingAnchor, constant: -3),
             clearButton.widthAnchor.constraint(equalToConstant: 21),
             clearButton.heightAnchor.constraint(equalToConstant: 21),
+            multiple.trailingAnchor.constraint(equalTo: more.leadingAnchor, constant: -3),
+            multiple.centerYAnchor.constraint(equalTo: more.centerYAnchor), multipleWidth,
+            multiple.heightAnchor.constraint(equalToConstant: 28),
             more.centerYAnchor.constraint(equalTo: search.centerYAnchor, constant: -1),
             more.widthAnchor.constraint(equalToConstant: 28),
             more.heightAnchor.constraint(equalToConstant: 28),
@@ -331,12 +405,20 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
             scroll.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 1),
             scroll.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -1),
             scroll.bottomAnchor.constraint(equalTo: bottomRule.topAnchor, constant: -6),
+            previewScroll.leadingAnchor.constraint(equalTo: scroll.leadingAnchor, constant: 10),
+            previewScroll.trailingAnchor.constraint(equalTo: scroll.trailingAnchor, constant: -10),
+            previewScroll.topAnchor.constraint(equalTo: scroll.topAnchor),
+            previewScroll.bottomAnchor.constraint(equalTo: scroll.bottomAnchor),
             empty.centerXAnchor.constraint(equalTo: scroll.centerXAnchor),
             empty.centerYAnchor.constraint(equalTo: scroll.centerYAnchor),
             empty.widthAnchor.constraint(lessThanOrEqualTo: box.widthAnchor, constant: -52),
             bottomRule.leadingAnchor.constraint(equalTo: box.leadingAnchor),
             bottomRule.trailingAnchor.constraint(equalTo: box.trailingAnchor),
-            bottomRule.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -36),
+            footerHeight,
+            batchBar.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 15),
+            batchBar.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -15),
+            batchBar.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -36),
+            batchBar.heightAnchor.constraint(equalToConstant: 31),
             footer.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 17),
             footer.centerYAnchor.constraint(equalTo: box.bottomAnchor, constant: -19),
             footer.trailingAnchor.constraint(lessThanOrEqualTo: footerAction.leadingAnchor, constant: -8),
@@ -362,12 +444,15 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
         panel.setAccessibilityTitle("Clips")
         connect()
     }
-    func open(_ scope: Scope, shortcut: KeyChord? = nil, at point: NSPoint? = nil) {
+    func open(_ scope: Scope, shortcut: KeyChord? = nil, at point: NSPoint? = nil, selecting: Bool = false) {
         if visible && self.scope == scope {
             hide()
             return
         }
         self.scope = scope
+        self.selecting = selecting && session.pasteQueue == nil && (scope == .main || scope == .history)
+        marked = []
+        closePreview()
         target = session.demo ? nil : session.target
         userMoved = false
         activeMods = []
@@ -378,12 +463,9 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
         more.setAccessibilityLabel(localized("Действия", "Actions"))
         clearButton.setAccessibilityLabel(localized("Очистить поиск", "Clear search"))
         table.setAccessibilityLabel(localized("Результаты", "Results"))
-        switch scope {
-        case .main: search.placeholderString = localized("История и шаблоны", "History and snippets")
-        case .history: search.placeholderString = localized("Поиск в истории", "Search history")
-        case .snippets: search.placeholderString = localized("Поиск в шаблонах", "Search snippets")
-        case .folder(let id): search.placeholderString = session.folders.first(where: { $0.id == id })?.displayName
-        }
+        joinSeparator.removeAllItems()
+        joinSeparator.addItems(withTitles: JoinSeparator.allCases.map(\.title))
+        updatePlaceholder()
         let anchor = point ?? NSEvent.mouseLocation
         let safe =
             (NSScreen.screens.first(where: { $0.frame.contains(anchor) }) ?? NSScreen.main)?.visibleFrame.insetBy(
@@ -421,6 +503,9 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
             self.clickMonitor = nil
         }
         if panel.isVisible { panel.orderOut(nil) }
+        selecting = false
+        marked = []
+        closePreview()
         results.removeAll()
         search.stringValue = ""
         table.reloadData()
@@ -458,12 +543,14 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
         let id = NSUserInterfaceItemIdentifier("item")
         let cell = tableView.makeView(withIdentifier: id, owner: nil) as? ResultCell ?? ResultCell(frame: .zero)
         cell.identifier = id
-        cell.configure(results[row], session.prefs)
+        let rank = results[row].clip.flatMap { ranks[$0.captureID] }
+        cell.configure(results[row], session.prefs, selecting: selecting, rank: rank)
         return cell
     }
 
     func tableViewSelectionDidChange(_ notification: Notification) { updateFooter() }
     private func refresh(keep: Bool) {
+        closePreview()
         let term = search.stringValue
         listVersion = session.listVersion
         clearButton.isHidden = term.isEmpty
@@ -481,10 +568,13 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
             return
         }
         let snapshot = session.snapshot
-        let currentScope = scope
-        if (snapshot.history.count > 100 || snapshot.snippetIndex.count > 30 || snapshot.folders.count > 60
-            || snapshot.folders.contains(where: { $0.snippets.count > 100 })) && !term.isEmpty
-        {
+        let currentScope = selecting ? .history : scope
+        let largeSnippets =
+            currentScope != .history
+            && (snapshot.snippetIndex.count > 30
+                || snapshot.folders.count > 60 || snapshot.folders.contains(where: { $0.snippets.count > 100 })
+                || snapshot.folders.reduce(0) { $0 + ($1.enabled ? $1.snippets.count : 0) } > 200)
+        if (snapshot.history.count > 100 || largeSnippets) && !term.isEmpty {
             let job = Task.detached(priority: .userInitiated) { snapshot.rows(currentScope, matching: term) }
             queryTask = job
             updateFooter()
@@ -497,16 +587,28 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
                 self.present(rows, keep: keep)
             }
         } else {
-            present(snapshot.rows(scope, matching: term), keep: keep)
+            present(snapshot.rows(currentScope, matching: term), keep: keep)
         }
     }
 
     private func present(_ rows: [Row], keep: Bool) {
         let current = keep && userMoved ? selectedItem : nil
         let index = selection
-        results = rows
+        if selecting {
+            let eligible = Set(session.history.filter { $0.canGroup(session.prefs) }.map(\.captureID))
+            if !marked.allSatisfy(eligible.contains) {
+                marked.removeAll { !eligible.contains($0) }
+                session.notify(localized("Выбор изменился. Проверьте записи", "Selection changed. Review the items."))
+            }
+            results = rows.filter { $0.clip.map { eligible.contains($0.captureID) } == true }
+        } else {
+            results = rows
+        }
         let blank = results.isEmpty
-        let height = min(maximumHeight, blank ? 190 : CGFloat(117 + min(results.count, 9) * 32))
+        let controls = selecting || session.pasteQueue != nil
+        let height = min(
+            maximumHeight,
+            max(controls ? 246 : 0, (blank ? 190 : CGFloat(117 + min(results.count, 9) * 32)) + (controls ? 36 : 0)))
         if abs(height - panel.frame.height) > 0.1 {
             var frame = panel.frame
             frame.origin.y = frame.maxY - height
@@ -517,6 +619,8 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
         if !search.stringValue.isEmpty {
             empty.stringValue = localized("Ничего не найдено", "No results")
             emptyAction = "resetSearch"
+        } else if selecting && !session.history.isEmpty {
+            empty.stringValue = localized("Нет доступных для выбора записей", "No items available for selection")
         } else if scope != .main && scope != .history {
             let any = session.folders.contains { !$0.snippets.isEmpty }
             empty.stringValue =
@@ -558,10 +662,13 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
         updateFooter()
         if let keys = deferredKeys {
             deferredKeys = nil
-            if !session.pendingPaste && session.writeProblem == nil && visible { activate(selection, keys: keys) }
+            if !selecting && !session.pendingPaste && session.writeProblem == nil && visible {
+                activate(selection, keys: keys)
+            }
         }
     }
     private func updateFooter() {
+        updateBatchBar()
         let isSelected = results.indices.contains(selection)
         footerAction.isEnabled = isSelected
         footerAction.isHidden = false
@@ -573,6 +680,31 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
                 : localized("Обновление списка", "Updating results")
             footerAction.isEnabled = false
             footerAction.isHidden = true
+            return
+        }
+        if selecting {
+            let count = marked.count
+            let plain = canJoin
+            footerAction.title =
+                canPaste
+                ? localized("Вставить вместе  ↩", "Paste together  ↩")
+                : localized("Скопировать  ↩", "Copy  ↩")
+            footerAction.isEnabled = plain && !session.denied
+            footerAction.isHidden = count == 0
+            let tip: String
+            if count == 0 {
+                tip = localized("Отмечайте записи мышью или пробелом", "Click items or press Space to select")
+            } else if !plain {
+                tip = localized(
+                    "Выбрано \(count). Для разных форматов — по очереди",
+                    "\(count) selected. Use the queue for mixed formats.")
+            } else if previewing {
+                tip = localized("Предпросмотр  ·  Esc к списку", "Preview  ·  Esc to go back")
+            } else {
+                tip = localized("Выбрано \(count)  ·  ⌘↑ ↓ порядок", "\(count) selected  ·  ⌘↑ ↓ reorder")
+            }
+            footer.stringValue = session.statusText ?? tip
+            footer.toolTip = footer.stringValue
             return
         }
         if isSelected {
@@ -656,6 +788,10 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
     private func activate(_ index: Int, keys: Set<KeyMod> = [], copy: Bool = false) {
         guard results.indices.contains(index) else { return }
         guard !loading else { return }
+        if selecting {
+            toggleMark(at: index)
+            return
+        }
         let pick = results[index].pick
         do {
             let verb = try session.resolve(pick, keys: keys, copyOnly: copy)
@@ -675,7 +811,9 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
         activate(sender.clickedRow, keys: NSEvent.modifierFlags.subtracting(held).keyMods)
     }
     @objc private func choose() {
-        if results.isEmpty, let emptyAction {
+        if selecting {
+            merge(copyOnly: false)
+        } else if results.isEmpty, let emptyAction {
             if emptyAction == "resetSearch" {
                 resetSearch()
             } else {
@@ -708,13 +846,59 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
         let mods = event.modifierFlags.subtracting(held).keyMods
         activeMods = mods
         if loading && [36, 76].contains(event.keyCode) {
-            if !event.isARepeat && deferredKeys == nil { deferredKeys = mods }
+            if !selecting && !event.isARepeat && deferredKeys == nil { deferredKeys = mods }
             return true
         }
         if loading && event.keyCode != 53 { return false }
+        if selecting && event.keyCode != 53 {
+            switch event.keyCode {
+            case 36, 76:
+                if !event.isARepeat {
+                    if mods == [.option] { enqueue() } else if mods.isEmpty { merge(copyOnly: false) }
+                }
+                return true
+            case 49
+            where mods == [.shift] || (mods.isEmpty && (search.stringValue.isEmpty || panel.firstResponder === table)):
+                if !event.isARepeat {
+                    if previewing { togglePreview() } else { toggleMark(at: selection) }
+                }
+                return true
+            case 125 where mods == [.command], 126 where mods == [.command]:
+                moveMark(event.keyCode == 125 ? 1 : -1)
+                return true
+            case 8 where mods == [.command]:
+                if let editor = panel.firstResponder as? NSTextView, editor.selectedRange.length > 0 { return false }
+                if !event.isARepeat { merge(copyOnly: true) }
+                return true
+            case 15 where mods == [.command]:
+                if !event.isARepeat { reverseOrder() }
+                return true
+            case 34 where mods == [.command]:
+                if !event.isARepeat { togglePreview() }
+                return true
+            case 51, 117:
+                return search.stringValue.isEmpty && mods == [.command]
+            default:
+                if previewing && event.keyCode != 37 { return false }
+            }
+        }
         switch event.keyCode {
         case 53:
-            if search.stringValue.isEmpty { hide() } else { searchFor("") }
+            if previewing {
+                togglePreview()
+            } else if !search.stringValue.isEmpty {
+                searchFor("")
+            } else if selecting {
+                toggleSelectionMode()
+            } else {
+                hide()
+            }
+        case 37 where mods == [.command]:
+            if !event.isARepeat { toggleSelectionMode() }
+        case 35 where mods == [.command]:
+            if !event.isARepeat { togglePin() }
+        case 45 where mods == [.command] && session.pasteQueue != nil:
+            if !event.isARepeat, target == session.pasteQueue?.destination { advance() }
         case 125: move(to: selection + 1, manual: true)
         case 126: move(to: selection <= 0 ? results.count - 1 : selection - 1, manual: true)
         case 116: move(to: max(0, selection - 9), manual: true)
@@ -740,7 +924,8 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
             hide()
             session.command?("settings")
         default:
-            if session.prefs.numericShortcuts, session.prefs.numbers, search.stringValue.isEmpty, mods.isEmpty,
+            if !selecting, session.prefs.numericShortcuts, session.prefs.numbers, search.stringValue.isEmpty,
+                mods.isEmpty,
                 let digit = Int(event.charactersIgnoringModifiers ?? ""),
                 let index = results.firstIndex(where: {
                     $0.number == (digit == 0 && !session.prefs.startZero ? 10 : digit)
@@ -824,10 +1009,33 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
         menu.delegate = self
         func add(_ id: String, _ title: String, _ icon: String) {
             let item = NSMenuItem(title: title, action: #selector(performAction(_:)), keyEquivalent: "")
+            if id == "pin" { item.keyEquivalent = "p" }
             item.target = self
             item.representedObject = id
             item.show(symbol(icon))
             menu.addItem(item)
+        }
+        if let clip = results[index].clip, !clip.hidden {
+            if !session.readOnly, clip.isPinned || clip.canGroup(session.prefs) {
+                add(
+                    "pin", clip.isPinned ? localized("Открепить", "Unpin") : localized("Закрепить", "Pin"),
+                    clip.isPinned ? "pin.slash" : "pin")
+            }
+            if clip.canGroup(session.prefs), session.pasteQueue == nil {
+                if selecting {
+                    let marked = ranks[clip.captureID] != nil
+                    add(
+                        "mark", marked ? localized("Снять отметку", "Deselect") : localized("Отметить", "Select"),
+                        marked ? "minus.circle" : "checkmark.circle")
+                    if marked {
+                        add("earlier", localized("Переместить раньше", "Move earlier"), "arrow.up")
+                        add("later", localized("Переместить позже", "Move later"), "arrow.down")
+                    }
+                    return menu
+                }
+                add("mark", localized("Выбрать несколько…", "Select multiple…"), "checklist")
+            }
+            if !menu.items.isEmpty { menu.addItem(.separator()) }
         }
         let canPaste = self.canPaste
         if canPaste {
@@ -886,6 +1094,18 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
     @objc private func performAction(_ item: NSMenuItem) {
         guard let action = item.representedObject as? String else { return }
         switch action {
+        case "pin": togglePin()
+        case "mark":
+            if !selecting {
+                guard results.indices.contains(selection), let clip = results[selection].clip, !loading else { return }
+                toggleSelectionMode()
+                if selecting { marked = [clip.captureID] }
+                redrawMarks()
+            } else {
+                toggleMark(at: selection)
+            }
+        case "earlier": moveMark(-1)
+        case "later": moveMark(1)
         case "details":
             let alert = NSAlert()
             alert.messageText = "Clips"
@@ -910,6 +1130,8 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
                 session.delete(id)
             }
         case "main", "history", "snippets":
+            selecting = false
+            marked = []
             scope = action == "history" ? .history : (action == "snippets" ? .snippets : .main)
             search.placeholderString = item.title
             searchFor("")
@@ -920,4 +1142,235 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
     }
 
     func connect() { panel.route = { [weak self] in self?.route($0) ?? false } }
+}
+
+extension SearchPanel {
+    private var canJoin: Bool {
+        !marked.isEmpty && !session.history.contains { ranks[$0.captureID] != nil && !$0.supportsPlain }
+    }
+
+    private var separator: JoinSeparator { JoinSeparator(rawValue: joinSeparator.indexOfSelectedItem) ?? .line }
+
+    private func configureBatchBar() {
+        batchBar.orientation = .horizontal
+        batchBar.alignment = .centerY
+        batchBar.spacing = 8
+        batchBar.isHidden = true
+        joinSeparator.controlSize = .small
+        joinSeparator.target = self
+        joinSeparator.action = #selector(changeSeparator)
+        for (button, action) in [
+            (reverse, #selector(reverseOrder)), (preview, #selector(togglePreview)), (sequential, #selector(enqueue)),
+            (next, #selector(advance)), (cancel, #selector(cancelSequence)),
+        ] {
+            button.controlSize = .small
+            button.bezelStyle = .rounded
+            button.font = .systemFont(ofSize: 12, weight: .medium)
+            button.target = self
+            button.action = action
+        }
+        for button in [reverse, preview] {
+            button.bezelStyle = .accessoryBarAction
+            button.isBordered = false
+            button.imagePosition = .imageOnly
+            button.widthAnchor.constraint(equalToConstant: 25).isActive = true
+            button.heightAnchor.constraint(equalToConstant: 25).isActive = true
+        }
+        reverse.image = symbol("arrow.up.arrow.down", size: 14)
+        preview.image = symbol("eye", size: 15)
+        batchBar.setViews([joinSeparator, reverse, preview, cancel], in: .leading)
+        batchBar.setViews([sequential, next], in: .trailing)
+        previewScroll.isHidden = true
+        previewScroll.drawsBackground = false
+        previewScroll.hasVerticalScroller = true
+        previewScroll.autohidesScrollers = true
+        previewText.isEditable = false
+        previewText.isRichText = false
+        previewText.isHorizontallyResizable = false
+        previewText.isVerticallyResizable = true
+        previewText.drawsBackground = false
+        previewText.textContainerInset = NSSize(width: 4, height: 6)
+        previewText.textContainer?.widthTracksTextView = true
+        previewText.autoresizingMask = [.width]
+        previewText.font = .systemFont(ofSize: 13)
+        previewScroll.documentView = previewText
+    }
+
+    private func updateBatchBar() {
+        let queue = session.pasteQueue
+        let allowed = (scope == .main || scope == .history) && queue == nil
+        multiple.isHidden = !allowed
+        multipleWidth.constant = allowed ? 28 : 0
+        multiple.contentTintColor = selecting ? .controlAccentColor : .secondaryLabelColor
+        let label =
+            selecting
+            ? localized("Завершить выбор", "End selection") : localized("Выбрать несколько", "Select multiple")
+        multiple.toolTip = label + "  ⌘L"
+        multiple.setAccessibilityLabel(label)
+        let busy = session.pendingPaste || loading
+        let expanded = selecting || queue != nil
+        batchBar.isHidden = !expanded
+        footerHeight.constant = expanded ? -72 : -36
+        guard expanded else { return }
+        for control in [joinSeparator, reverse, preview, sequential] as [NSControl] { control.isHidden = !selecting }
+        cancel.isHidden = selecting
+        next.isHidden = selecting
+        if selecting {
+            let join = canJoin
+            reverse.isEnabled = !busy && marked.count > 1
+            let reverseTitle = localized("Обратный порядок", "Reverse order")
+            reverse.toolTip = reverseTitle + "  ⌘R"
+            reverse.setAccessibilityLabel(reverseTitle)
+            preview.isEnabled = !busy && join
+            let previewTitle =
+                previewing ? localized("Вернуться к записям", "Back to items") : localized("Предпросмотр", "Preview")
+            preview.toolTip = previewTitle + "  ⌘I"
+            preview.setAccessibilityLabel(previewTitle)
+            preview.contentTintColor = previewing ? .controlAccentColor : .secondaryLabelColor
+            joinSeparator.isEnabled = !busy && (marked.isEmpty || join)
+            joinSeparator.setAccessibilityLabel(localized("Разделитель", "Separator"))
+            sequential.title = localized("По очереди  ⌥↩", "One by one  ⌥↩")
+            sequential.toolTip = localized(
+                "Начать с первой отметки. Далее — по команде", "Start with the first selection. Advance manually.")
+            sequential.isEnabled = !busy && !marked.isEmpty && !session.denied
+        } else if let queue {
+            cancel.title = localized("Отменить очередь", "Cancel queue")
+            let title =
+                target == queue.destination
+                ? localized("Далее", "Next") : localized("Продолжить здесь", "Continue here")
+            next.title = "\(title)  \(queue.progress)" + (target == queue.destination ? "  ⌘N" : "")
+            next.isEnabled = !busy
+        }
+    }
+
+    @objc private func toggleSelectionMode() {
+        guard session.pasteQueue == nil, scope == .main || scope == .history else { return }
+        selecting.toggle()
+        marked = []
+        deferredKeys = nil
+        userMoved = true
+        updatePlaceholder()
+        refresh(keep: true)
+        panel.makeFirstResponder(search)
+    }
+
+    private func updatePlaceholder() {
+        switch selecting ? .history : scope {
+        case .main: search.placeholderString = localized("История и шаблоны", "History and snippets")
+        case .history: search.placeholderString = localized("Поиск в истории", "Search history")
+        case .snippets: search.placeholderString = localized("Поиск в шаблонах", "Search snippets")
+        case .folder(let id): search.placeholderString = session.folders.first(where: { $0.id == id })?.displayName
+        }
+    }
+
+    private func togglePin() {
+        guard !loading, !previewing, results.indices.contains(selection), let clip = results[selection].clip,
+            !clip.hidden, !session.readOnly
+        else { return }
+        userMoved = true
+        session.setPinned(!clip.isPinned, captureID: clip.captureID)
+    }
+
+    private func toggleMark(at index: Int) {
+        guard !loading, !previewing, selecting, !session.pendingPaste, results.indices.contains(index),
+            let clip = results[index].clip, clip.canGroup(session.prefs)
+        else { return }
+        if let position = ranks[clip.captureID] {
+            marked.remove(at: position - 1)
+        } else {
+            marked.append(clip.captureID)
+        }
+        move(to: index, manual: true)
+        redrawMarks()
+    }
+
+    private func moveMark(_ direction: Int) {
+        guard !previewing, results.indices.contains(selection), let id = results[selection].clip?.captureID,
+            let rank = ranks[id], marked.indices.contains(rank - 1 + direction)
+        else { return }
+        marked.swapAt(rank - 1, rank - 1 + direction)
+        redrawMarks()
+    }
+
+    @objc private func reverseOrder() {
+        marked.reverse()
+        redrawMarks()
+    }
+
+    @objc private func changeSeparator() {
+        closePreview()
+        updateFooter()
+        panel.makeFirstResponder(search)
+    }
+
+    private func redrawMarks() {
+        closePreview()
+        table.reloadData(forRowIndexes: IndexSet(integersIn: results.indices), columnIndexes: [0])
+        updateFooter()
+        panel.makeFirstResponder(search)
+    }
+
+    private func closePreview() {
+        guard previewing else { return }
+        previewScroll.isHidden = true
+        previewText.string = ""
+        scroll.isHidden = results.isEmpty
+        empty.isHidden = !results.isEmpty
+    }
+
+    @objc private func togglePreview() {
+        if previewing {
+            changeSeparator()
+            return
+        }
+        guard selecting, !loading, !session.pendingPaste, canJoin else { return }
+        let version = searchRevision
+        let ids = marked
+        let join = separator
+        session.previewBatch(ids, separator: join) { [weak self] text in
+            guard let self, self.visible, self.selecting, self.searchRevision == version,
+                self.marked == ids, self.separator == join
+            else { return }
+            self.scroll.isHidden = true
+            self.empty.isHidden = true
+            self.previewScroll.isHidden = false
+            self.previewText.setAccessibilityLabel(localized("Предпросмотр", "Preview"))
+            self.previewText.string = text
+            self.previewText.scrollToBeginningOfDocument(nil)
+            self.updateFooter()
+        }
+    }
+
+    private func merge(copyOnly: Bool) {
+        guard selecting, !loading, !session.pendingPaste, !session.denied, canJoin else { return }
+        let items = marked
+        let join = separator
+        let version = searchRevision
+        session.join(items, separator: join, pid: target, copyOnly: copyOnly) { [weak self] in
+            guard let self, self.visible, self.selecting, self.searchRevision == version,
+                self.marked == items, self.separator == join
+            else { return false }
+            self.hide()
+            return true
+        }
+    }
+
+    @objc private func enqueue() {
+        guard selecting, !loading, !session.pendingPaste, !session.denied, !marked.isEmpty else { return }
+        let items = marked
+        hide()
+        session.startQueue(items, pid: target)
+    }
+
+    @objc private func advance() {
+        guard !loading, !session.pendingPaste, session.pasteQueue != nil else { return }
+        hide()
+        session.nextPaste(pid: target, confirmSwitch: true)
+    }
+
+    @objc private func cancelSequence() {
+        session.cancelQueue()
+        panel.makeFirstResponder(search)
+        refresh(keep: true)
+    }
 }

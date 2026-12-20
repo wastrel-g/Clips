@@ -64,6 +64,38 @@ Right-click a result to see its actions. Named links offer separate commands for
 
 **Paste and delete** keeps the entry until you confirm deletion for an external app. Check the paste first, then choose **Delete pasted item** in the Clips menu or the search panel’s actions menu. An accepted text replacement in the Clips editor can be verified directly. For ten seconds after deletion you can restore an ordinary item that fits within 16 MiB and the current history limits. Confidential or larger entries require confirmation before permanent deletion.
 
+## Working with several items
+
+These commands are available in Clips 1.0.4 and later. Press ⇧⌘V to open the panel. If you use the standard menu, choose **Search** or **Select multiple…**.
+
+**Pin an item.** Select a history entry and press ⌘P or right-click it and choose **Pin**. Press ⌘P again to unpin. Pins appear at the top and in their own section in the standard menu. Pinning preserves history order for substitutions such as `{{history:1}}`.
+
+Pins count toward both history limits and survive scheduled cleanup and clearing on quit. When history fills up, Clips removes older unpinned items first. If pins fill the available space, increase the limits or unpin some items. To remove everything, clear history manually and choose **Clear all, including pinned items**. Confidential items cannot be pinned or included in a selection.
+
+**Join text.** Press ⌘L or click the checklist by the search field. Click items in the order you want to use them. The numbers show the order of your selection. You can search between selections and keep items that are currently filtered out.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="dark-selection-en.png">
+  <img src="light-selection-en.png" width="458" alt="Three history items numbered in selection order, with a separator menu and a One by one button">
+</picture>
+
+| In selection mode | Action |
+| --- | --- |
+| Space with an empty query, or ⇧Space | Select or deselect an item |
+| ⌘↑ and ⌘↓ | Move a marked item earlier or later |
+| ⌘R | Reverse the order |
+| ⌘I | Toggle the preview |
+| Return | Paste together, or copy when automatic paste is off |
+| ⌘C | Copy the result when no search text is selected |
+| ⌥Return | Start the queue |
+| Esc | Close the preview, clear the query or leave selection mode |
+
+Choose a new line, blank line, space, comma and space, tab or no separator. The preview shows the first 16,000 characters. Joining uses the full plain text up to your per-item limit. For items without text, use the queue.
+
+**One by one.** For example, focus the first field of a form, select a name, phone number and address, and choose **One by one**. Clips prepares the name immediately. Move to the next field and choose **Next** in the Clips menu or open the panel and press ⌘N. Repeat for the address. When pasting manually, press ⌘V after each step. You control when to switch fields.
+
+You can assign a global shortcut for **Next queued item** in settings. It is unassigned by default. After switching apps, choose **Continue here** or return to the original app. **Cancel queue** keeps all original items. The queue lives in memory and stops on session lock, cleanup or removal or replacement of a pending item. Verify each field before submitting a form.
+
 ## Import from Clipy
 
 Quit Clipy. Open **General** in Clips, find **Import from Clipy** and click **Choose database**. For Clipy 1.4.2, the usual database path is
