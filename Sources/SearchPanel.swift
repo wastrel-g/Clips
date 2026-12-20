@@ -118,6 +118,9 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
     private var scope = Scope.main
     private var results = [Row]()
     private var target: pid_t?
+    private var canPaste: Bool {
+        session.prefs.automatic && (session.demo ? !session.needsAccessibility : PasteTarget.canPaste(to: target))
+    }
     private var held: NSEvent.ModifierFlags = []
     private var observation: AnyCancellable?
     private var menuOpen = false
@@ -274,6 +277,8 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
         }
         self.scope = scope
         target = session.demo ? nil : session.target
+        let action = canPaste ? localized("Вставить", "Paste") : localized("Скопировать", "Copy")
+        footerAction.title = action + "  ↩"
         held = NSEvent.modifierFlags.intersection(shortcut?.modifiers ?? [])
         search.stringValue = ""
         search.setAccessibilityLabel(localized("Поиск", "Search"))
@@ -396,10 +401,6 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
     }
     private func updateFooter() {
         let isSelected = results.indices.contains(selection)
-        let title =
-            session.prefs.automatic && !session.needsAccessibility
-            ? localized("Вставить", "Paste") : localized("Скопировать", "Copy")
-        footerAction.title = title + "  ↩"
         footerAction.isEnabled = isSelected
         footerAction.isHidden = results.isEmpty
         if let message = session.message {
@@ -538,13 +539,13 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
             item.show(symbol(icon))
             menu.addItem(item)
         }
-        if session.prefs.automatic && !session.needsAccessibility {
+        let canPaste = self.canPaste
+        if canPaste {
             add("choose", localized("Вставить", "Paste"), "doc.on.clipboard")
         }
         add("copy", localized("Скопировать", "Copy"), "doc.on.doc")
         if let clip = results[index].clip {
             if [.text, .rtf, .url].contains(clip.kind) {
-                let canPaste = session.prefs.automatic && !session.needsAccessibility
                 add(
                     "plain",
                     canPaste

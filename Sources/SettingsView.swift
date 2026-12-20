@@ -82,6 +82,19 @@ struct SettingsView: View {
     private func note(_ text: String) -> some View {
         Text(text).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
     }
+    private var pasteInstructions: String {
+        if #available(macOS 27.3, *) {
+            if !session.needsAccessibility {
+                return localized("Приложения для автовставки", "Apps for automatic paste")
+            }
+            return localized(
+                "Нажмите «+», добавьте Clips и выберите приложения\nДля ручной вставки нажмите ⌘V",
+                "Click + to add Clips, then choose apps for automatic paste\nPress ⌘V to paste manually")
+        }
+        return localized(
+            "Разрешите Clips управлять приложениями\nДля ручной вставки нажмите ⌘V",
+            "Allow Clips to control apps for automatic paste\nPress ⌘V to paste manually")
+    }
     @ViewBuilder private var general: some View {
         if session.denied {
             Section {
@@ -100,14 +113,12 @@ struct SettingsView: View {
                 localized("Вставлять сразу после выбора", "Paste automatically after selection"),
                 isOn: $session.prefs.automatic
             )
-            if session.needsAccessibility {
+            if session.showsPasteSettings {
                 HStack {
-                    note(
-                        localized(
-                            "Для автовставки нужен универсальный доступ\nПока можно вставлять через ⌘V",
-                            "Allow Accessibility for automatic paste\nYou can use ⌘V in the meantime"))
+                    note(pasteInstructions)
                     Spacer()
-                    Button(localized("Разрешить", "Allow")) { session.accessibilitySettings() }
+                    Button(localized("Открыть настройки", "Open Settings")) { session.accessibilitySettings() }
+                        .fixedSize()
                 }
             }
             Toggle(
@@ -474,6 +485,9 @@ extension SettingsView {
                     "History and snippets are encrypted on this Mac\nThe key is stored in Keychain"))
         }
         Section(localized("Обновления", "Updates")) {
+            UpdateControls(updater: session.updater)
+        }
+        DisclosureGroup(localized("Проверка локальной папки", "Local folder checks")) {
             LabeledContent(localized("Папка с версиями", "Releases folder")) {
                 if let url = session.prefs.updateDirectory {
                     Text(url.lastPathComponent).lineLimit(1).help(url.path)
@@ -501,13 +515,43 @@ extension SettingsView {
                     Text(date, style: .date).foregroundStyle(.secondary)
                 }
                 Spacer()
-                Button(localized("Проверить сейчас", "Check now")) { session.command?("manualUpdate") }
+                Button(localized("Проверить папку", "Check folder")) { session.command?("manualUpdate") }
                     .disabled(session.checkingUpdate)
             }
+            note(
+                localized(
+                    "Clips показывает найденную в папке версию в Finder",
+                    "Clips shows newer versions from this folder in Finder"))
         }
-        note(
+    }
+}
+
+private struct UpdateControls: View {
+    @ObservedObject var updater: AppUpdater
+
+    var body: some View {
+        Toggle(
+            localized("Устанавливать обновления автоматически", "Install updates automatically"),
+            isOn: Binding(get: { updater.automatic }, set: updater.setAutomatic)
+        )
+        .toggleStyle(.checkbox)
+        .disabled(updater.status.busy && !updater.automatic)
+        .help(
             localized(
-                "Clips проверяет выбранную папку и показывает новую версию в Finder",
-                "Clips checks the selected folder and shows new versions in Finder"))
+                "Clips проверяет GitHub раз в сутки и перезапускается после установки",
+                "Clips checks GitHub daily and restarts after installing an update"))
+        HStack(spacing: 8) {
+            if updater.status.busy { ProgressView().controlSize(.small) }
+            Text(updater.status.detail)
+                .font(.callout).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 4)
+            Button(localized("Проверить версию", "Check for Updates")) { updater.check() }
+                .disabled(updater.status.busy)
+            if case .available = updater.status {
+                Button(localized("Скачать обновление", "Download Update")) { updater.download() }
+                    .buttonStyle(.borderedProminent)
+            }
+        }
     }
 }

@@ -27,9 +27,13 @@ To find a link you copied earlier, press <kbd>⇧⌘V</kbd> and type part of the
 2. Drag Clips onto the Applications folder on the right, or press <kbd>Return</kbd>.
 3. Open Clips from Applications. A clipboard icon will appear in the menu bar.
 
-Clips supports English and Russian. The standalone installer is in Russian. You can also install Clips through Finder using [Clips.dmg](https://github.com/wastrel-g/Clips/releases/latest/download/Clips.dmg).
+Clips supports English and Russian. The standalone installer is in Russian and keeps any existing copy in place.
 
-Allow clipboard reading if macOS asks. For automatic paste, open **General** in Clips, turn on **Paste automatically after selection** and click **Allow**. Manual paste with <kbd>⌘V</kbd> works without Accessibility access.
+**Updating from 1.0.1?** Quit Clips, open [Clips.dmg](https://github.com/wastrel-g/Clips/releases/latest/download/Clips.dmg), drag Clips to Applications and choose **Replace**. Open Clips from Applications again.
+
+Starting with 1.0.2, open **About** and click **Check for Updates**. Click **Download Update** to install and restart Clips. Turn on **Install updates automatically** for [daily background updates](docs/README.en.md#updating-clips).
+
+Allow clipboard reading if macOS asks. To set up [automatic paste](docs/README.en.md#automatic-paste), go to **General** in Clips, turn on **Paste automatically after selection** and click **Open Settings**. You can always paste manually with <kbd>⌘V</kbd>.
 
 The app and installer are signed locally without a Developer ID certificate or Apple notarization. See [Apple’s guidance on unverified apps](https://support.apple.com/guide/mac-help/mh40616/mac) if macOS displays a warning. The [release page](https://github.com/wastrel-g/Clips/releases/latest) includes SHA-256 checksums and a standalone app archive.
 
@@ -60,9 +64,11 @@ Moving from Clipy? Quit Clipy, open **General** in Clips and click **Choose data
 
 Clips encrypts history and snippets on your Mac and stores the key in Keychain. By default, Clips keeps 30 entries, skips items marked as confidential and excludes several password managers. Some apps leave sensitive text unmarked. Pause recording before copying secrets.
 
+Automatic updates are off by default. Update checks fetch a signed file from GitHub. Clipboard contents and snippets stay on your Mac.
+
 ## Build from source
 
-On a Mac with Command Line Tools installed, run these commands from the repository root.
+With Command Line Tools and the macOS 27.3 SDK or later, run these commands from the repository root.
 
 ```sh
 make test

@@ -39,6 +39,7 @@ enum SettingsPane: String, CaseIterable {
 
 @MainActor
 final class SettingsWindow: NSObject, NSToolbarDelegate {
+    static let minimumWidth: CGFloat = 605
     let window = NSWindow(
         contentRect: .init(x: 0, y: 0, width: 636, height: 548),
         styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
@@ -57,8 +58,6 @@ final class SettingsWindow: NSObject, NSToolbarDelegate {
         toolbar.allowsUserCustomization = false
         toolbar.autosavesConfiguration = false
         window.toolbar = toolbar
-        window.contentMinSize = NSSize(width: 605, height: 356)
-        window.contentMaxSize = NSSize(width: 780, height: 850)
         window.center()
         if !session.demo { window.setFrameAutosaveName("ClipsSettingsWindow") }
         select(.general)
@@ -84,13 +83,15 @@ final class SettingsWindow: NSObject, NSToolbarDelegate {
         pane = p
         toolbar.selectedItemIdentifier = p.id
         window.title = p.title
-        let host = NSHostingView(rootView: SettingsView(session: session, pane: p))
-        host.sizingOptions = []
+        let host = NSHostingView(
+            rootView: SettingsView(session: session, pane: p)
+                .frame(minWidth: Self.minimumWidth, maxWidth: 780, minHeight: 356, maxHeight: 850))
+        host.sizingOptions = [.minSize, .maxSize]
         window.contentView = host
         let preferred: CGFloat
         switch p {
-        case .general: preferred = session.needsAccessibility ? 522 : 462
-        case .about: preferred = 402
+        case .general: preferred = session.showsPasteSettings ? 522 : 462
+        case .about: preferred = 380
         case .menu: preferred = 630
         case .shortcuts: preferred = 698
         case .types: preferred = 503

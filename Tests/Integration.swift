@@ -17,6 +17,55 @@ private func drain(_ session: Session) throws {
 }
 
 @MainActor
+private func checkPastePermissions(_ session: Session) throws {
+    let privacy = "x-apple.systempreferences:com.apple.preference.security"
+    let pane = privacy + "?Privacy_Accessibility"
+    var opened = [String]()
+    session.needsAccessibility = true
+    try expect(session.showsPasteSettings, "show the permission button when access is missing")
+    session.accessibilitySettings { url in
+        opened.append(url.absoluteString)
+        return true
+    }
+    try expect(opened == [pane] && session.message == nil, "open the paste permission pane directly")
+    try expect(session.needsAccessibility, "opening settings does not imply consent")
+    for fallback in [true, false] {
+        opened.removeAll()
+        session.accessibilitySettings { url in
+            opened.append(url.absoluteString)
+            return fallback && url.absoluteString == privacy
+        }
+        try expect(opened == [pane, privacy], "fall back to Privacy & Security")
+        try expect(session.message?.isEmpty == false, "show a manual route if the pane cannot be opened")
+        session.message = nil
+    }
+    session.prefs.automatic = false
+    try expect(!session.showsPasteSettings, "manual paste needs no permission prompt")
+    session.prefs.automatic = true
+    session.needsAccessibility = false
+    try expect(!PasteTarget.canPaste(to: nil) && !PasteTarget.canPaste(to: 0), "no valid paste target")
+    try expect(PasteTarget.canPaste(to: getpid()), "local editor needs no access to other apps")
+    if #available(macOS 27.3, *) {
+        try expect(session.showsPasteSettings, "keep app selection available with partial access")
+        let key = kAXTrustedCheckOptionTargetBundleIdentifier as String
+        func approved(_ options: CFDictionary?) -> Bool {
+            guard let options = options as? [String: String], options.count == 1 else { return false }
+            return options[key] == "test.editor"
+        }
+        try expect(PasteTarget.allowsPaste(in: "test.editor", check: approved), "check the selected app silently")
+        try expect(!PasteTarget.allowsPaste(in: "test.mail", check: approved), "another app is not covered")
+        try expect(!PasteTarget.allowsPaste(in: nil, check: approved), "an unknown app cannot use partial access")
+        try expect(
+            PasteTarget.allowsPaste(in: nil) { options in
+                (options as? [String: String]) == [key: kAXTrustedCheckTargetAllApplications as String]
+            }, "an unidentified target requires existing access to all apps")
+    } else {
+        try expect(!session.showsPasteSettings, "hide the prompt when legacy access is granted")
+        try expect(PasteTarget.allowsPaste(in: "test.editor") { $0 == nil }, "legacy check does not prompt")
+    }
+}
+
+@MainActor
 func checkIntegration(_ directory: URL) throws {
     let app = NSApplication.shared
     app.setActivationPolicy(.prohibited)
@@ -32,6 +81,7 @@ func checkIntegration(_ directory: URL) throws {
     let library = try Library(vault)
     try publish("before launch")
     let session = try Session(library: library, board: board, defaults: prefs, demo: true)
+    try checkPastePermissions(session)
     session.prefs.ocr = false
     session.prefs.maxItems = 0
     try expect(session.prefs.maxItems == 1, "normalize through published prefs")

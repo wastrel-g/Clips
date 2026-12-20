@@ -45,7 +45,10 @@ enum Preview {
             return event
         }
         if let eventHandler { retained.append(eventHandler as AnyObject) }
-        if CommandLine.arguments.contains("--settings") {
+        if CommandLine.arguments.contains("--paste-settings") {
+            session.needsAccessibility = true
+            settings.show(.general)
+        } else if CommandLine.arguments.contains("--settings") {
             settings.show(.shortcuts)
         } else {
             search.open(.main, at: NSPoint(x: 240, y: 650))
@@ -164,6 +167,17 @@ enum Preview {
             settings.show(.general)
             try snapshot(settings.window, prefix + "start")
             app.needsAccessibility = false
+            settings.show(.about)
+            let example = AppRelease(
+                identifier: "preview", version: "1.0.3", build: 4, size: 1, sha256: Data(count: 32))
+            for (name, state) in [
+                ("check", AppUpdater.Status.checking), ("available", .available(example)), ("current", .current),
+                ("offline", .failed(.connection)),
+            ] {
+                app.updater.preview(state)
+                try snapshot(settings.window, prefix + "update-" + name)
+            }
+            app.updater.preview(.idle)
             settings.window.orderOut(nil)
         }
         app.prefs.theme = .light
@@ -186,6 +200,23 @@ enum Preview {
         settings.refreshLanguage()
         settings.show(.general)
         try snapshot(settings.window, "english-general")
+        app.needsAccessibility = true
+        settings.show(.general)
+        try snapshot(settings.window, "english-start")
+        app.prefs.theme = .dark
+        let frame = settings.window.frame
+        settings.window.setContentSize(NSSize(width: SettingsWindow.minimumWidth, height: 522))
+        try snapshot(settings.window, "english-start-dark")
+        settings.show(.about)
+        app.updater.preview(
+            .available(
+                AppRelease(
+                    identifier: "preview", version: "1.0.3", build: 4, size: 1, sha256: Data(count: 32))))
+        try snapshot(settings.window, "english-update")
+        app.updater.preview(.idle)
+        settings.window.setFrame(frame, display: false)
+        app.prefs.theme = .light
+        app.needsAccessibility = false
         settings.window.orderOut(nil)
         let emptySession = try Session(
             library: Library(Vault(key: SymmetricKey(size: .bits256))), board: .withUniqueName(), defaults: nil,

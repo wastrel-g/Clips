@@ -1,0 +1,64 @@
+import CryptoKit
+import Foundation
+
+// Prepare two independently built test applications with a throwaway signing key.
+@main
+enum UpdateFixture {
+    static func run(_ binary: String, _ arguments: [String]) throws {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: binary)
+        process.arguments = arguments
+        try process.run()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else { throw UpdateError.install }
+    }
+
+    static func main() throws {
+        let args = CommandLine.arguments
+        let fs = FileManager.default
+        let root = URL(fileURLWithPath: args[1], isDirectory: true)
+        let key = Curve25519.Signing.PrivateKey()
+        let id = "dev.wstrl.Clips.updatecheck." + UUID().uuidString
+        let template = try Data(contentsOf: URL(fileURLWithPath: "Resources/Info.plist"))
+        for (index, directory) in ["Applications", "release"].enumerated() {
+            let folder = root.appendingPathComponent(directory)
+            let app = folder.appendingPathComponent("Clips.app")
+            let contents = app.appendingPathComponent("Contents")
+            try fs.createDirectory(at: contents.appendingPathComponent("MacOS"), withIntermediateDirectories: true)
+            try fs.createDirectory(at: contents.appendingPathComponent("Resources"), withIntermediateDirectories: true)
+            let executable = contents.appendingPathComponent("MacOS/Clips")
+            try fs.copyItem(at: URL(fileURLWithPath: args[index + 2]), to: executable)
+            try fs.copyItem(
+                at: URL(fileURLWithPath: "build/Clips.icns"),
+                to: contents.appendingPathComponent("Resources/Clips.icns"))
+            guard var values = try PropertyListSerialization.propertyList(from: template, format: nil) as? [String: Any]
+            else { throw UpdateError.invalid }
+            let version = "1.0.\(index + 1)"
+            values["CFBundleIdentifier"] = id
+            values["CFBundleName"] = "Clips Update Check"
+            values["CFBundleDisplayName"] = "Clips Update Check"
+            values["CFBundleShortVersionString"] = version
+            values["CFBundleVersion"] = String(index + 2)
+            values["ClipsUpdatePublicKey"] = key.publicKey.rawRepresentation.base64EncodedString()
+            try PropertyListSerialization.data(fromPropertyList: values, format: .xml, options: 0)
+                .write(to: contents.appendingPathComponent("Info.plist"))
+            try run("/usr/bin/codesign", ["--force", "--options", "runtime", "--timestamp=none", "-s", "-", app.path])
+            if index == 1 {
+                let zip = folder.appendingPathComponent("Clips.zip")
+                try run("/usr/bin/ditto", ["-c", "-k", "--keepParent", app.path, zip.path])
+                let data = try Data(contentsOf: zip)
+                let release = AppRelease(
+                    identifier: id, version: version, build: 3, size: data.count,
+                    sha256: Data(SHA256.hash(data: data)))
+                try release.signed(by: key).write(to: folder.appendingPathComponent("Clips-update.json"))
+                let installed = try InstalledApp(at: root.appendingPathComponent("Applications/Clips.app"))
+                let staged = try StagedUpdate(archive: data, current: installed, release: release)
+                try staged.replace()
+                guard try InstalledApp(at: installed.url).version == "1.0.2" else { throw UpdateError.install }
+                try staged.restore()
+                guard try InstalledApp(at: installed.url) == installed else { throw UpdateError.restart }
+                print("PASS atomic replacement and rollback in an isolated folder")
+            }
+        }
+    }
+}

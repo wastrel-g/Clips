@@ -117,6 +117,22 @@ final class HotKeys {
 }
 
 enum PasteTarget {
+    // On macOS 27.3 a positive general trust check can cover just one application.
+    static func allowsPaste(
+        in bundleID: String?, check: (CFDictionary?) -> Bool = AXIsProcessTrustedWithOptions
+    ) -> Bool {
+        guard #available(macOS 27.3, *) else { return check(nil) }
+        let target = bundleID ?? (kAXTrustedCheckTargetAllApplications as String)
+        return check([kAXTrustedCheckOptionTargetBundleIdentifier as String: target] as CFDictionary)
+    }
+
+    @MainActor static func canPaste(to pid: pid_t?) -> Bool {
+        guard let pid, pid > 0 else { return false }
+        if pid == getpid() { return true }
+        guard let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated else { return false }
+        return allowsPaste(in: app.bundleIdentifier)
+    }
+
     // Resolve the shortcut under the Command layer (including Command-QWERTY layouts).
     @MainActor static func pasteKeyCode() -> CGKeyCode {
         let fallback = CGKeyCode(kVK_ANSI_V)
@@ -158,8 +174,7 @@ enum PasteTarget {
             return true
         }
         let key = pasteKeyCode()
-        guard pid > 0, AXIsProcessTrusted(),
-            NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid, canPaste(to: pid),
             let source = CGEventSource(stateID: .privateState),
             let down = CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: true),
             let up = CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: false)

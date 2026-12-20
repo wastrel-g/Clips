@@ -52,6 +52,7 @@ final class Session: NSObject, ObservableObject {
     var command: ((String) -> Void)?
     private(set) var hotKeys: HotKeys?
     let demo: Bool
+    let updater: AppUpdater
     let store: WorkQueue
     let board: NSPasteboard
     var monitor: BoardMonitor
@@ -78,8 +79,11 @@ final class Session: NSObject, ObservableObject {
     var blocked: Bool { protectedSession || prefs.paused || denied }
     var storageBytes: Int { history.reduce(0) { $0 + $1.footprint } }
 
-    init(library: Library, board: NSPasteboard, defaults: UserDefaults?, demo: Bool = false) throws {
+    init(
+        library: Library, board: NSPasteboard, defaults: UserDefaults?, demo: Bool = false, updater: AppUpdater? = nil
+    ) throws {
         self.demo = demo
+        self.updater = updater ?? AppUpdater(defaults: demo ? nil : defaults)
         self.board = board
         self.defaults = defaults
         var p = Preferences()
@@ -173,17 +177,18 @@ final class Session: NSObject, ObservableObject {
         housekeeping = maintenance
     }
 
-    func finish() throws {
+    func finish(forUpdate: Bool = false) throws {
         saveTask?.cancel()
         captureEpoch &+= 1
         pasteEpoch &+= 1
-        let clear = prefs.clearOnQuit
+        let clear = prefs.clearOnQuit && !forUpdate
         let copy = folders
         let save = folderVersion != savedVersion
         try store.finish { library in
             if save { try library.saveFolders(copy) }
             if clear { try library.clear() }
         }
+        if !forUpdate { updater.stop() }
         timer?.invalidate()
         housekeeping?.invalidate()
         timer = nil
@@ -191,7 +196,7 @@ final class Session: NSObject, ObservableObject {
         watcher.setEnabled(false)
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         hotKeys?.invalidate()
-        if demo { board.releaseGlobally() }
+        if demo && !forUpdate { board.releaseGlobally() }
     }
 
     func preferencesChanged(_ old: Preferences) {
@@ -256,15 +261,34 @@ final class Session: NSObject, ObservableObject {
                     "Move Clips into Applications and retry changing the login item"))
         }
     }
-    func accessibilitySettings() {
-        guard !demo else { return }
-        let prompt = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
-        _ = AXIsProcessTrustedWithOptions([prompt: true] as CFDictionary)
-        updatePermissions()
+    var showsPasteSettings: Bool {
+        guard prefs.automatic else { return false }
+        if #available(macOS 27.3, *) { return true }
+        return needsAccessibility
+    }
+    private var pastePermissionPane: String {
+        if #available(macOS 27.3, *) {
+            return localized("Обход защиты системы и приложений", "System & App Protection Override")
+        }
+        if #available(macOS 27, *) {
+            return localized("Управление устройством и доступ к данным", "Device Control and Data Access")
+        }
+        return localized("Универсальный доступ", "Accessibility")
+    }
+    func accessibilitySettings(open: (URL) -> Bool = { NSWorkspace.shared.open($0) }) {
+        // A prompt alone may never appear, especially after an earlier request.
+        let privacy = "x-apple.systempreferences:com.apple.preference.security"
+        if let page = URL(string: privacy + "?Privacy_Accessibility"), open(page) { return }
+        if let parent = URL(string: privacy) { _ = open(parent) }
+        notify(
+            localized(
+                "В системных настройках откройте «Конфиденциальность и безопасность», затем «\(pastePermissionPane)»",
+                "In System Settings, open Privacy & Security and select \(pastePermissionPane)"))
     }
     private func maintain() {
         if let time = clearDeadline, time <= Date() { clear() }
         if lastPause && !prefs.paused { prefs.pausedUntil = nil }
+        if !protectedSession { updater.tick() }
         if prefs.checkEvery > 0, prefs.updateDirectory != nil, !checkingUpdate,
             Date().timeIntervalSince(prefs.lastChecked ?? .distantPast) >= Double(prefs.checkEvery)
         {
@@ -650,9 +674,9 @@ extension Session {
                             throw Issue.missing
                         }
                         if value.concealed && prefs.protect { throw Issue.privacy }
-                        let automatic =
-                            !copyOnly && prefs.automatic && !demo && (!needsAccessibility || pid == getpid())
-                        if automatic && (pid == nil || pid != target) { throw Issue.target }
+                        let requested = !copyOnly && prefs.automatic && !demo
+                        if requested && pid != target { throw Issue.target }
+                        let automatic = requested && PasteTarget.canPaste(to: pid)
                         try monitor.write(value, to: board, expected: count)
                         let posted =
                             automatic

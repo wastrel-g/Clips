@@ -34,6 +34,7 @@ struct Tests {
         try checkRules()
         try checkSnippets()
         try checkIntegration(dir)
+        try checkReleaseUpdates(dir)
         try checkSearchDeletion()
         try checkClipyTransfer(dir)
         try checkMedia(dir)

@@ -13,7 +13,7 @@ SOURCES := $(sort $(wildcard Sources/*.swift))
 LIB := $(filter-out Sources/Main.swift,$(SOURCES))
 SIGN_IDENTITY ?= -
 
-.PHONY: app test run check verify preview zip dmg installer installer-check package clean format lint
+.PHONY: app test run check verify preview zip dmg installer installer-check update-check update-feed package clean format lint
 app: $(CONTENT)/_CodeSignature/CodeResources
 
 $(BUILD):
@@ -52,6 +52,24 @@ $(BUILD)/tests: $(LIB) $(wildcard Tests/*.swift) Makefile | $(BUILD)
 
 test: $(BUILD)/tests
 	$(BUILD)/tests
+
+$(BUILD)/update-old: $(SOURCES) Tools/UpdateChecks.swift Makefile | $(BUILD)
+	$(SWIFT) $(FLAGS) -D UPDATE_CHECK $(SOURCES) Tools/UpdateChecks.swift -o $@
+
+$(BUILD)/update-new: $(SOURCES) Tools/UpdateChecks.swift Makefile | $(BUILD)
+	$(SWIFT) $(FLAGS) -D UPDATE_CHECK -D UPDATED_FIXTURE $(SOURCES) Tools/UpdateChecks.swift -o $@
+
+$(BUILD)/update-fixture: Sources/Release.swift Sources/UpdateInstallation.swift Tools/UpdateFixture.swift Makefile | $(BUILD)
+	$(SWIFT) $(FLAGS) Sources/Release.swift Sources/UpdateInstallation.swift Tools/UpdateFixture.swift -o $@
+
+update-check: $(BUILD)/update-old $(BUILD)/update-new $(BUILD)/update-fixture $(BUILD)/Clips.icns
+	Tools/UpdateCheck.sh
+
+$(BUILD)/sign-update: Sources/Release.swift Tools/SignUpdate.swift | $(BUILD)
+	$(SWIFT) $(FLAGS) Sources/Release.swift Tools/SignUpdate.swift -o $@
+
+update-feed: package $(BUILD)/sign-update
+	$(BUILD)/sign-update $(CONTENT)/Info.plist $(BUILD)/Clips.zip $(BUILD)/Clips-update.json
 
 $(BUILD)/preview-bin: $(SOURCES) Tools/Preview.swift Makefile | $(BUILD)
 	$(SWIFT) $(FLAGS) -D PREVIEW $(SOURCES) Tools/Preview.swift -o $@

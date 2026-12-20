@@ -19,6 +19,8 @@ final class AppController: NSObject, NSApplicationDelegate {
     private var editor: EditorWindow?
     private var search: SearchPanel?
     private var quitting = false
+    private var restarting = false
+    private let relaunch = UpdateRelaunch(arguments: CommandLine.arguments)
     private var menuLanguage: Language = .automatic
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -49,6 +51,21 @@ final class AppController: NSObject, NSApplicationDelegate {
                             && ($0.launchDate ?? .distantPast) <= (NSRunningApplication.current.launchDate ?? Date())
                     })
             {
+                if let relaunch, relaunch.previousPID == first.processIdentifier {
+                    // Finish launching so Launch Services can report success to the retiring copy.
+                    Task {
+                        for _ in 0..<300 {
+                            // Launch Services can keep the old bundle's running record after its process exits.
+                            if first.isTerminated || (getpgid(relaunch.previousPID) == -1 && errno == ESRCH) {
+                                load()
+                                return
+                            }
+                            try? await Task.sleep(nanoseconds: 100_000_000)
+                        }
+                        NSApp.terminate(nil)
+                    }
+                    return
+                }
                 first.activate(options: [])
                 NSApp.terminate(nil)
                 return
@@ -59,9 +76,25 @@ final class AppController: NSObject, NSApplicationDelegate {
 
     private func load() {
         do {
-            let library = try Library(Vault.local())
-            let session = try Session(library: library, board: .general, defaults: .standard)
+            #if UPDATE_CHECK
+                let session = try UpdateChecks.session()
+            #else
+                let library = try Library(Vault.local())
+                let session = try Session(library: library, board: .general, defaults: .standard)
+            #endif
             self.session = session
+            session.updater.canRestart = { [weak self, weak session] background in
+                guard let self, let session else { return false }
+                return !self.quitting && !self.restarting && !session.transferring && !session.pendingPaste
+                    && !session.protectedSession && self.search?.visible != true
+                    && (!background || self.editor?.window.isKeyWindow != true)
+                    && self.editor?.window.attachedSheet == nil
+                    && self.settings?.window.attachedSheet == nil && NSApp.modalWindow == nil
+            }
+            session.updater.install = { [weak self] staged, background in
+                guard let self else { throw UpdateError.restart }
+                try await self.install(staged, background: background)
+            }
             if menuLanguage != session.prefs.language { installEditMenu() }
             menus = Menus(session)
             session.command = { [weak self] action in self?.handle(action) }
@@ -79,11 +112,19 @@ final class AppController: NSObject, NSApplicationDelegate {
                     self.editor?.window.orderOut(nil)
                 }
             }
-            session.start()
-            if !UserDefaults.standard.bool(forKey: "introduced") {
-                UserDefaults.standard.set(true, forKey: "introduced")
-                showSettings(.general)
+            if let relaunch {
+                session.updater.didRelaunch()
+                if !relaunch.background { showSettings(.about) }
             }
+            #if UPDATE_CHECK
+                UpdateChecks.start(session, relaunched: relaunch, aboutWindow: settings?.window)
+            #else
+                session.start()
+                if !UserDefaults.standard.bool(forKey: "introduced") {
+                    UserDefaults.standard.set(true, forKey: "introduced")
+                    showSettings(.general)
+                }
+            #endif
         } catch {
             NSApp.bringClipsForward()
             let alert = NSAlert()
@@ -97,6 +138,30 @@ final class AppController: NSObject, NSApplicationDelegate {
             } else {
                 NSApp.terminate(nil)
             }
+        }
+    }
+
+    private func install(_ staged: StagedUpdate, background: Bool) async throws {
+        guard let session, !quitting, !restarting else { throw UpdateError.install }
+        restarting = true
+        defer { restarting = false }
+        do {
+            try session.finish(forUpdate: true)
+        } catch { throw UpdateError.save }
+        do {
+            try staged.replace()
+            do {
+                try await UpdateRelaunch.open(staged.current, background: background)
+            } catch {
+                try staged.restore()
+                throw UpdateError.restart
+            }
+            staged.complete()
+            quitting = true
+            NSApp.terminate(nil)
+        } catch {
+            session.start()
+            throw error
         }
     }
     private func installEditMenu() {
@@ -155,12 +220,13 @@ final class AppController: NSObject, NSApplicationDelegate {
         }
     }
     private func handle(_ action: String) {
-        guard let session, !session.protectedSession else { return }
+        guard let session, !session.protectedSession, !restarting else { return }
         if !["main", "search", "history", "snippets"].contains(action) && !action.hasPrefix("folder.") {
             search?.hide()
         }
         switch action {
         case "settings": showSettings()
+        case "updateSettings": showSettings(.about)
         case "keySettings": showSettings(.shortcuts)
         case "edit":
             if editor == nil { editor = EditorWindow(session) }
@@ -210,6 +276,7 @@ final class AppController: NSObject, NSApplicationDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard !quitting else { return .terminateNow }
+        if restarting { return .terminateCancel }
         if session?.transferring == true {
             showSettings(.general)
             return .terminateCancel
