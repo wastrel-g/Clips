@@ -1,0 +1,105 @@
+BUILD := build
+PRODUCT := Clips
+APP := $(BUILD)/$(PRODUCT).app
+CONTENT := $(APP)/Contents
+SWIFT := xcrun swiftc
+ARCH := $(shell uname -m)
+MIN_arm64 := 13.0
+MIN_x86_64 := 14.0
+BASE_FLAGS := -swift-version 5 -parse-as-library -warnings-as-errors
+FLAGS := $(BASE_FLAGS) -target $(ARCH)-apple-macosx$(MIN_$(ARCH))
+RELEASE_FLAGS := $(BASE_FLAGS) -Osize -whole-module-optimization -Xlinker -fatal_warnings
+SOURCES := $(sort $(wildcard Sources/*.swift))
+LIB := $(filter-out Sources/Main.swift,$(SOURCES))
+SIGN_IDENTITY ?= -
+
+.PHONY: app test run check verify preview zip dmg installer installer-check package clean format lint
+app: $(CONTENT)/_CodeSignature/CodeResources
+
+$(BUILD):
+	mkdir -p $@
+
+check:
+	$(SWIFT) $(FLAGS) -typecheck $(SOURCES)
+
+$(BUILD)/Clips-%: $(SOURCES) Makefile | $(BUILD)
+	$(SWIFT) $(RELEASE_FLAGS) -target $*-apple-macosx$(MIN_$*) $(SOURCES) -o $@
+
+$(BUILD)/Clips: $(BUILD)/Clips-arm64 $(BUILD)/Clips-x86_64
+	xcrun lipo -create $^ -output $@
+
+$(BUILD)/Clips.icns: Tools/Icon.swift Makefile | $(BUILD)
+	$(SWIFT) $(FLAGS) Tools/Icon.swift -o $(BUILD)/icon
+	$(BUILD)/icon $(BUILD)/Clips.iconset
+	iconutil -c icns $(BUILD)/Clips.iconset -o $@
+
+$(CONTENT)/_CodeSignature/CodeResources: $(BUILD)/Clips $(BUILD)/Clips.icns Resources/Info.plist Makefile
+	plutil -lint -- Resources/Info.plist
+	mkdir -p $(CONTENT)/MacOS $(CONTENT)/Resources
+	cp Resources/Info.plist $(CONTENT)/
+	cp $(BUILD)/Clips $(CONTENT)/MacOS/
+	cp $(BUILD)/Clips.icns $(CONTENT)/Resources/
+	codesign --force --options runtime --timestamp=none --sign "$(SIGN_IDENTITY)" $(APP)
+
+verify: app
+	codesign --verify --strict --all-architectures --verbose=2 $(APP)
+	xcrun lipo $(CONTENT)/MacOS/Clips -verify_arch arm64
+	xcrun lipo $(CONTENT)/MacOS/Clips -verify_arch x86_64
+	plutil -lint -- $(CONTENT)/Info.plist
+
+$(BUILD)/tests: $(LIB) $(wildcard Tests/*.swift) Makefile | $(BUILD)
+	$(SWIFT) $(FLAGS) $(LIB) Tests/*.swift -o $@
+
+test: $(BUILD)/tests
+	$(BUILD)/tests
+
+$(BUILD)/preview-bin: $(SOURCES) Tools/Preview.swift Makefile | $(BUILD)
+	$(SWIFT) $(FLAGS) -D PREVIEW $(SOURCES) Tools/Preview.swift -o $@
+
+$(BUILD)/Preview.app/Contents/MacOS/Clips: $(BUILD)/Clips.icns $(BUILD)/preview-bin Resources/Info.plist
+	mkdir -p $(BUILD)/Preview.app/Contents/MacOS $(BUILD)/Preview.app/Contents/Resources
+	cp Resources/Info.plist $(BUILD)/Preview.app/Contents/
+	plutil -replace CFBundleIdentifier -string dev.wstrl.Clips.preview $(BUILD)/Preview.app/Contents/Info.plist
+	cp $(BUILD)/Clips.icns $(BUILD)/Preview.app/Contents/Resources/
+	cp $(BUILD)/preview-bin $(BUILD)/Preview.app/Contents/MacOS/Clips
+	codesign --force --timestamp=none --sign - $(BUILD)/Preview.app
+.PHONY: inspect
+inspect: $(BUILD)/Preview.app/Contents/MacOS/Clips
+	open -n $(BUILD)/Preview.app --args --inspect
+
+preview: verify $(BUILD)/Preview.app/Contents/MacOS/Clips
+	$(BUILD)/Preview.app/Contents/MacOS/Clips --preview "$(CURDIR)/build/preview"
+
+run: verify
+	open $(APP)
+
+zip: verify
+	ditto -c -k --sequesterRsrc --keepParent $(APP) $(BUILD)/Clips.zip
+
+# Only the optional Finder disk image uses Python. Neither installer needs it to run.
+$(BUILD)/installer-python/ready: Tools/installer-requirements.txt | $(BUILD)
+	python3 -m venv $(BUILD)/installer-python
+	$(BUILD)/installer-python/bin/python -m pip --disable-pip-version-check install --only-binary=:all: --require-hashes -r $<
+	touch $@
+
+dmg: zip $(BUILD)/installer-python/ready
+	Tools/Package.sh dmg
+
+installer: zip
+	SIGN_IDENTITY="$(SIGN_IDENTITY)" Tools/InstallerBuild.sh release
+
+installer-check: zip
+	Tools/InstallerBuild.sh check
+
+package: verify zip dmg installer installer-check $(BUILD)/tests
+	Tools/Package.sh verify
+	$(BUILD)/tests --check-build "$(CURDIR)/$(APP)"
+
+lint:
+	xcrun swift-format lint --strict Sources/*.swift Tests/*.swift Tools/*.swift
+
+format:
+	xcrun swift-format format --in-place Sources/*.swift Tests/*.swift Tools/*.swift
+
+clean:
+	rm -rf $(BUILD)

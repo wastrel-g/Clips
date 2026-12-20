@@ -1,0 +1,214 @@
+import AppKit
+import CryptoKit
+
+@MainActor
+enum Preview {
+    static var retained = [AnyObject]()
+    static func inspect() throws {
+        let session = try demo()
+        session.prefs.theme = .light
+        NSApp.bringClipsForward()
+        let search = SearchPanel(session)
+        let settings = SettingsWindow(session)
+        let editor = EditorWindow(session)
+        let menus = Menus(session)
+        menus.update()
+        session.command = { id in
+            switch id {
+            case "edit": editor.show()
+            case "search": search.open(.main)
+            case "settings": settings.show()
+            case "pause": session.togglePause()
+            case "clear": session.clear()
+            case "quit": NSApp.terminate(nil)
+            default: break
+            }
+        }
+        retained = [session, search, settings, editor, menus]
+        let eventHandler = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            if event.modifierFlags.intersection([.command, .option, .control, .shift]) == [.command] {
+                switch event.keyCode {
+                case 18:
+                    search.open(.main)
+                    return nil
+                case 19:
+                    search.hide()
+                    editor.show()
+                    return nil
+                case 20:
+                    search.hide()
+                    settings.show()
+                    return nil
+                default: break
+                }
+            }
+            return event
+        }
+        if let eventHandler { retained.append(eventHandler as AnyObject) }
+        if CommandLine.arguments.contains("--settings") {
+            settings.show(.shortcuts)
+        } else {
+            search.open(.main, at: NSPoint(x: 240, y: 650))
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 600) { NSApp.terminate(nil) }
+    }
+    static func demo() throws -> Session {
+        let lib = try Library(Vault(key: SymmetricKey(size: .bits256)))
+        let p = Preferences()
+        let models = [
+            "Проверить обновления", "Список покупок", "Суббота в 12:00", "Фотографии с поездки", "Презентация.key",
+            "#3481F6", "Новая версия готова к проверке", "Маршрут на выходные", "Документы для договора",
+            "https://developer.apple.com", "Встреча в четверг в 11:30", "Спасибо, всё получил",
+        ]
+        for (i, s) in models.enumerated() {
+            var body = Payload(text: s)
+            if s.hasPrefix("https://") { body.items[0].append(Flavor(BoardType.URL.rawValue, Data(s.utf8))) }
+            if s.hasSuffix(".key") {
+                body = Payload([
+                    [Flavor(BoardType.fileURL.rawValue, URL(fileURLWithPath: "/example/" + s).dataRepresentation)]
+                ])
+            }
+            try lib.insert(body, prefs: p, date: Date().addingTimeInterval(-2400 + Double(i) * 150))
+        }
+        let folders = [
+            Folder(
+                name: "Переписка",
+                snippets: [
+                    Snippet(
+                        name: "Ответ на письмо",
+                        text:
+                            "Добрый день\n\nСпасибо за материалы, вернусь с ответом к вечеру\n\nС уважением,\nМихаил"
+                    ),
+                    Snippet(name: "Подпись", text: "С уважением,\nМихаил"),
+                    Snippet(name: "Встреча", text: "Подойдёт четверг в 11:30?"),
+                ]),
+            Folder(
+                name: "Работа",
+                snippets: [
+                    Snippet(name: "Дата", text: "{{date:dd.MM.yyyy}}", macros: true),
+                    Snippet(name: "Ссылка", text: "[{{cursor}}]({{clipboard}})", macros: true),
+                ]),
+            Folder(name: "Адреса", snippets: [Snippet(name: "Улица", text: "Лесная улица")]),
+        ]
+        try lib.saveFolders(folders)
+        let app = try Session(library: lib, board: NSPasteboard.withUniqueName(), defaults: nil, demo: true)
+        app.prefs.language = .ru
+        return app
+    }
+    static func export(to dir: URL) throws {
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let app = try demo()
+        let search = SearchPanel(app)
+        let settings = SettingsWindow(app)
+        let editor = EditorWindow(app)
+        func snapshot(_ window: NSWindow, _ name: String, content: Bool = false) throws {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.20))
+            guard let body = window.contentView, let frame = content ? body : body.superview else { throw Issue.read }
+            frame.layoutSubtreeIfNeeded()
+            guard let image = frame.bitmapImageRepForCachingDisplay(in: frame.bounds) else { throw Issue.read }
+            frame.cacheDisplay(in: frame.bounds, to: image)
+            guard let data = image.representation(using: .png, properties: [:]) else { throw Issue.write }
+            try data.write(to: dir.appendingPathComponent(name + ".png"))
+        }
+        func key(_ code: UInt16, _ chars: String = "", modifiers: NSEvent.ModifierFlags = []) throws {
+            guard
+                let event = NSEvent.keyEvent(
+                    with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0,
+                    windowNumber: search.window.windowNumber, context: nil, characters: chars,
+                    charactersIgnoringModifiers: chars,
+                    isARepeat: false, keyCode: code), search.route(event)
+            else { throw Issue.noSelection }
+        }
+        for mode in [Theme.light, Theme.dark] {
+            app.prefs.theme = mode
+            let prefix = mode.rawValue + "-"
+            search.open(.main)
+            try snapshot(search.window, prefix + "panel", content: true)
+            guard search.count == 18, search.selection == 0 else { throw Issue.noSelection }
+            try key(125)
+            guard search.selection == 1 else { throw Issue.noSelection }
+            try key(126)
+            try key(126)
+            guard search.selection == search.count - 1 else { throw Issue.noSelection }
+            try key(125)
+            guard search.selection == 0 else { throw Issue.noSelection }
+            let top = search.window.frame.maxY
+            search.searchFor("письмо")
+            try snapshot(search.window, prefix + "match", content: true)
+            guard search.count == 1, search.selection == 0, abs(top - search.window.frame.maxY) < 1 else {
+                throw Issue.noSelection
+            }
+            search.searchFor("несуществующая запись")
+            try snapshot(search.window, prefix + "empty", content: true)
+            guard search.count == 0, search.selection == -1 else { throw Issue.noSelection }
+            try key(53)
+            guard search.visible && search.count == 18 else { throw Issue.noSelection }
+            try key(53)
+            guard !search.visible else { throw Issue.noSelection }
+            search.open(.snippets)
+            guard search.count == 6 else { throw Issue.noSelection }
+            try snapshot(search.window, prefix + "snippets", content: true)
+            try key(36)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.10))
+            guard !search.visible, app.board.string(forType: .string) == app.folders[0].snippets[0].text else {
+                throw Issue.write
+            }
+            editor.show()
+            try snapshot(editor.window, prefix + "editor")
+            editor.window.orderOut(nil)
+            for pane in SettingsPane.allCases {
+                settings.show(pane)
+                try snapshot(settings.window, prefix + pane.rawValue)
+            }
+            app.needsAccessibility = true
+            settings.show(.general)
+            try snapshot(settings.window, prefix + "start")
+            app.needsAccessibility = false
+            settings.window.orderOut(nil)
+        }
+        app.prefs.theme = .light
+        app.prefs.icons = true
+        search.open(.history)
+        try snapshot(search.window, "with-icons", content: true)
+        app.prefs.icons = false
+        app.prefs.numbers = false
+        try snapshot(search.window, "without-numbers", content: true)
+        guard search.count == 12, search.selection == 0 else { throw Issue.noSelection }
+        app.prefs.numbers = true
+        app.prefs.numericShortcuts = true
+        try key(19, "2")
+        RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+        guard !search.visible, app.board.string(forType: .string) == "Встреча в четверг в 11:30" else {
+            throw Issue.write
+        }
+        app.prefs.language = .en
+        app.prefs.theme = .light
+        settings.refreshLanguage()
+        settings.show(.general)
+        try snapshot(settings.window, "english-general")
+        settings.window.orderOut(nil)
+        let emptySession = try Session(
+            library: Library(Vault(key: SymmetricKey(size: .bits256))), board: .withUniqueName(), defaults: nil,
+            demo: true)
+        emptySession.prefs.language = .ru
+        let first = SearchPanel(emptySession)
+        first.open(.main)
+        try snapshot(first.window, "initial", content: true)
+        first.hide()
+        let newEditor = EditorWindow(emptySession)
+        newEditor.show()
+        try snapshot(newEditor.window, "new-editor")
+        emptySession.prefs.theme = .dark
+        try snapshot(newEditor.window, "dark-new-editor")
+        emptySession.prefs.theme = .light
+        newEditor.state.appendSnippet()
+        try snapshot(newEditor.window, "new-snippet")
+        guard newEditor.state.item != nil else { throw Issue.missing }
+        newEditor.window.setContentSize(NSSize(width: 760, height: 370))
+        try snapshot(newEditor.window, "small-editor")
+        newEditor.window.orderOut(nil)
+        try emptySession.finish()
+        try app.finish()
+        print("Rendered both appearances in isolated session")
+    }
+}
