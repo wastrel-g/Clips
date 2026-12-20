@@ -1,56 +1,89 @@
-<h1 align="center">
-  <img src="icon.png" width="104" height="104" alt="">
-  <br>
-  Clips
-</h1>
+# Using Clips on macOS
 
-<p align="center">Clipboard history and text snippets for macOS</p>
+[Download Clips](https://github.com/wastrel-g/Clips/releases/latest/download/Clips-Installer.zip) &nbsp; [Back to the README](../README.md) &nbsp; [Руководство на русском](guide.md)
+
+## First launch
+
+Open the installer and drag Clips onto the blue folder, or press <kbd>Return</kbd>. The installer checks the archive and the app signature before copying it. If Clips already exists in Applications, the installer leaves it in place. If you cannot write to the system Applications folder, you can install the app for your account.
 
 <p align="center">
-  <strong><a href="https://github.com/wastrel-g/Clips/releases/latest/download/Clips.dmg">Download Clips for Mac</a></strong>
-  <br>
-  <sub>macOS 13 or later on Apple silicon, macOS 14 or later on Intel</sub>
+  <img src="installer.png" width="496" alt="The Clips installer. Drag the app on the left onto the folder on the right.">
 </p>
 
-Copied a link, then copied something else? Press <kbd>⇧⌘V</kbd>, type part of the address and choose a result with the arrow keys. Press <kbd>Return</kbd> to select it. If automatic paste is unavailable, press <kbd>⌘V</kbd> in the destination app.
+To install with Finder, open [Clips.dmg](https://github.com/wastrel-g/Clips/releases/latest/download/Clips.dmg), drag Clips to Applications and eject the disk image. You can also unzip [Clips.zip](https://github.com/wastrel-g/Clips/releases/latest/download/Clips.zip) directly into Applications.
 
-## Installation
+Open Clips from Applications and copy a few sample lines. Clips starts recording with the next copy. If macOS denies clipboard reading, recording pauses. Automatic paste requires Accessibility access. Without it, select a result and press <kbd>⌘V</kbd> in the destination app. Selecting an item replaces the contents of the clipboard.
 
-1. Open [Clips.dmg](https://github.com/wastrel-g/Clips/releases/latest/download/Clips.dmg) and drag Clips into Applications.
-2. Eject the disk image and open Clips from Applications. Look for the clipboard icon in the menu bar.
-3. Allow clipboard reading if macOS asks. To enable automatic paste, grant Clips Accessibility access in General settings. Manual paste works without it.
+## Shortcuts
 
-The app uses the system language and supports English and Russian. The [release page](https://github.com/wastrel-g/Clips/releases/latest) also includes a standalone installer in Russian, an app archive and SHA-256 checksums. These builds are signed locally, without a Developer ID certificate or Apple notarization. See [Apple’s guidance about unverified apps](https://support.apple.com/guide/mac-help/mh40616/mac) if macOS displays a warning.
+Change global shortcuts in **Shortcuts**. If a shortcut conflicts with another app, choose a different combination. To use the standard menu with folders, turn off **Show search in shortcut menus** in General.
 
-## Keyboard shortcuts
-
-| Keys | Action |
+| Shortcut | Action |
 | --- | --- |
-| <kbd>⇧⌘V</kbd> | Search clipboard history and snippets |
-| <kbd>⌃⌘V</kbd> | Open history |
-| <kbd>⇧⌘B</kbd> | Browse snippets |
-| <kbd>⌘</kbd> <kbd>Return</kbd> | Use plain text |
-| <kbd>Esc</kbd> | Clear the search or close the panel |
+| ⇧⌘V | Search history and snippets |
+| ⌃⌘V | Open history |
+| ⇧⌘B | Open snippets |
+| ⌃⌥⇧⌘V | Open settings |
+| ↑ or ↓ | Move through results |
+| Return | Choose the selected item |
+| ⌘Return | Use plain text with the default settings |
+| ⌘C | Copy the selected item when no search text is selected |
+| ⌘⌫ | Delete one history item when the search field is empty |
+| Esc | Clear the search or close the panel |
+| ⌘N or ⇧⌘N | Create a snippet or folder in the editor |
 
-Search matches text, links, filenames and text recognized in copied images. Image recognition runs on your Mac. Save recurring replies as snippets and enable substitutions to insert a date, the current clipboard or earlier entries.
+Right-click a result to see its actions. For an image with recognized text, you can copy the text separately. If you assign a shortcut to paste and delete, Clips keeps the original entry when automatic paste is unavailable. The destination app does not confirm whether it accepted the paste.
 
-To migrate from Clipy, quit Clipy and open General in Clips. Choose the Clipy database and import snippets alone or include clipboard history. The original database is opened for reading only.
+## Import from Clipy
 
-## Privacy
+Quit Clipy. Open **General** in Clips, find **Import from Clipy** and click **Choose database**. For Clipy 1.4.2, the usual database path is
 
-Clips encrypts history and snippets locally and stores the key in Keychain. By default it keeps 30 entries, skips items marked as confidential and excludes several password managers. Some apps leave sensitive text unmarked. Pause recording before copying secrets.
-
-## Build from source
-
-Run these commands from the repository root on a Mac with Command Line Tools installed.
-
-```sh
-make test
-make verify
+```text
+~/Library/Application Support/com.clipy-app.Clipy/sqlite.db
 ```
 
-The app is built at `build/Clips.app`. Run `make installer` to build the standalone installer. Packaging the optional DMG also requires Python 3.11 or later and pip.
+Import snippets alone to preserve folder order and disabled items. Include history only if you trust its contents. Older items may lack privacy markers.
 
-[Русский](../README.md) &nbsp; [Report an issue](https://github.com/wastrel-g/Clips/issues)
+If you need more than 30 entries, increase the history limit first. Clips considers up to 1,000 recent items per import and gives existing entries priority. It skips duplicates, confidential items, disabled formats and ambiguous groups of clipboard formats. The source database opens for reading only. Check the result before removing Clipy.
 
-<p align="center"><sub>Created by <a href="https://github.com/wastrel-g">wstrl</a></sub></p>
+You can also import or export XML from **Edit snippets**. XML exports contain plain text, so keep them private. Direct import from older Realm databases is unavailable.
+
+## Snippets
+
+Choose **Edit snippets** from the menu bar and create a snippet. Clips creates the first folder for you and saves edits automatically. Enable **Substitutions** to use expressions in the snippet body.
+
+| Expression | Result |
+| --- | --- |
+| `{{date:yyyy-MM-dd}}` | Today’s date |
+| `{{date+1d}}` | Tomorrow’s date |
+| `{{time}}` | Current time |
+| `{{clipboard\|trim}}` | Clipboard text without surrounding whitespace |
+| `{{history:1..3}}` | The first three entries on separate lines |
+| `{{cursor}}` | Cursor position after automatic paste in supported fields |
+| `{{uuid}}` | A new identifier |
+
+Text from the clipboard or history is inserted literally. Clips does not evaluate expressions inside that text or automatically save the expanded result to history.
+
+## Local storage
+
+Clips encrypts history and snippets with AES-GCM before writing them to `~/Library/Application Support/dev.wstrl.Clips/library.sqlite`. Restoring this database requires the original Keychain key. XML exports are separate from the encrypted database.
+
+The default limits are 30 items, 16 MiB per item and 128 MiB of history. Search indexes up to 10,000 characters per text item and per recognition result. Clips stores references to files, so moving a file may affect later pastes.
+
+Clips checks for clipboard changes every 75 ms and may only capture the last of several rapid copies. Some apps omit source or privacy markers. Pause recording before copying secrets. Clearing history leaves snippets and the current clipboard intact.
+
+## Build and test
+
+Use macOS with Command Line Tools. Building the optional DMG also requires Python 3.11 or later and pip. The packaging tools install their pinned Python dependencies in a virtual environment under `build`.
+
+| Command | Result |
+| --- | --- |
+| `make check` | Type-check the Swift sources |
+| `make test` | Run tests with a separate clipboard and temporary data |
+| `make verify` | Build Clips and check both architectures and the code signature |
+| `make preview` | Run interface checks with sample data and save screenshots |
+| `make installer` | Build the standalone installer |
+| `make installer-check` | Test installation in a temporary directory |
+| `make package` | Build and verify the app archive, installer and DMG |
+
+When [reporting an issue](https://github.com/wastrel-g/Clips/issues), include the Clips and macOS versions, your Mac’s processor and steps to reproduce the problem using sample text. Keep personal history and Keychain data out of the report.

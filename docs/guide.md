@@ -1,6 +1,6 @@
 # Руководство по Clips
 
-[Скачать установщик](https://github.com/wastrel-g/Clips/releases/latest/download/Clips-Installer.zip) &nbsp; [Вернуться на главную](../README.md)
+[Скачать установщик](https://github.com/wastrel-g/Clips/releases/latest/download/Clips-Installer.zip) &nbsp; [К описанию Clips](README.ru.md)
 
 ## Как начать
 
