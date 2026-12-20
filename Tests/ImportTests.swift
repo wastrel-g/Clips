@@ -2,7 +2,7 @@ import CryptoKit
 import Foundation
 import SQLite3
 
-private func withFixture(_ file: URL, sql: String) throws {
+func withFixture(_ file: URL, sql: String) throws {
     var db: OpaquePointer?
     guard sqlite3_open(file.path, &db) == SQLITE_OK else { throw Issue.storage }
     defer { sqlite3_close(db) }
@@ -39,6 +39,42 @@ func checkClipyTransfer(_ dir: URL) throws {
     let vault = try Vault(key: key)
     let lib = try Library(vault)
     var p = Preferences()
+    let ranks = try Library(Vault(key: key))
+    try ranks.insert(Payload(text: "local"), prefs: p)
+    _ = try ranks.importClipy(from: source, includingHistory: true, existing: [], prefs: p)
+    try expect(ranks.records.map(\.title) == ["local", "alpha", "beta"], "import order by last use")
+    p.sort = .created
+    try ranks.apply(p)
+    try expect(ranks.records.map(\.title) == ["local", "beta", "alpha"], "independent imported creation ranks")
+    p.sort = .used
+    let duplicate = dir.appendingPathComponent("source-copy.db")
+    try original.write(to: duplicate)
+    let opened = try ClipyReader(duplicate)
+    try original.write(to: duplicate, options: .atomic)
+    try mustFail("fresh file identity even with identical content") { try opened.verifySnapshot() }
+    let checkpointed = dir.appendingPathComponent("checkpointed.sqlite")
+    try original.write(to: checkpointed)
+    try withFixture(checkpointed, sql: "PRAGMA journal_mode=WAL; PRAGMA wal_checkpoint(TRUNCATE);")
+    let standalone = dir.appendingPathComponent("standalone.sqlite")
+    try FileManager.default.copyItem(at: checkpointed, to: standalone)
+    for url in [checkpointed, standalone] {
+        let paths = ["", "-shm", "-wal"].map { url.path + $0 }
+        let stamps = paths.map { FileStamp($0) }
+        let closed = try ClipyReader(url)
+        try expect(try closed.historyCount() == 4 && closed.folders().count == 2, "read a checkpointed WAL database")
+        try closed.verifySnapshot()
+        try expect(stamps == paths.map { FileStamp($0) }, "WAL snapshot leaves every source file untouched")
+    }
+    let growing = try ClipyReader(checkpointed)
+    let writer = try FileHandle(forWritingTo: checkpointed)
+    try writer.seekToEnd()
+    try writer.write(contentsOf: Data(repeating: 0, count: 4096))
+    try writer.close()
+    try expect(try growing.historyCount() == 4, "in-progress reads use the original snapshot")
+    try mustFail("source grows without an open journal") { try growing.verifySnapshot() }
+    let watch = try ClipyReader(standalone)
+    try Data([1]).write(to: URL(fileURLWithPath: standalone.path + "-journal"))
+    try mustFail("a journal appearing during import invalidates the snapshot") { try watch.verifySnapshot() }
     let now = try unwrap(lib.insert(Payload(text: "existing"), prefs: p))
     let existing = [Folder(name: "Keep")]
     try lib.saveFolders(existing)
@@ -96,6 +132,15 @@ func checkBuild(at app: URL, dir: URL) throws {
     try expect(
         try ReleaseFile.latest(in: dir, identifier: "org.example.other", current: 0) == nil, "ignore a different bundle"
     )
+    let incomplete = dir.appendingPathComponent("Partial.app/Contents")
+    try FileManager.default.createDirectory(at: incomplete, withIntermediateDirectories: true)
+    let info = try Data(contentsOf: app.appendingPathComponent("Contents/Info.plist"))
+    var values = try unwrap(try PropertyListSerialization.propertyList(from: info, format: nil) as? [String: Any])
+    values["CFBundleVersion"] = String(latest.build + 1)
+    try PropertyListSerialization.data(fromPropertyList: values, format: .xml, options: 0).write(
+        to: incomplete.appendingPathComponent("Info.plist"))
+    let scan = try ReleaseFile.scan(in: dir, identifier: id, current: 0)
+    try expect(scan.best?.build == latest.build && scan.skipped == 1, "valid release survives incomplete higher build")
     let icon = candidate.appendingPathComponent("Contents/Resources/Clips.icns")
     try Data("invalid".utf8).write(to: icon, options: .atomic)
     try mustFail("detect a changed packaged resource") {

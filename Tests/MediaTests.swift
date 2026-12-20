@@ -40,6 +40,58 @@ func checkMedia(_ directory: URL) throws {
     p.enabled.remove(.image)
     try expect(Media.image(body, prefs: p) == nil, "image filter respected")
     p.enabled.insert(.image)
+    let files = Payload(
+        [location.deletingPathExtension().appendingPathExtension("txt"), location].map {
+            [Flavor(BoardType.fileURL.rawValue, $0.dataRepresentation)]
+        })
+    try expect(!files.filesAvailable, "a group with a missing file cannot be pasted")
+    let images = Media.images(files, prefs: p)
+    try expect(images.entries.map(\.index) == [1] && images.entries.first?.data == image, "image after text file")
+    let multiple = Payload(Array(repeating: body.items[0], count: 9))
+    let automatic = Media.images(multiple, prefs: p)
+    try expect(
+        automatic.entries.count == 8 && Media.candidates(multiple).last == 8,
+        "bounded recognition offers other images individually")
+    let fallback = try Library(Vault(key: SymmetricKey(size: .bits256)))
+    let group = try unwrap(fallback.insert(multiple, prefs: p, revision: automatic.revision, scannedImages: 8))
+    let additional = try Session(library: fallback, board: .withUniqueName(), defaults: nil, demo: true)
+    additional.prefs.ocr = true
+    additional.copyImageText(group, index: 8)
+    let timeout = Date().addingTimeInterval(10)
+    while additional.pendingPaste && Date() < timeout { RunLoop.main.run(until: Date().addingTimeInterval(0.005)) }
+    try expect(
+        additional.board.string(forType: .string)?.uppercased().contains("SAMPLE") == true, "copy text from ninth image"
+    )
+    try additional.finish()
+    try checkDelayedScreenshot(directory, image)
+    let both = Media.images(Payload(body.items + body.items), prefs: p)
+    let extracted = try unwrap(both.recognizeAll())
+    try expect(extracted.contains("1. ") && extracted.contains("2. "), "OCR preserves item numbers")
+    var disabled = p
+    disabled.ocr = false
+    disabled.thumbnails = false
+    try expect(Media.images(files, prefs: disabled).entries.isEmpty, "disable image access for both features")
+    let versioned = try Library(Vault(key: SymmetricKey(size: .bits256)))
+    let revision = try unwrap(images.revision)
+    let fileID = try unwrap(versioned.insert(files, prefs: p, thumbnail: preview, revision: revision))
+    try versioned.recognize(fileID, text: "FIRST", prefs: p, revision: revision)
+    let small = try unwrap(mini.representation(using: .png, properties: [:]))
+    try small.write(to: location, options: .atomic)
+    let changed = try unwrap(Media.images(files, prefs: p).revision)
+    try expect(revision != changed, "same URL with changed pixels")
+    try versioned.insert(files, prefs: p, thumbnail: small, revision: changed)
+    try versioned.recognize(fileID, text: "FIRST", prefs: p, revision: revision)
+    try expect(
+        versioned.records.count == 1 && versioned.records.first?.recognized == nil,
+        "old OCR cannot overwrite the new revision")
+    try versioned.recognize(fileID, text: "SECOND", prefs: p, revision: changed)
+    try expect(
+        versioned.records.first?.matches(SearchWords("second")) == true
+            && versioned.records.first?.matches(SearchWords("first")) == false, "updated OCR index")
+    try versioned.clearDerived()
+    try expect(
+        try versioned.records.first?.recognized == nil && versioned.records.first?.thumbnail == nil
+            && versioned.payload(fileID) == files, "clear derived data only")
     let lib = try Library(Vault(key: SymmetricKey(size: .bits256)))
     let id = try unwrap(lib.insert(body, prefs: p, thumbnail: preview))
     try lib.recognize(id, text: text, prefs: p)
@@ -60,4 +112,39 @@ func checkMedia(_ directory: URL) throws {
     try expect(Swatch.parse("rgb(nan 0 0)", prefs: p) == nil, "invalid number")
     p.colors = false
     try expect(Swatch.parse("#F0F", prefs: p) == nil, "disabled colors")
+}
+
+@MainActor
+private func checkDelayedScreenshot(_ directory: URL, _ image: Data) throws {
+    let path = directory.appendingPathComponent("delayed.png")
+    let watcher = ScreenshotWatcher()
+    var attempts = 0
+    var captured = 0
+    watcher.handler = { url, done in
+        attempts += 1
+        if let bytes = Media.localImage(url, limit: mebibyte), Media.scaled(bytes, pixels: 32) != nil {
+            captured += 1
+            done(.saved)
+        } else {
+            done(.retry)
+        }
+    }
+    try Data().write(to: path)
+    watcher.observe(path)
+    try image.write(to: path, options: .atomic)
+    watcher.observe(path)
+    watcher.observe(path)
+    RunLoop.main.run(until: Date().addingTimeInterval(0.50))
+    try expect(
+        attempts == 2 && captured == 1,
+        "one complete screenshot after a partial first notification (attempts \(attempts), saved \(captured))")
+    try image.write(to: path, options: .atomic)
+    watcher.observe(path)
+    try expect(captured == 2, "replaced screenshot with the same path")
+    try Data().write(to: path)
+    watcher.observe(path)
+    watcher.setEnabled(false)
+    try image.write(to: path, options: .atomic)
+    RunLoop.main.run(until: Date().addingTimeInterval(0.5))
+    try expect(captured == 2 && attempts == 4, "stopping the watcher cancels delayed retries")
 }

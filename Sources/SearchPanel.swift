@@ -1,6 +1,61 @@
 import AppKit
 import Combine
 
+/// Short feedback when the menu bar icon is hidden. It must not move keyboard focus away from the destination.
+@MainActor
+final class ActionNotice {
+    private let window = NSPanel(
+        contentRect: .zero, styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: false)
+    private let text = NSTextField(wrappingLabelWithString: "")
+    private var last: String?
+    private var hideTask: Task<Void, Never>?
+
+    init() {
+        window.isOpaque = false
+        window.backgroundColor = .clear
+        window.hasShadow = true
+        window.level = .floating
+        window.hidesOnDeactivate = false
+        window.ignoresMouseEvents = true
+        window.collectionBehavior = [.transient, .moveToActiveSpace, .fullScreenAuxiliary, .ignoresCycle]
+        let surface = NSVisualEffectView()
+        surface.state = .active
+        surface.material = .popover
+        surface.wantsLayer = true
+        surface.layer?.cornerRadius = 12
+        surface.layer?.masksToBounds = true
+        text.font = .systemFont(ofSize: 13)
+        text.maximumNumberOfLines = 4
+        text.lineBreakMode = .byWordWrapping
+        surface.addSubview(text)
+        window.contentView = surface
+    }
+
+    func update(_ notice: String?) {
+        guard last != notice else { return }
+        last = notice
+        hideTask?.cancel()
+        window.orderOut(nil)
+        guard let notice, let screen = NSScreen.main else { return }
+        let area = screen.visibleFrame.insetBy(dx: 18, dy: 18)
+        let width = min(345, area.width)
+        text.stringValue = notice
+        text.preferredMaxLayoutWidth = width - 28
+        let height = ceil(text.intrinsicContentSize.height) + 22
+        text.frame = NSRect(x: 14, y: 11, width: width - 28, height: height - 22)
+        window.setFrame(
+            NSRect(x: area.maxX - width, y: area.maxY - height, width: width, height: height), display: false)
+        window.orderFrontRegardless()
+        NSAccessibility.post(
+            element: window, notification: .announcementRequested,
+            userInfo: [.announcement: notice, .priority: NSAccessibilityPriorityLevel.medium.rawValue])
+        hideTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            if !Task.isCancelled { self?.window.orderOut(nil) }
+        }
+    }
+}
+
 private final class PickerPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
@@ -48,11 +103,11 @@ private final class ResultCell: NSTableCellView {
     override init(frame: NSRect) {
         super.init(frame: frame)
         title.font = .systemFont(ofSize: 13)
-        title.lineBreakMode = .byClipping
+        title.lineBreakMode = .byTruncatingTail
         number.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
         number.alignment = .right
         detail.font = .systemFont(ofSize: 11)
-        detail.lineBreakMode = .byClipping
+        detail.lineBreakMode = .byTruncatingTail
         art.imageScaling = .scaleProportionallyDown
         title.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         title.setContentHuggingPriority(.defaultLow, for: .horizontal)
@@ -89,12 +144,23 @@ private final class ResultCell: NSTableCellView {
         let display = row.image(settings, popup: true)
         art.image = display
         artWidth.constant = display == nil && !settings.icons ? 0 : 26
-        title.stringValue = row.title
+        let displayTitle = row.excerpt ?? row.title
+        let rich = NSMutableAttributedString(string: displayTitle, attributes: [.font: NSFont.systemFont(ofSize: 13)])
+        for word in row.words.parts {
+            if let range = displayTitle.range(
+                of: word.text, options: [.diacriticInsensitive, .caseInsensitive, .widthInsensitive])
+            {
+                rich.addAttribute(
+                    .font, value: NSFont.boldSystemFont(ofSize: 13), range: NSRange(range, in: displayTitle))
+            }
+        }
+        title.attributedStringValue = rich
         detail.stringValue = row.secondary ?? ""
         number.stringValue = settings.numbers ? row.number.map(String.init) ?? "" : ""
         numberWidth.constant = settings.numbers && row.number != nil ? (row.number ?? 0 > 99 ? 30 : 19) : 0
         toolTip = row.tip
-        setAccessibilityLabel(row.title)
+        let type = row.clip?.typeLabel ?? localized("Шаблон", "Snippet")
+        setAccessibilityLabel([type, displayTitle, row.secondary].compactMap { $0 }.joined(separator: ", "))
     }
 }
 
@@ -118,6 +184,20 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
     private var scope = Scope.main
     private var results = [Row]()
     private var target: pid_t?
+    private var userMoved = false
+    private var activeMods = Set<KeyMod>()
+    private var listVersion = -1
+    private var queryTask: Task<[Row], Never>?
+    private var searchRevision = 0
+    private var deferredKeys: Set<KeyMod>?
+    private var emptyAction: String?
+    private var awaitingCapture = false
+    private var loading: Bool {
+        queryTask != nil || awaitingCapture || session.capturePending > 0 || listVersion != session.listVersion
+    }
+    var actionTitle: String { footerAction.title }
+    var selectedItem: Pick? { results.indices.contains(selection) ? results[selection].pick : nil }
+
     private var canPaste: Bool {
         session.prefs.automatic && (session.demo ? !session.needsAccessibility : PasteTarget.canPaste(to: target))
     }
@@ -163,7 +243,7 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
         search.font = .systemFont(ofSize: 17)
         search.isBezeled = false
         search.usesSingleLineMode = true
-        search.lineBreakMode = .byClipping
+        search.lineBreakMode = .byTruncatingTail
         (search.cell as? NSTextFieldCell)?.isScrollable = true
         glass.image = symbol("magnifyingglass", size: 16)
         glass.contentTintColor = .secondaryLabelColor
@@ -186,7 +266,9 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
         empty.font = .systemFont(ofSize: 13)
         footer.font = .systemFont(ofSize: 11)
         footer.textColor = .secondaryLabelColor
-        footer.lineBreakMode = .byClipping
+        footer.lineBreakMode = .byWordWrapping
+        footer.maximumNumberOfLines = 2
+        footer.preferredMaxLayoutWidth = 272
         footer.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         footerAction.isBordered = false
         footerAction.font = .systemFont(ofSize: 11, weight: .medium)
@@ -264,7 +346,17 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
         ])
         observation = session.objectWillChange.receive(on: DispatchQueue.main).sink { [weak self] in
             guard let self, self.visible else { return }
-            if self.session.protectedSession { self.hide() } else if !self.menuOpen { self.refresh(keep: true) }
+            if self.session.protectedSession {
+                self.hide()
+            } else if !self.menuOpen {
+                if self.session.listVersion != self.listVersion
+                    || self.awaitingCapture != (self.session.capturePending > 0)
+                {
+                    self.refresh(keep: true)
+                } else {
+                    self.updateFooter()
+                }
+            }
         }
         panel.initialFirstResponder = search
         panel.setAccessibilityTitle("Clips")
@@ -277,8 +369,9 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
         }
         self.scope = scope
         target = session.demo ? nil : session.target
-        let action = canPaste ? localized("Вставить", "Paste") : localized("Скопировать", "Copy")
-        footerAction.title = action + "  ↩"
+        userMoved = false
+        activeMods = []
+        deferredKeys = nil
         held = NSEvent.modifierFlags.intersection(shortcut?.modifiers ?? [])
         search.stringValue = ""
         search.setAccessibilityLabel(localized("Поиск", "Search"))
@@ -289,7 +382,7 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
         case .main: search.placeholderString = localized("История и шаблоны", "History and snippets")
         case .history: search.placeholderString = localized("Поиск в истории", "Search history")
         case .snippets: search.placeholderString = localized("Поиск в шаблонах", "Search snippets")
-        case .folder(let id): search.placeholderString = session.folders.first(where: { $0.id == id })?.name
+        case .folder(let id): search.placeholderString = session.folders.first(where: { $0.id == id })?.displayName
         }
         let anchor = point ?? NSEvent.mouseLocation
         let safe =
@@ -317,6 +410,11 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
     func hide() {
         guard !hiding else { return }
         hiding = true
+        queryTask?.cancel()
+        queryTask = nil
+        awaitingCapture = false
+        deferredKeys = nil
+        searchRevision += 1
         defer { hiding = false }
         if let clickMonitor {
             NSEvent.removeMonitor(clickMonitor)
@@ -330,12 +428,18 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
     func windowDidResignKey(_ notification: Notification) {
         if !menuOpen && !session.demo && visible { hide() }
     }
-    func controlTextDidChange(_ obj: Notification) { refresh(keep: false) }
+    func controlTextDidChange(_ obj: Notification) {
+        userMoved = false
+        deferredKeys = nil
+        refresh(keep: false)
+    }
     @objc private func resetSearch() {
         searchFor("")
         panel.makeFirstResponder(search)
     }
     func searchFor(_ term: String) {
+        userMoved = false
+        deferredKeys = nil
         search.stringValue = term
         if let editor = search.currentEditor() {
             editor.selectedRange = NSRange(location: term.utf16.count, length: 0)
@@ -360,10 +464,47 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
 
     func tableViewSelectionDidChange(_ notification: Notification) { updateFooter() }
     private func refresh(keep: Bool) {
-        let current = keep && results.indices.contains(selection) ? results[selection].pick : nil
+        let term = search.stringValue
+        listVersion = session.listVersion
+        clearButton.isHidden = term.isEmpty
+        search.setAccessibilityLabel(localized("Поиск", "Search"))
+        more.setAccessibilityLabel(localized("Действия", "Actions"))
+        clearButton.setAccessibilityLabel(localized("Очистить поиск", "Clear search"))
+        table.setAccessibilityLabel(localized("Результаты", "Results"))
+        searchRevision += 1
+        let revision = searchRevision
+        queryTask?.cancel()
+        queryTask = nil
+        awaitingCapture = session.capturePending > 0
+        if awaitingCapture {
+            updateFooter()
+            return
+        }
+        let snapshot = session.snapshot
+        let currentScope = scope
+        if (snapshot.history.count > 100 || snapshot.snippetIndex.count > 30 || snapshot.folders.count > 60
+            || snapshot.folders.contains(where: { $0.snippets.count > 100 })) && !term.isEmpty
+        {
+            let job = Task.detached(priority: .userInitiated) { snapshot.rows(currentScope, matching: term) }
+            queryTask = job
+            updateFooter()
+            Task { [weak self] in
+                let rows = await job.value
+                guard let self, revision == self.searchRevision, !job.isCancelled,
+                    self.listVersion == self.session.listVersion
+                else { return }
+                self.queryTask = nil
+                self.present(rows, keep: keep)
+            }
+        } else {
+            present(snapshot.rows(scope, matching: term), keep: keep)
+        }
+    }
+
+    private func present(_ rows: [Row], keep: Bool) {
+        let current = keep && userMoved ? selectedItem : nil
         let index = selection
-        results = session.rows(scope, matching: search.stringValue)
-        clearButton.isHidden = search.stringValue.isEmpty
+        results = rows
         let blank = results.isEmpty
         let height = min(maximumHeight, blank ? 190 : CGFloat(117 + min(results.count, 9) * 32))
         if abs(height - panel.frame.height) > 0.1 {
@@ -372,20 +513,37 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
             frame.size.height = height
             panel.setFrame(frame, display: visible, animate: false)
         }
-        empty.stringValue =
-            !search.stringValue.isEmpty
-            ? localized("Ничего не найдено", "No results")
-            : (scope == .history || scope == .main
-                ? localized("Скопируйте текст, чтобы он появился в истории", "Copy something to start your history")
-                : localized("Нет активных шаблонов", "No enabled snippets"))
-        if search.stringValue.isEmpty && (scope == .history || scope == .main) {
-            if session.denied {
-                empty.stringValue = localized(
-                    "Разрешите Clips читать буфер обмена в настройках macOS",
-                    "Allow clipboard access for Clips in System Settings")
-            } else if session.blocked {
-                empty.stringValue = localized("Запись истории приостановлена", "Recording paused")
-            }
+        emptyAction = nil
+        if !search.stringValue.isEmpty {
+            empty.stringValue = localized("Ничего не найдено", "No results")
+            emptyAction = "resetSearch"
+        } else if scope != .main && scope != .history {
+            let any = session.folders.contains { !$0.snippets.isEmpty }
+            empty.stringValue =
+                any
+                ? localized("Нет активных шаблонов", "No enabled snippets")
+                : localized("Шаблонов пока нет", "No snippets yet")
+            emptyAction = "edit"
+        } else if session.readOnly {
+            empty.stringValue = Issue.recovery.localizedDescription
+            emptyAction = "general"
+        } else if session.denied {
+            empty.stringValue = localized(
+                "Для записи истории разрешите доступ к буферу", "Allow clipboard access to record history")
+            emptyAction = "general"
+        } else if session.recordingPaused {
+            empty.stringValue = localized("Запись истории приостановлена", "Recording paused")
+            emptyAction = "pause"
+        } else if session.prefs.enabled.isEmpty {
+            empty.stringValue = localized("Все форматы отключены", "All formats are off")
+            emptyAction = "formats"
+        } else if !session.prefs.enabled.contains(.text) {
+            empty.stringValue = localized(
+                "История пуста. Запись текста выключена", "History is empty. Text recording is off")
+            emptyAction = "formats"
+        } else {
+            empty.stringValue = localized(
+                "Скопируйте текст, чтобы он появился в истории", "Copy something to start your history")
         }
         empty.isHidden = !blank
         scroll.isHidden = blank
@@ -398,14 +556,67 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
             table.deselectAll(nil)
         }
         updateFooter()
+        if let keys = deferredKeys {
+            deferredKeys = nil
+            if !session.pendingPaste && session.writeProblem == nil && visible { activate(selection, keys: keys) }
+        }
     }
     private func updateFooter() {
         let isSelected = results.indices.contains(selection)
         footerAction.isEnabled = isSelected
-        footerAction.isHidden = results.isEmpty
-        if let message = session.message {
+        footerAction.isHidden = false
+        footerAction.contentTintColor = .secondaryLabelColor
+        if loading || session.pendingPaste {
+            footer.stringValue =
+                session.pendingPaste
+                ? localized("Завершаю предыдущий выбор", "Finishing previous selection")
+                : localized("Обновление списка", "Updating results")
+            footerAction.isEnabled = false
+            footerAction.isHidden = true
+            return
+        }
+        if isSelected {
+            do {
+                let verb = try session.resolve(results[selection].pick, keys: activeMods)
+                let label: String
+                switch verb {
+                case .remove: label = localized("Удалить", "Delete")
+                case .pasteRemove:
+                    label =
+                        canPaste
+                        ? localized("Вставить и удалить", "Paste and delete") : localized("Скопировать", "Copy")
+                case .plain:
+                    label =
+                        canPaste
+                        ? localized("Вставить текст", "Paste text") : localized("Скопировать текст", "Copy text")
+                case nil: label = canPaste ? localized("Вставить", "Paste") : localized("Скопировать", "Copy")
+                }
+                if verb == .remove || (verb == .pasteRemove && canPaste) { footerAction.contentTintColor = .systemRed }
+                footerAction.title = label + "  ↩"
+            } catch {
+                footerAction.isEnabled = false
+                footerAction.isHidden = true
+                footer.stringValue = error.localizedDescription
+                footer.toolTip = footer.stringValue
+                return
+            }
+        } else {
+            footerAction.isHidden = !results.isEmpty || emptyAction == nil
+            footerAction.isEnabled = !footerAction.isHidden
+            switch emptyAction {
+            case "resetSearch": footerAction.title = localized("Очистить поиск", "Clear search")
+            case "formats": footerAction.title = localized("Форматы", "Formats")
+            case "pause": footerAction.title = localized("Продолжить запись", "Resume")
+            case "edit": footerAction.title = localized("Редактор шаблонов", "Edit snippets")
+            default: footerAction.title = localized("Настройки", "Settings")
+            }
+        }
+        if let message = session.statusText {
             footer.stringValue = message
             footer.toolTip = message
+        } else if session.canUndoDeletion {
+            footer.stringValue = localized("Отменить удаление  ⌘Z", "Undo deletion  ⌘Z")
+            footer.toolTip = nil
         } else if session.denied {
             footer.stringValue = localized("Нет доступа к буферу обмена", "Clipboard access denied")
             footer.toolTip = nil
@@ -415,10 +626,12 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
         } else if isSelected, let clip = results[selection].clip {
             let stamp = DateFormatter()
             stamp.locale = Locale(identifier: Language.russian ? "ru_RU" : "en_US")
+            let copied = clip.copiedAt ?? clip.date
             stamp.dateFormat =
-                Calendar.current.isDateInToday(clip.date)
+                Calendar.current.isDateInToday(copied)
                 ? "HH:mm" : (Language.russian ? "d MMMM  HH:mm" : "MMMM d  HH:mm")
-            footer.stringValue = clip.kind.name + "    " + stamp.string(from: clip.date)
+            footer.stringValue =
+                clip.typeLabel + localized("    Скопировано ", "    Copied ") + stamp.string(from: copied)
             footer.toolTip = nil
         } else if results.isEmpty {
             footer.stringValue =
@@ -430,7 +643,11 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
             footer.toolTip = nil
         }
     }
-    private func move(to index: Int) {
+    private func move(to index: Int, manual: Bool = false) {
+        if manual {
+            userMoved = true
+            deferredKeys = nil
+        }
         guard !results.isEmpty else { return }
         let pos = (index % results.count + results.count) % results.count
         table.selectRowIndexes([pos], byExtendingSelection: false)
@@ -438,9 +655,17 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
     }
     private func activate(_ index: Int, keys: Set<KeyMod> = [], copy: Bool = false) {
         guard results.indices.contains(index) else { return }
+        guard !loading else { return }
         let pick = results[index].pick
-        if case .history(let id) = pick, (try? session.prefs.action(keys)) == .remove {
-            session.delete(id)
+        do {
+            let verb = try session.resolve(pick, keys: keys, copyOnly: copy)
+            if case .history(let id) = pick, verb == .remove {
+                session.delete(id)
+                return
+            }
+        } catch {
+            session.report(error)
+            updateFooter()
             return
         }
         hide()
@@ -449,21 +674,51 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
     @objc private func clicked(_ sender: NSTableView) {
         activate(sender.clickedRow, keys: NSEvent.modifierFlags.subtracting(held).keyMods)
     }
-    @objc private func choose() { activate(selection, keys: NSEvent.modifierFlags.subtracting(held).keyMods) }
+    @objc private func choose() {
+        if results.isEmpty, let emptyAction {
+            if emptyAction == "resetSearch" {
+                resetSearch()
+            } else {
+                hide()
+                session.command?(emptyAction)
+            }
+        } else {
+            activate(selection, keys: NSEvent.modifierFlags.subtracting(held).keyMods)
+        }
+    }
     func route(_ event: NSEvent) -> Bool {
+        if !menuOpen && ((session.capturePending > 0 && !awaitingCapture) || session.listVersion != listVersion) {
+            refresh(keep: true)
+        }
         if event.type == .flagsChanged {
             held.formIntersection(event.modifierFlags)
+            activeMods = event.modifierFlags.subtracting(held).keyMods
+            updateFooter()
+            return false
+        }
+        if menuOpen { return false }
+        if let button = panel.firstResponder as? NSButton, event.keyCode != 53 {
+            if [36, 76].contains(event.keyCode) {
+                if !event.isARepeat { button.performClick(nil) }
+                return true
+            }
             return false
         }
         if let field = panel.fieldEditor(false, for: search) as? NSTextView, field.hasMarkedText() { return false }
         let mods = event.modifierFlags.subtracting(held).keyMods
+        activeMods = mods
+        if loading && [36, 76].contains(event.keyCode) {
+            if !event.isARepeat && deferredKeys == nil { deferredKeys = mods }
+            return true
+        }
+        if loading && event.keyCode != 53 { return false }
         switch event.keyCode {
         case 53:
             if search.stringValue.isEmpty { hide() } else { searchFor("") }
-        case 125: move(to: selection + 1)
-        case 126: move(to: selection <= 0 ? results.count - 1 : selection - 1)
-        case 116: move(to: max(0, selection - 9))
-        case 121: move(to: min(results.count - 1, selection + 9))
+        case 125: move(to: selection + 1, manual: true)
+        case 126: move(to: selection <= 0 ? results.count - 1 : selection - 1, manual: true)
+        case 116: move(to: max(0, selection - 9), manual: true)
+        case 121: move(to: min(results.count - 1, selection + 9), manual: true)
         case 36, 76:
             if !event.isARepeat { activate(selection, keys: mods) }
         case 51, 117:
@@ -472,6 +727,10 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
                 return false
             }
             if !event.isARepeat, case .history(let id) = results[selection].pick { session.delete(id) }
+        case 6 where mods == [.command] && search.stringValue.isEmpty && session.canUndoDeletion:
+            if !event.isARepeat { session.undoDeletion() }
+        case 49 where mods.isEmpty && (search.stringValue.isEmpty || panel.firstResponder === table):
+            if !event.isARepeat { previewSelection() }
         case 8 where mods == [.command]:
             if let editor = panel.fieldEditor(false, for: search) as? NSTextView, editor.selectedRange.length > 0 {
                 return false
@@ -481,18 +740,39 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
             hide()
             session.command?("settings")
         default:
-            if session.prefs.numericShortcuts, search.stringValue.isEmpty, mods.isEmpty,
+            if session.prefs.numericShortcuts, session.prefs.numbers, search.stringValue.isEmpty, mods.isEmpty,
                 let digit = Int(event.charactersIgnoringModifiers ?? ""),
                 let index = results.firstIndex(where: {
                     $0.number == (digit == 0 && !session.prefs.startZero ? 10 : digit)
-                })
+                }), table.visibleRect.contains(table.rect(ofRow: index))
             {
-                activate(index)
+                if !event.isARepeat { activate(index) }
             } else {
                 return false
             }
         }
         return true
+    }
+    private func previewSelection() {
+        guard results.indices.contains(selection), results[selection].clip?.hidden != true else { return }
+        let selected = results[selection]
+        let preview = NSAlert()
+        preview.messageText = selected.clip?.typeLabel ?? selected.title
+        let full = [selected.content, selected.clip?.address, selected.clip?.indexedText, selected.clip?.recognized]
+            .compactMap { $0 }.joined(separator: "\n")
+        preview.informativeText = full.isEmpty ? selected.title : full.clipped(1600)
+        if let clip = selected.clip, let count = clip.imageItems?.count, let scanned = clip.scannedImages,
+            scanned < count
+        {
+            preview.informativeText =
+                localized(
+                    "Для распознавания выбрано изображений   \(scanned) из \(count)",
+                    "Images selected for recognition   \(scanned) of \(count)") + "\n\n" + preview.informativeText
+        }
+        preview.addButton(withTitle: localized("Закрыть", "Close")).keyEquivalent = "\u{1B}"
+        menuOpen = true
+        defer { menuOpen = false }
+        preview.runModal()
     }
     @objc private func menu() {
         let menu = NSMenu()
@@ -503,6 +783,16 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
             item.show(symbol(icon))
             menu.addItem(item)
         }
+        if let text = session.statusText { add("details", text, "info.circle") }
+        if session.writeProblem != nil {
+            add("retryCapture", localized("Повторить запись", "Retry saving"), "arrow.clockwise")
+        }
+        if session.canUndoDeletion {
+            add("undoDeletion", localized("Отменить удаление", "Undo deletion"), "arrow.uturn.backward")
+        }
+        if session.pendingRemoval != nil {
+            add("confirmRemoval", localized("Удалить вставленную запись", "Delete pasted item"), "trash")
+        }
         add("main", localized("Все записи", "All items"), "square.stack")
         add("history", localized("История", "History"), "clock")
         add("snippets", localized("Шаблоны", "Snippets"), "doc.text")
@@ -510,10 +800,10 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
         add("edit", localized("Изменить шаблоны", "Edit snippets"), "square.and.pencil")
         add(
             "pause",
-            session.prefs.paused
+            session.recordingPaused
                 ? localized("Продолжить запись", "Resume recording")
                 : localized("Приостановить запись", "Pause recording"),
-            session.prefs.paused ? "play" : "pause")
+            session.recordingPaused ? "play" : "pause")
         if session.prefs.clearMenu { add("clear", localized("Очистить историю", "Clear history"), "trash") }
         add("settings", localized("Настройки", "Settings"), "gearshape")
         menu.delegate = self
@@ -529,7 +819,7 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
         }
     }
     private func contextual(_ index: Int) -> NSMenu? {
-        guard results.indices.contains(index) else { return nil }
+        guard !loading, results.indices.contains(index) else { return nil }
         let menu = NSMenu()
         menu.delegate = self
         func add(_ id: String, _ title: String, _ icon: String) {
@@ -545,7 +835,14 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
         }
         add("copy", localized("Скопировать", "Copy"), "doc.on.doc")
         if let clip = results[index].clip {
-            if [.text, .rtf, .url].contains(clip.kind) {
+            if !clip.hidden { add("preview", localized("Просмотреть", "Preview"), "eye") }
+            if clip.address != nil { add("address", localized("Скопировать адрес", "Copy address"), "link") }
+            if clip.kind == .files && !clip.hidden {
+                add("paths", localized("Скопировать путь", "Copy path"), "doc.on.doc")
+            }
+            if clip.address != nil && clip.supportsPlain {
+                add("label", localized("Скопировать текст", "Copy text"), "textformat")
+            } else if clip.supportsPlain {
                 add(
                     "plain",
                     canPaste
@@ -556,20 +853,54 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
                 add("ocr", localized("Взять текст с изображения", "Use text from image"), "text.viewfinder")
             }
             menu.addItem(.separator())
-            add("remove", localized("Удалить из истории", "Delete from history"), "trash")
+            if let images = clip.imageItems, !images.isEmpty, session.prefs.ocr, session.prefs.enabled.contains(.image),
+                !session.blocked
+            {
+                let title = localized("Скопировать текст с изображения", "Copy text from image")
+                let group = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+                let sub = NSMenu(title: title)
+                for index in images {
+                    let child = NSMenuItem(
+                        title: localized("Изображение \(index+1)", "Image \(index+1)"),
+                        action: #selector(copyImage(_:)), keyEquivalent: "")
+                    child.target = self
+                    child.tag = index
+                    child.representedObject = clip.id
+                    sub.addItem(child)
+                }
+                group.submenu = sub
+                menu.addItem(group)
+            }
+            if !session.readOnly { add("remove", localized("Удалить из истории", "Delete from history"), "trash") }
         } else {
             add("edit", localized("Изменить шаблоны", "Edit snippets"), "square.and.pencil")
         }
         return menu
     }
+    @objc private func copyImage(_ item: NSMenuItem) {
+        guard let id = item.representedObject as? UUID else { return }
+        hide()
+        session.copyImageText(id, index: item.tag)
+    }
+
     @objc private func performAction(_ item: NSMenuItem) {
         guard let action = item.representedObject as? String else { return }
         switch action {
-        case "choose", "copy": activate(selection, copy: action == "copy")
-        case "plain":
+        case "details":
+            let alert = NSAlert()
+            alert.messageText = "Clips"
+            alert.informativeText = session.statusText ?? ""
+            alert.runModal()
+        case "preview": previewSelection()
+        case "address", "paths":
             guard results.indices.contains(selection), let id = results[selection].clip?.id else { return }
             hide()
-            session.select(.history(id), pid: target, explicitAction: .plain)
+            session.select(action == "address" ? .address(id) : .paths(id), pid: target, copyOnly: true)
+        case "choose", "copy": activate(selection, copy: action == "copy")
+        case "plain", "label":
+            guard results.indices.contains(selection), let id = results[selection].clip?.id else { return }
+            hide()
+            session.select(.history(id), pid: target, copyOnly: action == "label", explicitAction: .plain)
         case "ocr", "remove":
             guard results.indices.contains(selection), let id = results[selection].clip?.id else { return }
             if action == "ocr" {

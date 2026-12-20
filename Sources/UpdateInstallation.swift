@@ -49,14 +49,20 @@ struct InstalledApp: Equatable, Sendable {
 }
 
 // Staging and the running bundle share a volume. The previous app stays available until relaunch succeeds.
-final class StagedUpdate {
+@MainActor final class StagedUpdate {
     let current: InstalledApp
     let release: AppRelease
-    private let folder: URL
+    let folder: URL
     private let candidate: URL
     private var swapped = false
+    private var installedFileNumber: UInt64?
+    private static func fileNumber(_ url: URL) throws -> UInt64 {
+        let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+        guard let number = attributes[.systemFileNumber] as? NSNumber else { throw UpdateError.location }
+        return number.uint64Value
+    }
 
-    init(archive: Data, current: InstalledApp, release: AppRelease) throws {
+    nonisolated init(archive: Data, current: InstalledApp, release: AppRelease) throws {
         try release.verify(archive)
         guard release.identifier == current.identifier, release.build > current.build,
             current.url.lastPathComponent == "Clips.app",
@@ -94,7 +100,7 @@ final class StagedUpdate {
         self.candidate = candidate
     }
 
-    private static func validate(_ url: URL, release: AppRelease, key: Data) throws {
+    nonisolated private static func validate(_ url: URL, release: AppRelease, key: Data) throws {
         let update = try InstalledApp(at: url)
         guard update.identifier == release.identifier, update.build == release.build,
             update.version == release.version, update.key == key
@@ -106,6 +112,9 @@ final class StagedUpdate {
         guard !swapped, try InstalledApp(at: current.url) == current else { throw UpdateError.location }
         try current.verifySignature()
         try Self.validate(candidate, release: release, key: current.key)
+        installedFileNumber = try Self.fileNumber(candidate)
+        let ticket = UpdateTicket(identifier: current.identifier, previous: getpid(), build: release.build)
+        try JSONEncoder().encode(ticket).write(to: folder.appendingPathComponent("pending.json"), options: .atomic)
         guard renamex_np(candidate.path, current.url.path, UInt32(RENAME_SWAP)) == 0 else {
             throw UpdateError.install
         }
@@ -113,10 +122,18 @@ final class StagedUpdate {
     }
 
     func restore() throws {
-        guard swapped, renamex_np(candidate.path, current.url.path, UInt32(RENAME_SWAP)) == 0 else {
+        // Preserve the backup if a different application appeared at the destination.
+        guard swapped, try Self.fileNumber(current.url) == installedFileNumber else { throw UpdateError.restart }
+        let backup = try InstalledApp(at: candidate)
+        guard backup.identifier == current.identifier, backup.key == current.key,
+            backup.version == current.version, backup.build == current.build
+        else { throw UpdateError.restart }
+        try backup.verifySignature()
+        guard renamex_np(candidate.path, current.url.path, UInt32(RENAME_SWAP)) == 0 else {
             throw UpdateError.restart
         }
         swapped = false
+        try? FileManager.default.removeItem(at: folder.appendingPathComponent("pending.json"))
     }
 
     func complete() {
@@ -129,31 +146,87 @@ final class StagedUpdate {
     }
 }
 
+/// The retiring process stops its session but stays alive as an independent
+/// supervisor until the replacement has opened the vault and created its menus.
+private struct UpdateTicket: Codable, Equatable {
+    let identifier: String
+    let previous: pid_t
+    let build: Int
+}
+
 struct UpdateRelaunch {
     let previousPID: pid_t
     let background: Bool
-
+    private let transaction: UUID?
+    var supervised: Bool { transaction != nil }
     init?(arguments: [String]) {
         guard let i = arguments.firstIndex(of: "--clips-relaunch"), arguments.indices.contains(i + 2),
             let pid = pid_t(arguments[i + 1]), pid > 0, ["auto", "manual"].contains(arguments[i + 2])
         else { return nil }
         previousPID = pid
         background = arguments[i + 2] == "auto"
+        if arguments.indices.contains(i + 3), arguments[i + 3] == "--transaction" {
+            guard arguments.indices.contains(i + 4), let id = UUID(uuidString: arguments[i + 4]) else { return nil }
+            transaction = id
+        } else {
+            transaction = nil
+        }
     }
 
-    @MainActor static func open(_ app: InstalledApp, background: Bool) async throws {
+    private func verifiedDirectory() throws -> URL {
+        guard let transaction else { throw UpdateError.invalid }
+        let current = try InstalledApp(at: Bundle.main.bundleURL)
+        let dir = current.url.deletingLastPathComponent().appendingPathComponent(
+            ".Clips-" + transaction.uuidString, isDirectory: true)
+        guard try dir.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink == false else {
+            throw UpdateError.location
+        }
+        let ticket = try JSONDecoder().decode(
+            UpdateTicket.self, from: Data(contentsOf: dir.appendingPathComponent("pending.json")))
+        let backup = try InstalledApp(at: dir.appendingPathComponent("Clips.app"))
+        guard ticket == UpdateTicket(identifier: current.identifier, previous: previousPID, build: current.build),
+            current.key == backup.key, current.identifier == backup.identifier, backup.build < current.build,
+            getpgid(previousPID) != -1
+        else { throw UpdateError.invalid }
+        return dir
+    }
+    func validate() throws { if supervised { _ = try verifiedDirectory() } }
+    func acknowledge() throws {
+        guard supervised else { return }
+        let dir = try verifiedDirectory()
+        try Data(String(getpid()).utf8).write(to: dir.appendingPathComponent("ready"), options: .withoutOverwriting)
+    }
+
+    @MainActor static func open(_ stage: StagedUpdate, background: Bool) async throws {
         let config = NSWorkspace.OpenConfiguration()
+        let app = stage.current
+        let ticket = String(stage.folder.lastPathComponent.dropFirst(".Clips-".count))
         config.createsNewApplicationInstance = true
         config.activates = !background
-        config.arguments = ["--clips-relaunch", String(getpid()), background ? "auto" : "manual"]
+        config.arguments = [
+            "--clips-relaunch", String(getpid()), background ? "auto" : "manual", "--transaction", ticket,
+        ]
         let process = try await NSWorkspace.shared.openApplication(at: app.url, configuration: config)
-        guard process.processIdentifier != getpid(), process.bundleIdentifier == app.identifier else {
-            throw UpdateError.restart
+        let pid = process.processIdentifier
+        guard pid > 0, pid != getpid(), process.bundleIdentifier == app.identifier else { throw UpdateError.restart }
+        func exited() -> Bool { process.isTerminated || (getpgid(pid) == -1 && errno == ESRCH) }
+        let receipt = stage.folder.appendingPathComponent("ready")
+        #if UPDATE_CHECK
+            let attempts = 40
+        #else
+            let attempts = 1200
+        #endif
+        for _ in 0..<attempts {
+            guard !exited() else { throw UpdateError.restart }
+            if process.isFinishedLaunching, (try? Data(contentsOf: receipt)) == Data(String(pid).utf8) { return }
+            try? await Task.sleep(nanoseconds: 100_000_000)
         }
-        for _ in 0..<150 {
-            guard !process.isTerminated else { throw UpdateError.restart }
-            if process.isFinishedLaunching { return }
-            try await Task.sleep(nanoseconds: 100_000_000)
+        // Limit termination strictly to the instance just started by this operation.
+        if !exited() {
+            process.terminate()
+            for _ in 0..<20 where !exited() { try? await Task.sleep(nanoseconds: 50_000_000) }
+            if !exited() { process.forceTerminate() }
+            for _ in 0..<40 where !exited() { try? await Task.sleep(nanoseconds: 50_000_000) }
         }
         throw UpdateError.restart
     }

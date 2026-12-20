@@ -34,9 +34,11 @@ enum LoginKey {
 final class Vault {
     private var db: OpaquePointer?
     private let key: SymmetricKey
+    private let location: URL?
+    private(set) var readOnly = false
     private let encoder = PropertyListEncoder()
     private let decoder = PropertyListDecoder()
-    private static let maximumRecordBytes = 140 * mebibyte
+    static let maximumRecordBytes = 140 * mebibyte
     private let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
     static func local() throws -> Vault {
@@ -51,6 +53,8 @@ final class Vault {
 
     init(url: URL? = nil, key: SymmetricKey) throws {
         self.key = key
+        location = url
+        let existing = url.map { FileManager.default.fileExists(atPath: $0.path) } ?? false
         encoder.outputFormat = .binary
         guard
             sqlite3_open_v2(
@@ -58,15 +62,41 @@ final class Vault {
                 SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK
         else { throw Issue.storage }
         sqlite3_busy_timeout(db, 2000)
-        try exec(
-            "PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA temp_store=MEMORY; PRAGMA secure_delete=ON; PRAGMA auto_vacuum=FULL; PRAGMA cache_size=-1536; CREATE TABLE IF NOT EXISTS vault(id TEXT PRIMARY KEY, data BLOB NOT NULL) WITHOUT ROWID;"
-        )
-        if let version = try get("version", as: [Int].self) {
-            guard version == [1] else { throw Issue.read }
+        try exec("PRAGMA synchronous=FULL; PRAGMA temp_store=MEMORY; PRAGMA secure_delete=ON; PRAGMA cache_size=-1536")
+        if existing {
+            guard try get("version", as: [Int].self) == [1] else { throw Issue.read }
         } else {
-            guard try keys().isEmpty else { throw Issue.read }
+            try exec(
+                "PRAGMA journal_mode=DELETE; PRAGMA auto_vacuum=FULL; CREATE TABLE vault(id TEXT PRIMARY KEY, data BLOB NOT NULL) WITHOUT ROWID;"
+            )
             try put([1], at: "version")
         }
+    }
+
+    func protectOriginal() throws {
+        try exec("PRAGMA query_only=ON")
+        readOnly = true
+    }
+    func exportVerified(_ records: [Clip], folders: [Folder], to target: URL) throws {
+        guard target.isFileURL, !FileManager.default.fileExists(atPath: target.path),
+            location?.standardizedFileURL != target.standardizedFileURL
+        else { throw Issue.storage }
+        let stage = target.deletingLastPathComponent().appendingPathComponent(".Clips-\(UUID().uuidString).sqlite")
+        defer { try? FileManager.default.removeItem(at: stage) }
+        let backup = try Vault(url: stage, key: key)
+        try backup.transaction {
+            try backup.put(folders, at: "folders")
+            for item in records {
+                let key = "body/" + item.id.uuidString
+                guard let payload = try get(key, as: Payload.self), payload.fingerprint == item.digest else {
+                    throw Issue.read
+                }
+                try backup.put(payload, at: key)
+                try backup.put(item, at: "clip/" + item.id.uuidString)
+            }
+        }
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: stage.path)
+        try FileManager.default.moveItem(at: stage, to: target)
     }
 
     deinit { sqlite3_close_v2(db) }
@@ -130,15 +160,21 @@ final class Vault {
         try withStatement("SELECT data FROM vault WHERE id=?", id: id) { stmt in
             let status = sqlite3_step(stmt)
             if status == SQLITE_DONE { return nil }
-            guard status == SQLITE_ROW, let bytes = sqlite3_column_blob(stmt, 0) else { throw Issue.storage }
+            guard status == SQLITE_ROW else { throw Issue.storage }
             let count = Int(sqlite3_column_bytes(stmt, 0))
-            guard count > 0 && count <= Self.maximumRecordBytes else { throw Issue.read }
+            guard count > 0 && count <= Self.maximumRecordBytes, let bytes = sqlite3_column_blob(stmt, 0) else {
+                throw Issue.read
+            }
             do {
                 let box = try AES.GCM.SealedBox(combined: Data(bytes: bytes, count: count))
                 let clear = try AES.GCM.open(box, using: key, authenticating: Data(id.utf8))
                 return try decoder.decode(type, from: clear)
             } catch { throw Issue.read }
         }
+    }
+    func unseal<T: Decodable>(_ data: Data, at id: String, as type: T.Type) throws -> T {
+        let box = try AES.GCM.SealedBox(combined: data)
+        return try decoder.decode(type, from: AES.GCM.open(box, using: key, authenticating: Data(id.utf8)))
     }
     func remove(_ id: String) throws {
         try withStatement("DELETE FROM vault WHERE id=?", id: id) { stmt in
@@ -150,30 +186,79 @@ final class Vault {
     }
 }
 
+struct DeletedClip: Sendable {
+    let id: UUID
+    let metadata: Data
+    let body: Data
+}
+
 final class Library {
     private let vault: Vault
     private(set) var records: [Clip] = []
     private var serial: Int64 = 0
+    private(set) var unreadable = 0
+    private(set) var unreadableFolders = false
+    var recovering: Bool { vault.readOnly }
+    var didEnterRecovery: (@Sendable ([Clip], Int) -> Void)?
 
     init(_ vault: Vault) throws {
         self.vault = vault
         let keys = try vault.keys()
         let available = Set(keys)
         for id in keys where id.hasPrefix("clip/") {
-            guard var clip = try vault.get(id, as: Clip.self),
-                id == "clip/" + clip.id.uuidString,
-                available.contains("body/" + clip.id.uuidString)
-            else { throw Issue.read }
-            serial = max(serial, clip.created, clip.lastUse)
-            clip.prepareSearch()
-            records.append(clip)
+            do {
+                guard var clip = try vault.get(id, as: Clip.self), id == "clip/" + clip.id.uuidString,
+                    available.contains("body/" + clip.id.uuidString), clip.created < Int64.max,
+                    clip.lastUse < Int64.max,
+                    (0...Vault.maximumRecordBytes).contains(clip.size)
+                else { throw Issue.read }
+                serial = max(serial, clip.created, clip.lastUse)
+                clip.prepareSearch()
+                records.append(clip)
+            } catch Issue.read { unreadable += 1 }
         }
+        unreadable += keys.filter { $0.hasPrefix("body/") && !available.contains("clip/" + $0.dropFirst(5)) }.count
+        do { _ = try folders() } catch Issue.read { unreadableFolders = true }
+        if unreadable > 0 || unreadableFolders { try enterRecovery() }
     }
-    func folders() throws -> [Folder] { try vault.get("folders", as: [Folder].self) ?? [] }
+
+    private func enterRecovery() throws {
+        guard !recovering else { return }
+        try vault.protectOriginal()
+        var readable = [Clip]()
+        for clip in records {
+            do {
+                guard let payload = try vault.get("body/" + clip.id.uuidString, as: Payload.self),
+                    payload.fingerprint == clip.digest
+                else { throw Issue.read }
+                readable.append(clip)
+            } catch Issue.read { unreadable += 1 }
+        }
+        records = readable
+        didEnterRecovery?(records, unreadable)
+    }
+    func sortOnly(_ sort: Position) {
+        records.sort { sort == .created ? $0.created > $1.created : $0.lastUse > $1.lastUse }
+    }
+    func exportReadable(to url: URL) throws {
+        try vault.exportVerified(records, folders: folders(), to: url)
+    }
+    func folders() throws -> [Folder] {
+        if unreadableFolders { return [] }
+        return try vault.get("folders", as: [Folder].self) ?? []
+    }
     func saveFolders(_ folders: [Folder]) throws { try vault.put(folders, at: "folders") }
     func payload(_ id: UUID) throws -> Payload {
-        guard let value = try vault.get("body/" + id.uuidString, as: Payload.self) else { throw Issue.missing }
-        return value
+        guard let row = records.first(where: { $0.id == id }) else { throw Issue.missing }
+        do {
+            guard let value = try vault.get("body/" + id.uuidString, as: Payload.self), value.fingerprint == row.digest
+            else { throw Issue.read }
+            return value
+        } catch Issue.read {
+            // Metadata can be intact even when reading an encrypted body later fails.
+            try enterRecovery()
+            throw Issue.read
+        }
     }
     private func next() -> Int64 {
         serial += 1
@@ -181,24 +266,42 @@ final class Library {
     }
 
     @discardableResult
-    func insert(_ body: Payload, prefs: Preferences, date: Date = Date(), thumbnail: Data? = nil) throws -> UUID? {
+    func insert(
+        _ body: Payload, prefs: Preferences, date: Date = Date(), thumbnail: Data? = nil, revision: Data? = nil,
+        scannedImages: Int? = nil
+    ) throws -> UUID? {
         guard !body.items.isEmpty, !body.items.contains(where: \.isEmpty), body.byteCount > 0 else { return nil }
         guard !body.concealed || !prefs.protect, !body.remote || !prefs.excludeRemote, !prefs.excludes(body.source)
         else { return nil }
-        guard body.byteCount <= prefs.itemSize * mebibyte else { throw Issue.tooLarge }
-        let digest = body.fingerprint
-        if prefs.duplicates != .keep,
-            let old = records.filter({ $0.digest == digest }).max(by: { $0.lastUse < $1.lastUse })
-        {
-            if prefs.duplicates == .ignore { return nil }
-            try touch(old.id, prefs: prefs)
-            return old.id
+        guard body.byteCount <= prefs.itemSize * mebibyte else {
+            throw Issue.size(body.byteCount, prefs.itemSize * mebibyte)
         }
+        let digest = body.fingerprint
+        let previous =
+            prefs.duplicates == .keep ? nil : records.filter { $0.digest == digest }.max { $0.lastUse < $1.lastUse }
+        if previous != nil && prefs.duplicates == .ignore { return nil }
         let order = next()
-        var clip = Clip(
-            created: order, lastUse: order, date: date, digest: digest, size: 0, title: body.summary,
-            kind: body.kind, hidden: body.concealed, source: body.source,
-            thumbnail: body.concealed ? nil : thumbnail)
+        var clip =
+            previous
+            ?? Clip(
+                created: order, lastUse: order, date: date, digest: digest, size: 0, title: "", kind: body.kind,
+                hidden: body.concealed, source: body.source)
+        clip.lastUse = order
+        clip.copiedAt = date
+        if previous != nil { clip.copyID = UUID() }
+        clip.source = body.source
+        clip.indexPayload(body)
+        if clip.imageRevision != revision || (body.kind == .files && revision == nil) {
+            clip.recognized = nil
+            clip.thumbnail = nil
+        }
+        clip.imageRevision = revision
+        if let scannedImages {
+            clip.scannedImages = scannedImages
+        } else if clip.recognized == nil {
+            clip.scannedImages = nil
+        }
+        if let thumbnail, !body.concealed, prefs.thumbnails { clip.thumbnail = thumbnail }
         let key = "body/" + clip.id.uuidString
         let encrypted = try vault.seal(body, id: key)
         clip.size = encrypted.count
@@ -212,18 +315,64 @@ final class Library {
         clip.lastUse = next()
         try commit(clip, prefs: prefs)
     }
-    func recognize(_ id: UUID, text: String, prefs: Preferences) throws {
-        guard var clip = records.first(where: { $0.id == id }), !clip.hidden, clip.recognized == nil else { return }
+    func recognize(_ id: UUID, text: String, prefs: Preferences, revision: Data? = nil) throws {
+        guard var clip = records.first(where: { $0.id == id }), !clip.hidden, clip.recognized == nil,
+            clip.imageRevision == revision
+        else { return }
         clip.recognized = String(text.prefix(10000))
         clip.prepareSearch()
         try commit(clip, prefs: prefs)
     }
+    func clearDerived() throws {
+        var next = records
+        try vault.transaction {
+            for i in next.indices
+            where next[i].recognized != nil || next[i].thumbnail != nil || next[i].imageRevision != nil
+                || next[i].scannedImages != nil
+            {
+                next[i].thumbnail = nil
+                next[i].recognized = nil
+                next[i].imageRevision = nil
+                next[i].scannedImages = nil
+                next[i].prepareSearch()
+                try vault.put(next[i], at: "clip/" + next[i].id.uuidString)
+            }
+        }
+        records = next
+    }
     func apply(_ prefs: Preferences) throws {
         try commit(nil, prefs: prefs)
     }
+    func removeForUndo(_ id: UUID, captureID: UUID) throws -> DeletedClip? {
+        guard let item = records.first(where: { $0.id == id }), item.captureID == captureID else { throw Issue.changed }
+        var undo: DeletedClip?
+        if item.supportsUndo {
+            undo = try DeletedClip(
+                id: id, metadata: vault.seal(item, id: "clip/" + id.uuidString),
+                body: vault.seal(payload(id), id: "body/" + id.uuidString))
+        }
+        try delete(id)
+        return undo
+    }
+    func restore(_ item: DeletedClip, prefs: Preferences) throws {
+        var clip = try vault.unseal(item.metadata, at: "clip/" + item.id.uuidString, as: Clip.self)
+        guard !clip.hidden, !prefs.excludes(clip.source), !records.contains(where: { $0.id == clip.id }),
+            records.count < prefs.maxItems,
+            records.reduce(clip.footprint, { $0 + $1.footprint }) <= prefs.maxSize * mebibyte
+        else { throw Issue.changed }
+        clip.prepareSearch()
+        try commit(clip, prefs: prefs, body: item.body)
+    }
+
     func delete(_ id: UUID) throws {
         try vault.transaction { try erase(id) }
         records.removeAll { $0.id == id }
+    }
+    func deleteCopies(_ captures: Set<UUID>) throws {
+        let ids = Set(records.filter { captures.contains($0.captureID) }.map(\.id))
+        guard !ids.isEmpty else { return }
+        try vault.transaction { for id in ids { try erase(id) } }
+        records.removeAll { ids.contains($0.id) }
     }
     func clear() throws {
         try vault.transaction { try vault.clearHistory() }
@@ -255,7 +404,7 @@ final class Library {
                 retained.append(clip)
             }
         }
-        if let updated, removed.contains(updated.id) { throw Issue.tooLarge }
+        if let updated, removed.contains(updated.id) { throw Issue.size(updated.footprint, prefs.maxSize * mebibyte) }
         if updated != nil || !removed.isEmpty {
             try vault.transaction {
                 if let clip = updated {
@@ -271,7 +420,10 @@ final class Library {
 
 extension Clip {
     var footprint: Int {
-        size + (thumbnail?.count ?? 0) + (title.utf16.count + (recognized?.utf16.count ?? 0)) * 2 + 1024
+        let metadata = [title, recognized, indexedText, address, source].compactMap { $0 }.reduce(0) {
+            $0 + $1.utf16.count * 2
+        }
+        return size + (thumbnail?.count ?? 0) + metadata + 1024
     }
 }
 
@@ -294,36 +446,49 @@ extension Library {
         var seen = Set(records.map(\.digest))
         var bytes = records.reduce(0) { $0 + $1.footprint }
         var appended = [Clip]()
-        var last = min(records.map(\.created).min() ?? 1, records.map(\.lastUse).min() ?? 1)
+        let firstCreated = records.map(\.created).min() ?? 1
+        let firstUsed = records.map(\.lastUse).min() ?? 1
+        guard firstCreated > Int64.min + 1000, firstUsed > Int64.min + 1000 else { throw Issue.read }
+        var created = [Int64]()
+        var used = [Int64]()
         let maximum = prefs.maxSize * mebibyte
         try vault.transaction {
             try saveFolders(merged)
             if total > 0 {
                 try reader.forEachHistory(
                     prefs: prefs, capacity: { self.records.count + appended.count < prefs.maxItems && bytes < maximum }
-                ) { body, date, ocr in
+                ) { body, date, creation, use, ocr in
                     let digest = body.fingerprint
                     guard !seen.contains(digest), bytes + body.byteCount <= maximum else { return }
-                    last -= 1
                     var clip = Clip(
-                        created: last, lastUse: last, date: date, digest: digest, size: 0, title: body.summary,
+                        created: 0, lastUse: 0, date: date, digest: digest, size: 0, title: "",
                         kind: body.kind, hidden: false, source: nil, recognized: ocr)
                     let key = "body/" + clip.id.uuidString
                     let sealed = try self.vault.seal(body, id: key)
                     clip.size = sealed.count
                     // Imported file URLs remain references. Never dereference a path from another database.
-                    if body.kind == .image, let image = Media.image(body, prefs: prefs) {
+                    clip.indexPayload(body)
+                    if body.kind == .image, prefs.thumbnails, let image = Media.image(body, prefs: prefs) {
                         clip.thumbnail = Media.preview(image)
                     }
                     guard bytes + clip.footprint <= maximum else { return }
                     try self.vault.write(sealed, at: key)
-                    try self.vault.put(clip, at: "clip/" + clip.id.uuidString)
+                    created.append(creation)
+                    used.append(use)
                     clip.prepareSearch()
                     appended.append(clip)
                     bytes += clip.footprint
                     seen.insert(digest)
                 }
             }
+            // The import order breaks timestamp ties deterministically. All ranks are below existing items.
+            for (offset, index) in created.indices.sorted(by: { created[$0] > created[$1] }).enumerated() {
+                appended[index].created = firstCreated - Int64(offset + 1)
+            }
+            for (offset, index) in used.indices.sorted(by: { used[$0] > used[$1] }).enumerated() {
+                appended[index].lastUse = firstUsed - Int64(offset + 1)
+            }
+            for clip in appended { try vault.put(clip, at: "clip/" + clip.id.uuidString) }
             try reader.verifySnapshot()
         }
         records.append(contentsOf: appended)

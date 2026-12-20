@@ -22,6 +22,7 @@ final class AppController: NSObject, NSApplicationDelegate {
     private var restarting = false
     private let relaunch = UpdateRelaunch(arguments: CommandLine.arguments)
     private var menuLanguage: Language = .automatic
+    private var notice: ActionNotice?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         installEditMenu()
@@ -44,6 +45,19 @@ final class AppController: NSObject, NSApplicationDelegate {
             }
             return
         #else
+            if let relaunch, relaunch.supervised {
+                // Return control to Launch Services. The previous binary is still watching us.
+                Task { [self] in
+                    do {
+                        try relaunch.validate()
+                        load()
+                    } catch {
+                        quitting = true
+                        NSApp.terminate(nil)
+                    }
+                }
+                return
+            }
             if let identifier = Bundle.main.bundleIdentifier,
                 let first = NSRunningApplication.runningApplications(withBundleIdentifier: identifier)
                     .first(where: {
@@ -80,12 +94,21 @@ final class AppController: NSObject, NSApplicationDelegate {
                 let session = try UpdateChecks.session()
             #else
                 let library = try Library(Vault.local())
-                let session = try Session(library: library, board: .general, defaults: .standard)
+                let session = try Session(
+                    library: library, board: .general, defaults: .standard, startingUpdate: relaunch?.supervised == true
+                )
             #endif
+            if relaunch?.supervised == true && (session.readOnly || session.policyFailed || session.clearFailed) {
+                throw UpdateError.restart
+            }
             self.session = session
             session.updater.canRestart = { [weak self, weak session] background in
                 guard let self, let session else { return false }
                 return !self.quitting && !self.restarting && !session.transferring && !session.pendingPaste
+                    && !session.xmlBusy && !session.readOnly && !session.installing && !session.applyingPolicy
+                    && !session.clearing && session.capturePending == 0 && !session.snippetError
+                    && !session.policyFailed && !session.clearFailed
+                    && session.writeProblem == nil && self.menus?.isTracking != true
                     && !session.protectedSession && self.search?.visible != true
                     && (!background || self.editor?.window.isKeyWindow != true)
                     && self.editor?.window.attachedSheet == nil
@@ -97,11 +120,21 @@ final class AppController: NSObject, NSApplicationDelegate {
             }
             if menuLanguage != session.prefs.language { installEditMenu() }
             menus = Menus(session)
+            session.missingFile = { [weak session] id in session?.offerMissingFile(id) }
             session.command = { [weak self] action in self?.handle(action) }
             session.refreshUI = { [weak self] in
                 guard let self else { return }
                 self.menus?.update()
                 self.settings?.refreshLanguage()
+                if let session = self.session, session.prefs.icon == .hidden, !session.protectedSession,
+                    self.search?.visible != true, self.settings?.window.isKeyWindow != true,
+                    let text = session.statusText
+                {
+                    if self.notice == nil { self.notice = ActionNotice() }
+                    self.notice?.update(text)
+                } else {
+                    self.notice?.update(nil)
+                }
                 if self.menuLanguage != Language.current {
                     self.installEditMenu()
                     self.editor?.window.title = localized("Шаблоны", "Snippets")
@@ -117,15 +150,26 @@ final class AppController: NSObject, NSApplicationDelegate {
                 if !relaunch.background { showSettings(.about) }
             }
             #if UPDATE_CHECK
-                UpdateChecks.start(session, relaunched: relaunch, aboutWindow: settings?.window)
+                try UpdateChecks.beforeAcknowledgement()
             #else
                 session.start()
-                if !UserDefaults.standard.bool(forKey: "introduced") {
+            #endif
+            try relaunch?.acknowledge()
+            if relaunch?.supervised == true { session.updateReady() }
+            #if UPDATE_CHECK
+                UpdateChecks.start(session, relaunched: relaunch, aboutWindow: settings?.window)
+            #else
+                if session.readOnly || !UserDefaults.standard.bool(forKey: "introduced") {
                     UserDefaults.standard.set(true, forKey: "introduced")
                     showSettings(.general)
                 }
             #endif
         } catch {
+            if relaunch?.supervised == true {
+                quitting = true
+                NSApp.terminate(nil)
+                return
+            }
             NSApp.bringClipsForward()
             let alert = NSAlert()
             alert.alertStyle = .warning
@@ -143,15 +187,20 @@ final class AppController: NSObject, NSApplicationDelegate {
 
     private func install(_ staged: StagedUpdate, background: Bool) async throws {
         guard let session, !quitting, !restarting else { throw UpdateError.install }
+        guard session.updater.canRestart?(background) == true else { throw UpdateError.notReady }
         restarting = true
-        defer { restarting = false }
+        session.installing = true
+        defer {
+            restarting = false
+            session.installing = false
+        }
         do {
             try session.finish(forUpdate: true)
         } catch { throw UpdateError.save }
         do {
             try staged.replace()
             do {
-                try await UpdateRelaunch.open(staged.current, background: background)
+                try await UpdateRelaunch.open(staged, background: background)
             } catch {
                 try staged.restore()
                 throw UpdateError.restart
@@ -202,12 +251,13 @@ final class AppController: NSObject, NSApplicationDelegate {
     }
     @objc private func openSettings() { showSettings() }
     private func showSettings(_ pane: SettingsPane? = nil) {
-        guard let session else { return }
+        guard let session, !restarting else { return }
         if settings == nil { settings = SettingsWindow(session) }
         settings?.show(pane)
     }
     private func show(_ scope: Scope, key: String) {
         guard let session, !session.protectedSession else { return }
+        notice?.update(nil)
         session.updatePermissions()
         session.poll()
         let chord = session.prefs.shortcuts[key] ?? session.folders.first(where: { $0.hotKeyID == key })?.shortcut
@@ -239,6 +289,12 @@ final class AppController: NSObject, NSApplicationDelegate {
         case "15m": session.pause(seconds: 900)
         case "1h": session.pause(seconds: 3600)
         case "clear": clearHistory()
+        case "undoDeletion": session.undoDeletion()
+        case "confirmRemoval": session.confirmRemoval()
+        case "retryCapture": session.retryCapture()
+        case "formats": showSettings(.types)
+        case "general": showSettings(.general)
+        case "historySettings": showSettings(.history)
         case "updateFolder": session.chooseUpdateFolder()
         case "manualUpdate", "checkUpdates": session.checkUpdates(manual: action == "manualUpdate")
         case "dismiss":
@@ -247,6 +303,14 @@ final class AppController: NSObject, NSApplicationDelegate {
             session.refreshUI?()
         case "quit": NSApp.terminate(nil)
         default:
+            if action.hasPrefix("edit."), let id = UUID(uuidString: String(action.dropFirst(5))) {
+                if editor == nil { editor = EditorWindow(session) }
+                editor?.state.select(id)
+                editor?.state.query = ""
+                editor?.state.itemID = nil
+                editor?.show()
+                return
+            }
             if let folder = session.folders.first(where: { $0.hotKeyID == action && $0.enabled }) {
                 show(.folder(folder.id), key: action)
             }
@@ -277,7 +341,7 @@ final class AppController: NSObject, NSApplicationDelegate {
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard !quitting else { return .terminateNow }
         if restarting { return .terminateCancel }
-        if session?.transferring == true {
+        if session?.transferring == true || session?.xmlBusy == true {
             showSettings(.general)
             return .terminateCancel
         }

@@ -13,7 +13,7 @@ enum UpdateFixture {
         guard process.terminationStatus == 0 else { throw UpdateError.install }
     }
 
-    static func main() throws {
+    @MainActor static func main() throws {
         let args = CommandLine.arguments
         let fs = FileManager.default
         let root = URL(fileURLWithPath: args[1], isDirectory: true)
@@ -33,12 +33,12 @@ enum UpdateFixture {
                 to: contents.appendingPathComponent("Resources/Clips.icns"))
             guard var values = try PropertyListSerialization.propertyList(from: template, format: nil) as? [String: Any]
             else { throw UpdateError.invalid }
-            let version = "1.0.\(index + 1)"
+            let version = "1.0.\(index + 2)"
             values["CFBundleIdentifier"] = id
             values["CFBundleName"] = "Clips Update Check"
             values["CFBundleDisplayName"] = "Clips Update Check"
             values["CFBundleShortVersionString"] = version
-            values["CFBundleVersion"] = String(index + 2)
+            values["CFBundleVersion"] = String(index + 3)
             values["ClipsUpdatePublicKey"] = key.publicKey.rawRepresentation.base64EncodedString()
             try PropertyListSerialization.data(fromPropertyList: values, format: .xml, options: 0)
                 .write(to: contents.appendingPathComponent("Info.plist"))
@@ -48,13 +48,13 @@ enum UpdateFixture {
                 try run("/usr/bin/ditto", ["-c", "-k", "--keepParent", app.path, zip.path])
                 let data = try Data(contentsOf: zip)
                 let release = AppRelease(
-                    identifier: id, version: version, build: 3, size: data.count,
+                    identifier: id, version: version, build: 4, size: data.count,
                     sha256: Data(SHA256.hash(data: data)))
                 try release.signed(by: key).write(to: folder.appendingPathComponent("Clips-update.json"))
                 let installed = try InstalledApp(at: root.appendingPathComponent("Applications/Clips.app"))
                 let staged = try StagedUpdate(archive: data, current: installed, release: release)
                 try staged.replace()
-                guard try InstalledApp(at: installed.url).version == "1.0.2" else { throw UpdateError.install }
+                guard try InstalledApp(at: installed.url).version == "1.0.3" else { throw UpdateError.install }
                 try staged.restore()
                 guard try InstalledApp(at: installed.url) == installed else { throw UpdateError.restart }
                 print("PASS atomic replacement and rollback in an isolated folder")

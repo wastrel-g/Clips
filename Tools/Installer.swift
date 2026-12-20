@@ -11,8 +11,19 @@ struct InstallerDesign {
     static let iconSize = 88
     static let iconX = 143
     static let caption = "Created by wstrl"
-    static let heading = "Установка Clips"
-    static let hint = "Перетащите приложение в папку справа"
+    #if ARTWORK
+        // Finder shows a single background image on every Mac, with a real drag target.
+        static let heading = "Install Clips"
+        static let hint = "Drag Clips to Applications"
+    #else
+        static let russian = Bundle.main.preferredLocalizations.first == "ru"
+        static func text(_ en: String, _ ru: String) -> String { russian ? ru : en }
+        static let heading = text("Install Clips", "Установка Clips")
+        static let hint = text(
+            "Drag Clips to Applications or press Return", "Перетащите Clips в «Программы» или нажмите Return")
+        static let reveal = text("Show in Finder", "Показать в Finder")
+        static let success = text("Clips is installed", "Приложение Clips установлено")
+    #endif
 
     #if ARTWORK
 

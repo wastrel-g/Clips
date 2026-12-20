@@ -23,17 +23,17 @@ To find a link you copied earlier, press <kbd>⇧⌘V</kbd> and type part of the
 
 ## Installation
 
-1. Unzip [Clips-Installer.zip](https://github.com/wastrel-g/Clips/releases/latest/download/Clips-Installer.zip) and open the installer.
+1. Unzip [Clips-Installer.zip](https://github.com/wastrel-g/Clips/releases/latest/download/Clips-Installer.zip) and open **Clips Installer**.
 2. Drag Clips onto the Applications folder on the right, or press <kbd>Return</kbd>.
 3. Open Clips from Applications. A clipboard icon will appear in the menu bar.
 
-Clips supports English and Russian. The standalone installer is in Russian and keeps any existing copy in place.
+The installer follows your Mac’s language and keeps any existing copy in place. Clips supports English and Russian.
 
-**Updating from 1.0.1?** Quit Clips, open [Clips.dmg](https://github.com/wastrel-g/Clips/releases/latest/download/Clips.dmg), drag Clips to Applications and choose **Replace**. Open Clips from Applications again.
+**In-app updates** are available from version 1.0.2. Open **About** and click **Check for Updates**. In 1.0.2 click **Download Update**. From 1.0.3 click **Install and Restart**. Both buttons install the update and reopen Clips. You can also enable [daily background updates](docs/README.en.md#updating-clips).
 
-Starting with 1.0.2, open **About** and click **Check for Updates**. Click **Download Update** to install and restart Clips. Turn on **Install updates automatically** for [daily background updates](docs/README.en.md#updating-clips).
+**Replacing Clips manually?** To keep your history, first turn off **Clear on quit** in **History**. Quit Clips and [replace the app in Finder](docs/README.en.md#updating-clips). Use this method for version 1.0.1.
 
-Allow clipboard reading if macOS asks. To set up [automatic paste](docs/README.en.md#automatic-paste), go to **General** in Clips, turn on **Paste automatically after selection** and click **Open Settings**. You can always paste manually with <kbd>⌘V</kbd>.
+Allow clipboard reading if macOS asks. To set up [automatic paste](docs/README.en.md#automatic-paste), go to **General** in Clips, turn on **Paste automatically after selection** and click **Set up automatic paste**. You can always paste manually with <kbd>⌘V</kbd>.
 
 The app and installer are signed locally without a Developer ID certificate or Apple notarization. See [Apple’s guidance on unverified apps](https://support.apple.com/guide/mac-help/mh40616/mac) if macOS displays a warning. The [release page](https://github.com/wastrel-g/Clips/releases/latest) includes SHA-256 checksums and a standalone app archive.
 
@@ -64,7 +64,9 @@ Moving from Clipy? Quit Clipy, open **General** in Clips and click **Choose data
 
 Clips encrypts history and snippets on your Mac and stores the key in Keychain. By default, Clips keeps 30 entries, skips items marked as confidential and excludes several password managers. Some apps leave sensitive text unmarked. Pause recording before copying secrets.
 
-Automatic updates are off by default. Update checks fetch a signed file from GitHub. Clipboard contents and snippets stay on your Mac.
+The library stays on this Mac. Apple’s [Universal Clipboard](https://support.apple.com/102430) can share the current copy with nearby devices. In **Privacy**, choose **Keep copies from Clips on this Mac** to limit what Clips writes to the system clipboard.
+
+Automatic updates are off by default. Checking for updates fetches a signed file from GitHub. The request contains no clipboard history or snippets.
 
 ## Build from source
 

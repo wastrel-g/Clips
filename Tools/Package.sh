@@ -27,7 +27,7 @@ verify_copy() {
     codesign --verify --strict --all-architectures --verbose=2 "$1"
     cmp "$sourceApp/Contents/MacOS/Clips" "$1/Contents/MacOS/Clips"
     cmp "$sourceApp/Contents/Info.plist" "$1/Contents/Info.plist"
-    cmp "$sourceApp/Contents/Resources/Clips.icns" "$1/Contents/Resources/Clips.icns"
+    diff -qr "$sourceApp/Contents/Resources" "$1/Contents/Resources"
 }
 if [[ -d build/Clips.app ]]; then verify_copy build/Clips.app; fi
 
@@ -64,10 +64,9 @@ case "$1" in
     verify)
         verify_dmg build/Clips.dmg
         ditto -x -k build/Clips-Installer.zip "$staging/installer"
-        app="$staging/installer/Установка Clips.app"
+        app="$staging/installer/Clips Installer.app"
         codesign --verify --strict --all-architectures --verbose=2 "$app"
         cmp build/Clips.zip "$app/Contents/Resources/Clips.zip"
-        (cd build && shasum -a 256 Clips.zip Clips.dmg Clips-Installer.zip > SHA256SUMS)
         ;;
     *) exit 2 ;;
 esac

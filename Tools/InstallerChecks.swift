@@ -4,16 +4,19 @@ import AppKit
 extension InstallController {
     func startCheck() {
         do {
-            try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: false)
+            let personal = CommandLine.arguments.contains("personal")
+            try FileManager.default.createDirectory(
+                at: personal ? root : destination, withIntermediateDirectories: true)
             if let i = CommandLine.arguments.firstIndex(of: "--check") {
                 let folder = URL(fileURLWithPath: CommandLine.arguments[i + 1], isDirectory: true)
                 Task { @MainActor in
                     do {
-                        try await self.exercise(folder)
+                        try await self.exercise(
+                            folder, language: CommandLine.arguments[i + 2], action: CommandLine.arguments[i + 3])
                         NSApp.terminate(nil)
                     } catch {
                         print("Installer checks failed", error)
-                        try? FileManager.default.removeItem(at: self.destination)
+                        try? FileManager.default.removeItem(at: self.root)
                         exit(1)
                     }
                 }
@@ -30,7 +33,11 @@ extension InstallController {
         try png.write(to: output.appendingPathComponent(name + ".png"))
     }
 
-    private func exercise(_ output: URL) async throws {
+    private func exercise(_ output: URL, language: String, action: String) async throws {
+        let russian = language == "ru"
+        let personal = action == "personal"
+        let suffix = (russian ? "-ru" : "") + (personal ? "-personal" : "")
+        let folder = personal ? home.appendingPathComponent("Applications", isDirectory: true) : destination
         let fs = FileManager.default
         try fs.createDirectory(at: output, withIntermediateDirectories: true)
         let size = NSSize(width: InstallerDesign.width, height: InstallerDesign.height)
@@ -41,33 +48,82 @@ extension InstallController {
             !label.isHidden, surface.bounds.insetBy(dx: 10, dy: 10).contains(label.frame),
             label.frame.width >= label.intrinsicContentSize.width
         else { throw InstallIssue.damaged }
-        try snapshot(output, name: "installer")
+        guard InstallerDesign.russian == russian,
+            window.title == (russian ? "Установка Clips" : "Install Clips"),
+            fields.contains(where: { $0.stringValue == InstallerDesign.hint && $0.stringValue.contains("Return") }),
+            fields.allSatisfy({ $0.frame.width >= $0.intrinsicContentSize.width }),
+            Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String
+                == (russian ? "Установка Clips" : "Clips Installer")
+        else { throw InstallIssue.damaged }
+        try snapshot(output, name: "installer" + suffix)
         let contents = try InstallPayload.packaged()
         let invalid = InstallPayload(archive: contents.archive, digest: "wrong")
         do {
             _ = try invalid.install(in: destination)
             throw InstallIssue.copy
         } catch InstallIssue.damaged {}
-        guard try fs.contentsOfDirectory(atPath: destination.path).isEmpty else { throw InstallIssue.copy }
+        guard try fs.contentsOfDirectory(atPath: (personal ? root : destination).path).isEmpty else {
+            throw InstallIssue.copy
+        }
         let button = surface.subviews.compactMap { $0 as? NSButton }.first { $0.keyEquivalent == "\r" }
         guard let button, button.isEnabled else { throw InstallIssue.copy }
-        button.performClick(nil)
-        guard busy, !windowShouldClose(window) else { throw InstallIssue.copy }
-        let end = Date().addingTimeInterval(10)
+        let end = Date().addingTimeInterval(15)
+        switch action {
+        case "return":
+            guard
+                let key = NSEvent.keyEvent(
+                    with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber,
+                    context: nil, characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36),
+                window.performKeyEquivalent(with: key)
+            else { throw InstallIssue.copy }
+        case "drag":
+            guard let tile = surface.subviews.compactMap({ $0 as? NSImageView }).first else { throw InstallIssue.copy }
+            func mouse(_ type: NSEvent.EventType, _ view: NSView) throws -> NSEvent {
+                let point = view.convert(NSPoint(x: view.bounds.midX, y: view.bounds.midY), to: nil)
+                guard
+                    let event = NSEvent.mouseEvent(
+                        with: type, location: point, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber,
+                        context: nil, eventNumber: 1, clickCount: 1, pressure: 1)
+                else { throw InstallIssue.copy }
+                return event
+            }
+            tile.mouseDown(with: try mouse(.leftMouseDown, tile))
+            tile.mouseDragged(with: try mouse(.leftMouseDragged, button))
+            tile.mouseUp(with: try mouse(.leftMouseUp, button))
+        case "personal":
+            button.performClick(nil)
+            while window.attachedSheet == nil && Date() < end { try await Task.sleep(nanoseconds: 20_000_000) }
+            guard let sheet = window.attachedSheet, !busy, installed == nil else { throw InstallIssue.permission }
+            window.endSheet(sheet, returnCode: .alertFirstButtonReturn)
+            while !busy && installed == nil && Date() < end { try await Task.sleep(nanoseconds: 20_000_000) }
+        default: throw InstallIssue.copy
+        }
+        guard (busy && !windowShouldClose(window)) || (personal && installed != nil) else { throw InstallIssue.copy }
         while busy && Date() < end { try await Task.sleep(nanoseconds: 20_000_000) }
-        guard let target = installed, target == destination.appendingPathComponent("Clips.app", isDirectory: true)
+        guard let target = installed, target == folder.appendingPathComponent("Clips.app", isDirectory: true),
+            fields.contains(where: { $0.stringValue == InstallerDesign.success }),
+            fields.contains(where: {
+                $0.stringValue == (personal ? "~/Applications/Clips.app" : "/Applications/Clips.app")
+            }),
+            fields.allSatisfy({ $0.isHidden || $0.frame.width >= $0.intrinsicContentSize.width }),
+            let reveal = surface.subviews.compactMap({ $0 as? NSButton }).first(where: {
+                $0.title == InstallerDesign.reveal
+            }),
+            !reveal.isHidden, reveal.isEnabled, reveal.action != nil, surface.bounds.contains(reveal.frame)
         else { throw InstallIssue.copy }
         try InstallPayload.validate(target)
-        try snapshot(output, name: "installer-done")
+        try snapshot(output, name: "installer-done" + suffix)
         let file = target.appendingPathComponent("Contents/MacOS/Clips")
         let original = try Data(contentsOf: file)
         do {
-            _ = try contents.install(in: destination)
+            _ = try contents.install(in: folder)
             throw InstallIssue.copy
         } catch InstallIssue.occupied {}
-        guard try fs.contentsOfDirectory(atPath: destination.path) == ["Clips.app"],
+        guard try fs.contentsOfDirectory(atPath: folder.path) == ["Clips.app"],
             original == (try Data(contentsOf: file))
         else { throw InstallIssue.copy }
-        print("PASS installer size, credit, damaged archive, install, signature, duplicate and cleanup")
+        print(
+            "PASS installer", language, action,
+            "size, credit, damaged archive, install, signature, duplicate and cleanup")
     }
 }

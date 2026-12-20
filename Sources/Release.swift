@@ -2,7 +2,7 @@ import CryptoKit
 import Foundation
 
 enum UpdateError: Error, Equatable {
-    case connection, invalid, location, install, restart, save, unsupported
+    case connection, invalid, location, install, restart, save, unsupported, notReady
 }
 
 struct AppRelease: Codable, Equatable, Sendable {

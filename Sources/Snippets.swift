@@ -1,78 +1,5 @@
 import Foundation
 
-#if canImport(FoundationXML)
-    import FoundationXML
-#endif
-
-enum SnippetXML {
-    static let maxBytes = 16 * mebibyte
-    static func encode(_ folders: [Folder]) throws -> Data {
-        func escape(_ value: String) -> String {
-            value.replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;")
-                .replacingOccurrences(of: ">", with: "&gt;").replacingOccurrences(of: "\r", with: "&#13;")
-        }
-        var result = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<folders>\n"
-        for folder in folders {
-            let key = folder.shortcut.map { " code=\"\($0.code)\" modifiers=\"\($0.flags)\"" } ?? ""
-            result += "  <folder enabled=\"\(folder.enabled)\"\(key)><title>\(escape(folder.name))</title><snippets>\n"
-            for item in folder.snippets {
-                result +=
-                    "    <snippet enabled=\"\(item.enabled)\" macros=\"\(item.macros)\"><title>\(escape(item.name))</title><content>\(escape(item.text))</content></snippet>\n"
-            }
-            result += "  </snippets></folder>\n"
-        }
-        result += "</folders>\n"
-        let data = Data(result.utf8)
-        guard data.count <= maxBytes else { throw Issue.tooLarge }
-        let decoded = try decode(data)
-        guard decoded.count == folders.count else { throw Issue.format }
-        return data
-    }
-
-    static func decode(_ data: Data) throws -> [Folder] {
-        guard data.count <= maxBytes else { throw Issue.tooLarge }
-        guard let source = String(data: data, encoding: .utf8), !source.contains("\0"),
-            source.range(of: "<!DOCTYPE", options: .caseInsensitive) == nil,
-            source.range(of: "<!ENTITY", options: .caseInsensitive) == nil,
-            let doc = try? XMLDocument(
-                xmlString: source, options: [.nodeLoadExternalEntitiesNever, .nodePreserveWhitespace]),
-            let root = doc.rootElement(), root.name == "folders"
-        else { throw Issue.format }
-        var count = 0
-        func value(_ e: XMLElement, _ name: String) throws -> String {
-            guard let node = e.elements(forName: name).first else { throw Issue.format }
-            return node.stringValue ?? ""
-        }
-        func flag(_ e: XMLElement, _ name: String, fallback: Bool) -> Bool {
-            e.attribute(forName: name)?.stringValue.flatMap(Bool.init) ?? fallback
-        }
-        let folders = try root.elements(forName: "folder").map { elem in
-            var f = Folder(name: try value(elem, "title"), enabled: flag(elem, "enabled", fallback: true))
-            if let c = elem.attribute(forName: "code")?.stringValue.flatMap(UInt32.init),
-                let flags = elem.attribute(forName: "modifiers")?.stringValue.flatMap(UInt32.init),
-                c < 128, flags & (KeyChord.cmd | KeyChord.opt | KeyChord.ctrl) != 0,
-                flags & ~(KeyChord.cmd | KeyChord.opt | KeyChord.ctrl | KeyChord.shift) == 0
-            {
-                f.shortcut = KeyChord(code: c, flags: flags)
-            }
-            guard let items = elem.elements(forName: "snippets").first else { throw Issue.format }
-            f.snippets = try items.elements(forName: "snippet").map { child in
-                count += 1
-                guard count <= 10000 else { throw Issue.tooLarge }
-                let text = try value(child, "content")
-                guard text.utf8.count <= mebibyte else { throw Issue.tooLarge }
-                return Snippet(
-                    name: try value(child, "title"), text: text,
-                    enabled: flag(child, "enabled", fallback: true), macros: flag(child, "macros", fallback: false))
-            }
-            return f
-        }
-        guard folders.count <= 1000 else { throw Issue.tooLarge }
-        if folders.isEmpty && (root.children ?? []).contains(where: { $0.kind == .element }) { throw Issue.format }
-        return folders
-    }
-}
-
 struct Expansion: Equatable {
     var text = ""
     var cursor: Int?
@@ -96,11 +23,62 @@ struct Template {
         "trim", "replace:foo:bar", "length", "uppercase", "lowercase", "camelcase", "snakecase", "kebabcase",
         "fullwidth", "halfwidth", "urlencode", "urldecode", "base64", "json",
     ]
-    func render(_ input: String) throws -> Expansion {
-        guard input.utf8.count <= mebibyte else { throw Issue.tooLarge }
-        let regex = try NSRegularExpression(pattern: #"\{\{([^{}\n]{1,512})\}\}"#)
-        let matches = regex.matches(in: input, range: NSRange(input.startIndex..., in: input))
-        guard matches.count <= 1024 else { throw Issue.tooLarge }
+    struct Plan {
+        struct Token {
+            let full: Range<String.Index>
+            let parts: [String]
+        }
+        let input: String
+        var tokens = [Token]()
+        var warning: String?
+        var problemRange: NSRange?
+        var needsClipboard: Bool { tokens.contains { $0.parts.first == "clipboard" } }
+        init(_ text: String) throws {
+            input = text
+            guard text.utf8.count <= mebibyte else { throw Issue.tooLarge }
+            var start = text.startIndex
+            while let open = text.range(of: "{{", range: start..<text.endIndex) {
+                guard tokens.count < 1024 else { throw Issue.tooLarge }
+                let window = text[open.upperBound...].prefix(514)
+                guard let close = window.range(of: "}}"), close.lowerBound > open.upperBound,
+                    !text[open.upperBound..<close.lowerBound].contains(where: { $0 == "{" || $0 == "}" || $0.isNewline }
+                    )
+                else {
+                    warn(
+                        open.lowerBound..<window.endIndex,
+                        localized("Закройте подстановку двумя скобками }}", "Close the placeholder with }}"))
+                    break
+                }
+                let span = open.lowerBound..<close.upperBound
+                start = span.upperBound
+                let parts = text[open.upperBound..<close.lowerBound].split(
+                    separator: "|", omittingEmptySubsequences: false
+                ).map { $0.trimmingCharacters(in: .whitespaces) }
+                let key = parts[0]
+                if !["clipboard", "cursor", "timestamp", "uuid"].contains(key), !key.hasPrefix("random:"),
+                    !key.hasPrefix("history:"),
+                    key.range(of: Template.datePattern, options: .regularExpression) == nil
+                {
+                    warn(span, localized("Неизвестная подстановка", "Unknown placeholder"))
+                }
+                for filter in parts.dropFirst()
+                where !Template.filters.contains(filter.lowercased()) && !filter.hasPrefix("replace:") {
+                    warn(span, localized("Неизвестное преобразование", "Unknown filter"))
+                }
+                tokens.append(Token(full: span, parts: parts))
+            }
+        }
+        private mutating func warn(_ range: Range<String.Index>, _ reason: String) {
+            guard warning == nil else { return }
+            let line = input[..<range.lowerBound].reduce(1) { $0 + ($1.isNewline ? 1 : 0) }
+            warning = localized("Строка \(line). ", "Line \(line). ") + reason
+            problemRange = NSRange(range, in: input)
+        }
+    }
+    private static let datePattern = #"^(datetime|date|time|weekday)(?:([+-][0-9]{1,4})([dmhwMy]))?(?::(.{1,128}))?$"#
+    func render(_ input: String) throws -> Expansion { try render(Plan(input)) }
+    func render(_ plan: Plan) throws -> Expansion {
+        let input = plan.input
         var output = Expansion()
         var last = input.startIndex
         var context = [Int: String]()
@@ -112,15 +90,11 @@ struct Template {
             output.derived = true
             return value
         }
-        for match in matches {
-            guard let full = Range(match.range, in: input), let token = Range(match.range(at: 1), in: input) else {
-                throw Issue.expression
-            }
+        for token in plan.tokens {
+            let full = token.full
             output.text += input[last..<full.lowerBound]
             last = full.upperBound
-            let parts = input[token].split(separator: "|", omittingEmptySubsequences: false).map {
-                $0.trimmingCharacters(in: .whitespaces)
-            }
+            let parts = token.parts
             let key = parts[0]
             var value: String
             if key == "cursor" {
@@ -173,8 +147,7 @@ struct Template {
     }
 
     private func formatted(_ key: String) throws -> String? {
-        let pattern = #"^(datetime|date|time|weekday)(?:([+-][0-9]{1,4})([dmhwMy]))?(?::(.{1,128}))?$"#
-        let rx = try NSRegularExpression(pattern: pattern)
+        let rx = try NSRegularExpression(pattern: Self.datePattern)
         guard let match = rx.firstMatch(in: key, range: NSRange(key.startIndex..., in: key)) else { return nil }
         func part(_ i: Int) -> String? { Range(match.range(at: i), in: key).map { String(key[$0]) } }
         let units: [String: Calendar.Component] = [

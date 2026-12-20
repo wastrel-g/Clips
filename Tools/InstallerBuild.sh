@@ -6,7 +6,7 @@ staging="$(mktemp -d "$PWD/build/installer.XXXXXXXX")"
 trap 'rm -rf "$staging"' EXIT
 mode="$1"
 sourceFiles=(Tools/Installer.swift Tools/InstallerWindow.swift Tools/InstallPayload.swift)
-name="Установка Clips"
+name="Clips Installer"
 id=dev.wstrl.Clips.installer
 flags=(-parse-as-library -swift-version 5 -warnings-as-errors)
 if [[ "$mode" != release ]]; then
@@ -33,7 +33,11 @@ plutil -replace CFBundleExecutable -string ClipsInstaller "$info"
 plutil -remove LSUIElement "$info"
 plutil -remove NSPasteboardUsageDescription "$info"
 plutil -remove ClipsUpdatePublicKey "$info"
-plutil -replace CFBundleLocalizations -json '["ru"]' "$info"
+for language in en ru; do
+    mkdir -p "$content/Resources/$language.lproj"
+    plutil -lint -- "Resources/$language.lproj/Installer.strings"
+    cp "Resources/$language.lproj/Installer.strings" "$content/Resources/$language.lproj/InfoPlist.strings"
+done
 plutil -insert ClipsArchiveSHA256 -string "$(shasum -a 256 build/Clips.zip | cut -d' ' -f1)" "$info"
 plutil -lint -- "$info"
 compile() {
@@ -46,7 +50,9 @@ if [[ "$mode" == release ]]; then
 else
     compile -o "$content/MacOS/ClipsInstaller"
 fi
-codesign --options runtime --force --timestamp=none --sign "${SIGN_IDENTITY:--}" "$bundle"
+timestamp=--timestamp=none
+if [[ "${SIGN_IDENTITY:--}" != - ]]; then timestamp=--timestamp; fi
+codesign --options runtime --force "$timestamp" --sign "${SIGN_IDENTITY:--}" "$bundle"
 codesign --verify --strict --all-architectures --verbose=2 "$bundle"
 case "$mode" in
     release)
@@ -59,7 +65,11 @@ case "$mode" in
         codesign --verify --strict --all-architectures "build/$name.app"
         ;;
     check)
-        "$content/MacOS/ClipsInstaller" --check "$PWD/build/preview"
+        for locale in en ru; do
+            for action in return drag personal; do
+                "$content/MacOS/ClipsInstaller" --check "$PWD/build/preview" "$locale" "$action" -AppleLanguages "($locale)"
+            done
+        done
         ;;
     inspect)
         ditto "$bundle" "build/$name.app"

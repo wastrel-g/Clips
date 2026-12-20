@@ -1,32 +1,98 @@
 import AppKit
+import CryptoKit
 import ImageIO
 import UniformTypeIdentifiers
 import Vision
 
 enum Media {
+    private static let imageExtensions: Set<String> = [
+        "jpg", "jpeg", "png", "bmp", "tiff", "tif", "heic", "heif", "webp", "gif",
+    ]
+    static func candidates(_ payload: Payload) -> [Int] {
+        guard payload.items.count > 1, !payload.concealed else { return [] }
+        return payload.items.indices.filter { i in
+            payload.items[i].contains { representation in
+                let type = BoardType(representation.type)
+                if type.kind == .image { return true }
+                guard !payload.remote, type == .fileURL, let url = Payload.localFile(representation.bytes) else {
+                    return false
+                }
+                return imageExtensions.contains(url.pathExtension.lowercased())
+            }
+        }
+    }
+
     static func localImage(_ url: URL, limit: Int) -> Data? {
         guard url.isFileURL, (url.host ?? "").isEmpty || url.host == "localhost",
-            ["jpg", "jpeg", "png", "bmp", "tiff", "tif", "heic", "heif", "webp", "gif"].contains(
-                url.pathExtension.lowercased()),
-            let values = try? url.resourceValues(forKeys: [
+            imageExtensions.contains(url.pathExtension.lowercased()),
+            let before = FileStamp(url.path), before.size > 0, before.size <= limit
+        else { return nil }
+        // An NSURL may still cache metadata for an earlier file at the same path.
+        let current = URL(fileURLWithPath: url.path, isDirectory: false)
+        guard
+            let values = try? current.resourceValues(forKeys: [
                 .isRegularFileKey, .isSymbolicLinkKey, .volumeIsLocalKey, .fileSizeKey, .isUbiquitousItemKey,
             ]),
             values.isRegularFile == true, values.isSymbolicLink != true, values.volumeIsLocal == true,
             values.isUbiquitousItem != true, let size = values.fileSize, size > 0, size <= limit,
-            let file = try? FileHandle(forReadingFrom: url)
+            let file = try? FileHandle(forReadingFrom: current)
         else { return nil }
         defer { try? file.close() }
-        guard let data = try? file.read(upToCount: limit + 1), data.count == size else { return nil }
+        guard let data = try? file.read(upToCount: limit + 1), data.count == size, FileStamp(url.path) == before else {
+            return nil
+        }
         return data
     }
 
-    static func image(_ payload: Payload, prefs: Preferences) -> Data? {
-        guard !payload.concealed, prefs.enabled.contains(.image) else { return nil }
-        if payload.kind == .files {
-            guard let url = payload.fileURLs.first else { return nil }
-            return localImage(url, limit: prefs.itemSize * mebibyte)
+    struct Images {
+        let entries: [(index: Int, data: Data)]
+        let objectCount: Int
+        var revision: Data? {
+            guard !entries.isEmpty else { return nil }
+            var hash = SHA256()
+            for item in entries {
+                hash.update(data: Data("\(item.index):\(item.data.count):".utf8))
+                hash.update(data: item.data)
+            }
+            return Data(hash.finalize())
         }
-        return payload.items.lazy.compactMap { group in group.first { BoardType($0.type).kind == .image }?.bytes }.first
+        func recognizeAll() -> String? {
+            var parts = [String]()
+            for item in entries {
+                guard let value = autoreleasepool(invoking: { Media.recognize(item.data) }), !value.isEmpty else {
+                    continue
+                }
+                let prefix = objectCount > 1 ? "\(item.index + 1). " : ""
+                parts.append(prefix + value.shortened(max(1, 10000 / entries.count - prefix.count - 2)))
+            }
+            return parts.isEmpty ? nil : parts.joined(separator: "\n")
+        }
+    }
+
+    /// Take one representation per object. Both bounds apply to the entire copy.
+    static func images(_ payload: Payload, prefs: Preferences) -> Images {
+        var entries = [(Int, Data)]()
+        var budget = prefs.itemSize * mebibyte
+        if !payload.concealed, prefs.enabled.contains(.image), prefs.ocr || prefs.thumbnails {
+            for (index, group) in payload.items.enumerated() {
+                if entries.count >= 8 || budget <= 0 { break }
+                var bytes = group.first(where: { BoardType($0.type).kind == .image })?.bytes
+                if bytes == nil, !payload.remote, let file = group.first(where: { BoardType($0.type) == .fileURL }),
+                    let url = Payload.localFile(file.bytes)
+                {
+                    bytes = localImage(url, limit: budget)
+                }
+                if let bytes, !bytes.isEmpty, bytes.count <= budget {
+                    entries.append((index, bytes))
+                    budget -= bytes.count
+                }
+            }
+        }
+        return Images(entries: entries, objectCount: payload.items.count)
+    }
+
+    static func image(_ payload: Payload, prefs: Preferences) -> Data? {
+        images(payload, prefs: prefs).entries.first?.data
     }
 
     static func scaled(_ data: Data, pixels: Int) -> CGImage? {
@@ -74,10 +140,13 @@ enum Media {
 final class ScreenshotWatcher: NSObject {
     private var query: NSMetadataQuery?
     private var started = Date()
-    private var recent = [URL: Date]()
-    var handler: ((URL) -> Void)?
-    func setEnabled(_ enabled: Bool) {
-        if enabled == (query != nil) { return }
+    private var recent = [URL: FileStamp]()
+    private var inFlight = [URL: UUID]()
+    private var generation = 0
+    enum Result { case saved, retry, skip }
+    var handler: ((URL, @escaping @MainActor @Sendable (Result) -> Void) -> Void)?
+    @discardableResult func setEnabled(_ enabled: Bool) -> Bool {
+        if enabled && query != nil { return true }
         if let old = query {
             NotificationCenter.default.removeObserver(self, name: .NSMetadataQueryDidUpdate, object: old)
             NotificationCenter.default.removeObserver(self, name: .NSMetadataQueryDidFinishGathering, object: old)
@@ -85,7 +154,9 @@ final class ScreenshotWatcher: NSObject {
             query = nil
         }
         recent.removeAll()
-        guard enabled else { return }
+        inFlight.removeAll()
+        generation += 1
+        guard enabled else { return true }
         let search = NSMetadataQuery()
         started = Date()
         search.searchScopes = [NSMetadataQueryLocalComputerScope]
@@ -97,7 +168,11 @@ final class ScreenshotWatcher: NSObject {
         NotificationCenter.default.addObserver(
             self, selector: #selector(changed(_:)), name: .NSMetadataQueryDidFinishGathering, object: search)
         query = search
-        if !search.start() { setEnabled(false) }
+        if !search.start() {
+            setEnabled(false)
+            return false
+        }
+        return true
     }
     @objc private func changed(_ note: Notification) {
         guard let query, note.object as? NSMetadataQuery === query else { return }
@@ -107,16 +182,34 @@ final class ScreenshotWatcher: NSObject {
                 ? query.results as? [NSMetadataItem]
                 : note.userInfo?[NSMetadataQueryUpdateAddedItemsKey] as? [NSMetadataItem]) ?? []
         let updated = note.userInfo?[NSMetadataQueryUpdateChangedItemsKey] as? [NSMetadataItem] ?? []
-        recent = recent.filter { Date().timeIntervalSince($0.value) < 120 }
         for item in added + updated {
             guard let path = item.value(forAttribute: NSMetadataItemPathKey) as? String,
                 let date = item.value(forAttribute: NSMetadataItemFSCreationDateKey) as? Date,
-                date >= started, abs(date.timeIntervalSinceNow) < 15
+                date >= started
             else { continue }
-            let url = URL(fileURLWithPath: path)
-            if recent[url] == nil {
-                recent[url] = date
-                handler?(url)
+            observe(URL(fileURLWithPath: path))
+        }
+    }
+
+    func observe(_ url: URL, attempt: Int = 0) {
+        guard inFlight[url] == nil, let handler else { return }
+        let current = FileStamp(url.path)
+        if let current, recent[url] == current { return }
+        let ticket = UUID()
+        inFlight[url] = ticket
+        let cycle = generation
+        handler(url) { [weak self] result in
+            guard let self, inFlight[url] == ticket, cycle == generation else { return }
+            inFlight[url] = nil
+            guard result != .skip else { return }
+            if result == .saved, let current, FileStamp(url.path) == current {
+                if recent.count >= 2048, let first = recent.keys.first { recent.removeValue(forKey: first) }
+                recent[url] = current
+            } else if attempt < 4 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4 * Double(attempt + 1)) { [weak self] in
+                    guard let self, cycle == self.generation else { return }
+                    self.observe(url, attempt: attempt + 1)
+                }
             }
         }
     }
@@ -130,31 +223,63 @@ enum Swatch {
         if let open = text.firstIndex(of: "("), text.last == ")" {
             let fn = text.prefix(upTo: open)
             guard ["rgb", "rgba", "hsl", "hsla"].contains(String(fn)) else { return nil }
-            let args = text[text.index(after: open)..<text.index(before: text.endIndex)].split {
-                $0 == "," || $0 == "/" || $0.isWhitespace
+            let body = String(text[text.index(after: open)..<text.index(before: text.endIndex)])
+            let legacy = body.contains(",")
+            let rgb = fn.hasPrefix("rgb")
+            var args = [String]()
+            var alphaValue = "1"
+            if legacy {
+                guard !body.contains("/") else { return nil }
+                args = body.components(separatedBy: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                if args.count == 4 { alphaValue = args.removeLast() }
+                guard args.count == 3 else { return nil }
+                if rgb {
+                    guard Set(args.map { $0.hasSuffix("%") }).count == 1 else { return nil }
+                } else if !args[1].hasSuffix("%") || !args[2].hasSuffix("%") {
+                    return nil
+                }
+            } else {
+                let segments = body.components(separatedBy: "/")
+                guard segments.count <= 2 else { return nil }
+                if segments.count == 2 { alphaValue = segments[1].trimmingCharacters(in: .whitespacesAndNewlines) }
+                args = segments[0].split(whereSeparator: \.isWhitespace).map(String.init)
+                guard args.count == 3 else { return nil }
             }
-            guard (3...4).contains(args.count) else { return nil }
-            func scalar(_ value: Substring, _ scale: Double) -> CGFloat? {
+            func number(_ string: String) -> Double? {
+                if string == "none" && !legacy { return 0 }
+                guard !string.isEmpty,
+                    string.utf8.allSatisfy({ (48...57).contains($0) || [43, 45, 46, 101].contains($0) }),
+                    !string.hasSuffix("."), !string.contains(".e"), let v = Double(string), v.isFinite
+                else { return nil }
+                return v
+            }
+            func scalar(_ value: String, _ scale: Double) -> Double? {
                 let percent = value.hasSuffix("%")
-                guard let n = Double(percent ? value.dropLast() : value), n.isFinite else { return nil }
-                return CGFloat(min(1, max(0, n / (percent ? 100 : scale))))
+                if percent && value == "none%" { return nil }
+                guard let n = number(percent ? String(value.dropLast()) : value) else { return nil }
+                return min(1, max(0, n / (percent ? 100 : scale)))
             }
-            guard let alpha = scalar(args.count == 4 ? args[3] : "1", 1) else { return nil }
-            if fn.hasPrefix("rgb"), let r = scalar(args[0], 255), let g = scalar(args[1], 255),
-                let b = scalar(args[2], 255)
-            {
+            guard let alpha = scalar(alphaValue, 1) else { return nil }
+            if rgb {
+                guard let r = scalar(args[0], 255), let g = scalar(args[1], 255), let b = scalar(args[2], 255) else {
+                    return nil
+                }
                 return .init(srgbRed: r, green: g, blue: b, alpha: alpha)
             }
-            if fn.hasPrefix("hsl"), let h = Double(args[0].replacingOccurrences(of: "deg", with: "")), h.isFinite,
-                let s = scalar(args[1], 1), let l = scalar(args[2], 1)
-            {
-                let v = l + s * min(l, 1 - l)
-                let hue = h.truncatingRemainder(dividingBy: 360)
-                return .init(
-                    calibratedHue: CGFloat((hue + 360).truncatingRemainder(dividingBy: 360) / 360),
-                    saturation: v == 0 ? 0 : 2 * (1 - l / v), brightness: v, alpha: alpha)
+            let units: [(String, Double)] = [
+                ("deg", 360), ("grad", 400), ("turn", 1), ("rad", Double.pi * 2), ("", 360),
+            ]
+            guard let (suffix, cycle) = units.first(where: { $0.0.isEmpty || args[0].hasSuffix($0.0) }),
+                let angle = number(String(args[0].dropLast(suffix.count))),
+                let s = scalar(args[1], 100), let light = scalar(args[2], 100)
+            else { return nil }
+            let hue = angle.truncatingRemainder(dividingBy: cycle) / cycle
+            let a = s * min(light, 1 - light)
+            func channel(_ offset: Double) -> Double {
+                let k = (offset + (hue + 1) * 12).truncatingRemainder(dividingBy: 12)
+                return light - a * max(-1, min(k - 3, 9 - k, 1))
             }
-            return nil
+            return .init(srgbRed: channel(0), green: channel(8), blue: channel(4), alpha: alpha)
         }
         if text.hasPrefix("#") { text.removeFirst() } else if !prefs.bareHex { return nil }
         guard [3, 4, 6, 8].contains(text.count), text.allSatisfy(\.isHexDigit) else { return nil }

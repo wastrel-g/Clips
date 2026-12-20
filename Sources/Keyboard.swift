@@ -36,14 +36,40 @@ extension KeyChord {
             "Y", "T", "1", "2", "3", "4", "6", "5", "=", "9", "7", "-", "8", "0", "]", "O", "U", "[", "I", "P",
             "↩", "L", "J", "'", "K", ";", "\\", ",", "/", "N", "M", ".", "⇥", "Space", "\u{0060}", "⌫",
         ]
+        if code < 48, code != 36, Thread.isMainThread, let symbol = commandSymbol() { return symbol }
         if code < normal.count { return normal[Int(code)] }
+        let keypad: [UInt32: String] = [
+            65: ".", 67: "×", 69: "+", 71: "Clear", 75: "/", 76: "↩", 78: "−", 81: "=", 82: "0", 83: "1", 84: "2",
+            85: "3", 86: "4", 87: "5", 88: "6", 89: "7", 91: "8", 92: "9",
+        ]
+        if let key = keypad[code] { return localized("Цифр. ", "Num ") + key }
         let symbols: [UInt32: String] = [
-            53: "⎋", 65: ".", 67: "*", 69: "+", 75: "/", 76: "⌤", 78: "-", 81: "=",
+            53: "⎋", 64: "F17", 79: "F18", 80: "F19", 90: "F20", 106: "F16", 114: "Help", 93: "¥", 94: "_", 95: ",",
+            102: "英数", 104: "かな",
             122: "F1", 120: "F2", 99: "F3", 118: "F4", 96: "F5", 97: "F6", 98: "F7", 100: "F8",
             101: "F9", 109: "F10", 103: "F11", 111: "F12", 105: "F13", 107: "F14", 113: "F15",
             115: "↖", 119: "↘", 116: "⇞", 121: "⇟", 117: "⌦", 123: "←", 124: "→", 125: "↓", 126: "↑",
         ]
         return symbols[code] ?? "#\(code)"
+    }
+    private func commandSymbol() -> String? {
+        guard let source = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue(),
+            let ptr = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData)
+        else { return nil }
+        let data = Unmanaged<CFData>.fromOpaque(ptr).takeUnretainedValue()
+        return withExtendedLifetime((source, data)) {
+            guard CFDataGetLength(data) >= MemoryLayout<UCKeyboardLayout>.size, let bytes = CFDataGetBytePtr(data)
+            else { return nil }
+            let layout = UnsafeRawPointer(bytes).assumingMemoryBound(to: UCKeyboardLayout.self)
+            var dead: UInt32 = 0
+            var count = 0
+            var out = [UniChar](repeating: 0, count: 4)
+            let result = UCKeyTranslate(
+                layout, UInt16(code), UInt16(kUCKeyActionDown), UInt32(cmdKey >> 8), UInt32(LMGetKbdType()),
+                OptionBits(kUCKeyTranslateNoDeadKeysMask), &dead, 4, &count, &out)
+            guard result == noErr, count > 0, out[0] > 32 else { return nil }
+            return String(utf16CodeUnits: out, count: count).uppercased()
+        }
     }
     var label: String {
         var result = ""
@@ -159,19 +185,39 @@ enum PasteTarget {
         }
     }
 
-    @MainActor static func send(pid: pid_t, cursor: Int?, length: Int, board: NSPasteboard, expected: Int) -> Bool {
+    @MainActor static func pasteLocally(
+        in text: NSTextView, expectedText: String?, cursor: Int?,
+        perform: @MainActor (NSTextView) -> Void = { $0.paste(nil) }
+    ) -> Bool {
+        guard text.isEditable else { return false }
+        let selection = text.selectedRange()
+        // NSTextView.string can bridge its mutable backing store. Compute the expected
+        // result before paste can shorten it, while the selection still refers to this text.
+        let original = text.string as NSString
+        guard selection.location != NSNotFound, selection.location >= 0, selection.length >= 0,
+            selection.location <= original.length, selection.length <= original.length - selection.location
+        else { return false }
+        let result = expectedText.map { original.replacingCharacters(in: selection, with: $0) }
+        let changing = result != (original as String)
+        perform(text)
+        guard changing, let expectedText, !expectedText.isEmpty, let result, text.string == result else { return false }
+        if let cursor, cursor >= 0, cursor < expectedText.utf16.count,
+            text.selectedRange().location == selection.location + expectedText.utf16.count
+        {
+            text.setSelectedRange(NSRange(location: selection.location + cursor, length: 0))
+        }
+        return true
+    }
+
+    @MainActor static func send(
+        pid: pid_t, cursor: Int?, length: Int, board: NSPasteboard, expected: Int, expectedText: String? = nil
+    ) -> Bool {
         guard board.changeCount == expected else { return false }
         if pid == getpid() {
             guard NSApp.isActive, let text = NSApp.keyWindow?.firstResponder as? NSTextView, text.isEditable else {
                 return false
             }
-            let start = text.selectedRange().location
-            guard start != NSNotFound else { return false }
-            text.paste(nil)
-            if let cursor, cursor < length, text.selectedRange().location == start + length {
-                text.setSelectedRange(NSRange(location: start + cursor, length: 0))
-            }
-            return true
+            return pasteLocally(in: text, expectedText: expectedText, cursor: cursor) && board.changeCount == expected
         }
         let key = pasteKeyCode()
         guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid, canPaste(to: pid),

@@ -12,8 +12,11 @@ RELEASE_FLAGS := $(BASE_FLAGS) -Osize -whole-module-optimization -Xlinker -fatal
 SOURCES := $(sort $(wildcard Sources/*.swift))
 LIB := $(filter-out Sources/Main.swift,$(SOURCES))
 SIGN_IDENTITY ?= -
+export SIGN_IDENTITY NOTARY_PROFILE
+STRINGS := $(wildcard Resources/*.lproj/InfoPlist.strings)
+TIMESTAMP := $(if $(filter -,$(SIGN_IDENTITY)),--timestamp=none,--timestamp)
 
-.PHONY: app test run check verify preview zip dmg installer installer-check update-check update-feed package clean format lint
+.PHONY: force measure test-release preflight render-check notarized-update-feed checksums verify-checksums strict app test run check verify preview zip dmg installer installer-check update-check update-feed package clean format lint
 app: $(CONTENT)/_CodeSignature/CodeResources
 
 $(BUILD):
@@ -33,13 +36,19 @@ $(BUILD)/Clips.icns: Tools/Icon.swift Makefile | $(BUILD)
 	$(BUILD)/icon $(BUILD)/Clips.iconset
 	iconutil -c icns $(BUILD)/Clips.iconset -o $@
 
-$(CONTENT)/_CodeSignature/CodeResources: $(BUILD)/Clips $(BUILD)/Clips.icns Resources/Info.plist Makefile
+# Changing identity also invalidates a previously signed bundle.
+$(BUILD)/sign-identity: force | $(BUILD)
+	@printf '%s\n' "$$SIGN_IDENTITY" | cmp -s - "$@" || printf '%s\n' "$$SIGN_IDENTITY" > "$@"
+
+$(CONTENT)/_CodeSignature/CodeResources: $(BUILD)/sign-identity $(BUILD)/Clips $(BUILD)/Clips.icns Resources/Info.plist $(STRINGS) Makefile
 	plutil -lint -- Resources/Info.plist
 	mkdir -p $(CONTENT)/MacOS $(CONTENT)/Resources
 	cp Resources/Info.plist $(CONTENT)/
 	cp $(BUILD)/Clips $(CONTENT)/MacOS/
 	cp $(BUILD)/Clips.icns $(CONTENT)/Resources/
-	codesign --force --options runtime --timestamp=none --sign "$(SIGN_IDENTITY)" $(APP)
+	plutil -lint -- $(STRINGS)
+	for strings in $(STRINGS); do mkdir -p "$(CONTENT)/$$(dirname "$$strings")"; cp "$$strings" "$(CONTENT)/$$strings"; done
+	codesign --force --options runtime $(TIMESTAMP) --sign "$(SIGN_IDENTITY)" $(APP)
 
 verify: app
 	codesign --verify --strict --all-architectures --verbose=2 $(APP)
@@ -53,6 +62,24 @@ $(BUILD)/tests: $(LIB) $(wildcard Tests/*.swift) Makefile | $(BUILD)
 test: $(BUILD)/tests
 	$(BUILD)/tests
 
+$(BUILD)/release-tests: $(LIB) $(wildcard Tests/*.swift) Makefile | $(BUILD)
+	$(SWIFT) $(RELEASE_FLAGS) -target $(ARCH)-apple-macosx$(MIN_$(ARCH)) $(LIB) Tests/*.swift -o $@
+
+measure: $(BUILD)/release-tests
+	$(BUILD)/release-tests --measure
+
+test-release: $(BUILD)/release-tests
+	$(BUILD)/release-tests
+
+strict:
+	$(SWIFT) $(FLAGS) -strict-concurrency=complete -typecheck $(SOURCES)
+
+# Use the actual 1.0.2 client, its storage model and its original relaunch protocol.
+$(BUILD)/update-legacy: Tools/UpdateChecks.swift Makefile | $(BUILD)
+	mkdir -p $(BUILD)/legacy
+	git archive v1.0.2 Sources | tar -xf - -C $(BUILD)/legacy
+	$(SWIFT) $(FLAGS) -D UPDATE_CHECK -D ORIGINAL_FIXTURE $(BUILD)/legacy/Sources/*.swift Tools/UpdateChecks.swift -o $@
+
 $(BUILD)/update-old: $(SOURCES) Tools/UpdateChecks.swift Makefile | $(BUILD)
 	$(SWIFT) $(FLAGS) -D UPDATE_CHECK $(SOURCES) Tools/UpdateChecks.swift -o $@
 
@@ -62,14 +89,40 @@ $(BUILD)/update-new: $(SOURCES) Tools/UpdateChecks.swift Makefile | $(BUILD)
 $(BUILD)/update-fixture: Sources/Release.swift Sources/UpdateInstallation.swift Tools/UpdateFixture.swift Makefile | $(BUILD)
 	$(SWIFT) $(FLAGS) Sources/Release.swift Sources/UpdateInstallation.swift Tools/UpdateFixture.swift -o $@
 
-update-check: $(BUILD)/update-old $(BUILD)/update-new $(BUILD)/update-fixture $(BUILD)/Clips.icns
+update-check: $(BUILD)/update-legacy $(BUILD)/update-old $(BUILD)/update-new $(BUILD)/update-fixture $(BUILD)/Clips.icns
 	Tools/UpdateCheck.sh
 
 $(BUILD)/sign-update: Sources/Release.swift Tools/SignUpdate.swift | $(BUILD)
 	$(SWIFT) $(FLAGS) Sources/Release.swift Tools/SignUpdate.swift -o $@
 
-update-feed: package $(BUILD)/sign-update
+$(BUILD)/verify-feed: Sources/Release.swift Tools/VerifyFeed.swift | $(BUILD)
+	$(SWIFT) $(FLAGS) $^ -o $@
+
+checksums: $(BUILD)/verify-feed
+	$(BUILD)/verify-feed Resources/Info.plist $(BUILD)
+	Tools/Checksums.sh write
+
+verify-checksums: $(BUILD)/verify-feed
+	Tools/Checksums.sh verify
+	$(BUILD)/verify-feed Resources/Info.plist $(BUILD)
+
+# The GUI checks run in sequence in a logged-in macOS session.
+preflight:
+	$(MAKE) lint check strict test test-release
+	Tools/ChecksumChecks.sh
+	$(MAKE) update-check
+	$(MAKE) render-check
+
+update-feed: preflight $(BUILD)/sign-update
 	$(BUILD)/sign-update $(CONTENT)/Info.plist $(BUILD)/Clips.zip $(BUILD)/Clips-update.json
+	$(MAKE) checksums
+
+notarized-update-feed:
+	Tools/Notarize.sh check
+	$(MAKE) preflight $(BUILD)/sign-update
+	Tools/Notarize.sh submit
+	$(BUILD)/sign-update $(CONTENT)/Info.plist $(BUILD)/Clips.zip $(BUILD)/Clips-update.json
+	$(MAKE) checksums
 
 $(BUILD)/preview-bin: $(SOURCES) Tools/Preview.swift Makefile | $(BUILD)
 	$(SWIFT) $(FLAGS) -D PREVIEW $(SOURCES) Tools/Preview.swift -o $@
@@ -87,6 +140,14 @@ inspect: $(BUILD)/Preview.app/Contents/MacOS/Clips
 
 preview: verify $(BUILD)/Preview.app/Contents/MacOS/Clips
 	$(BUILD)/Preview.app/Contents/MacOS/Clips --preview "$(CURDIR)/build/preview"
+
+$(BUILD)/compare-previews: Tools/ComparePreviews.swift | $(BUILD)
+	$(SWIFT) $(FLAGS) $< -o $@
+
+render-check: $(BUILD)/compare-previews
+	$(MAKE) package
+	$(MAKE) preview
+	$(BUILD)/compare-previews docs $(BUILD)/preview
 
 run: verify
 	open $(APP)

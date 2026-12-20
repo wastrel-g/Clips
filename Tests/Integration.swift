@@ -2,7 +2,7 @@ import AppKit
 import CryptoKit
 
 @MainActor
-private func drain(_ session: Session) throws {
+func drain(_ session: Session) throws {
     // Completions can enqueue a second write (touch, OCR or remembering a snippet).
     for _ in 0..<3 {
         try session.store.finish { _ in }

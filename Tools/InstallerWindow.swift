@@ -1,6 +1,8 @@
 import AppKit
 
 private typealias Design = InstallerDesign
+private func text(_ en: String, _ ru: String) -> String { Design.text(en, ru) }
+
 // The drag is internal to this window. No temporary file or pasteboard contents are exposed.
 private final class AppTile: NSImageView {
     weak var folder: FolderTarget?
@@ -106,26 +108,43 @@ final class InstallController: NSObject, NSApplicationDelegate, NSWindowDelegate
     private let source = AppTile()
     private let target = FolderTarget()
     private let sourceTitle = NSTextField(labelWithString: "Clips")
-    private let targetTitle = NSTextField(labelWithString: "Программы")
+    private let targetTitle = NSTextField(labelWithString: text("Applications", "Программы"))
     private let spinner = NSProgressIndicator()
     private let launch = NSButton()
+    private let reveal = NSButton()
     private(set) var busy = false
     private(set) var installed: URL?
     private(set) var window: NSWindow!
     #if INSTALLER_TEST
-        let destination = FileManager.default.temporaryDirectory.appendingPathComponent("ClipsQA-" + UUID().uuidString)
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(
+            "ClipsQA-" + UUID().uuidString, isDirectory: true)
+        var destination: URL { root.appendingPathComponent("Applications", isDirectory: true) }
+        var home: URL { root.appendingPathComponent("Home", isDirectory: true) }
     #else
         let destination = InstallPayload.applications
+        let home = FileManager.default.homeDirectoryForCurrentUser
     #endif
+
+    func displayPath(_ url: URL) -> String {
+        if url.deletingLastPathComponent() == home.appendingPathComponent("Applications", isDirectory: true) {
+            return "~/Applications/" + url.lastPathComponent
+        }
+        #if INSTALLER_TEST
+            if url.deletingLastPathComponent() == destination { return "/Applications/" + url.lastPathComponent }
+        #endif
+        return url.path
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let bar = NSMenu()
         let main = NSMenu()
-        let section = bar.addItem(withTitle: "Установка Clips", action: nil, keyEquivalent: "")
+        let section = bar.addItem(withTitle: text("Clips Installer", "Установка Clips"), action: nil, keyEquivalent: "")
         section.submenu = main
-        main.addItem(withTitle: "Закрыть", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         main.addItem(
-            withTitle: "Завершить установку Clips", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+            withTitle: text("Close", "Закрыть"), action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        main.addItem(
+            withTitle: text("Quit Clips Installer", "Завершить установку Clips"),
+            action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         NSApp.mainMenu = bar
         window = CompactWindow(
             contentRect: NSRect(origin: .zero, size: size),
@@ -189,7 +208,7 @@ final class InstallController: NSObject, NSApplicationDelegate, NSWindowDelegate
         target.title = ""
         target.isBordered = false
         target.bezelStyle = .regularSquare
-        target.toolTip = "Установить Clips"
+        target.toolTip = text("Install Clips", "Установить Clips")
         target.target = self
         target.action = #selector(begin)
         target.keyEquivalent = "\r"
@@ -197,7 +216,7 @@ final class InstallController: NSObject, NSApplicationDelegate, NSWindowDelegate
         target.layer?.cornerRadius = 16
         source.folder = target
         (window as? CompactWindow)?.tile = source
-        target.setAccessibilityLabel("Установить Clips в папку «Программы»")
+        target.setAccessibilityLabel(text("Install Clips in Applications", "Установить Clips в папку «Программы»"))
         surface.addSubview(target)
         label(sourceTitle, y: 194, font: .systemFont(ofSize: 13, weight: .medium), ink: 0x202B38, x: left)
         label(targetTitle, y: 194, font: .systemFont(ofSize: 13, weight: .medium), ink: 0x202B38, x: right)
@@ -206,15 +225,21 @@ final class InstallController: NSObject, NSApplicationDelegate, NSWindowDelegate
         spinner.style = .spinning
         spinner.isDisplayedWhenStopped = false
         surface.addSubview(spinner)
-        launch.title = "Открыть Clips"
-        launch.target = self
+        launch.title = text("Open Clips", "Открыть Clips")
         launch.action = #selector(openClips)
-        launch.bezelStyle = .rounded
-        launch.controlSize = .large
-        launch.sizeToFit()
-        launch.setFrameOrigin(NSPoint(x: round((size.width - launch.frame.width) / 2), y: 92))
-        launch.isHidden = true
-        surface.addSubview(launch)
+        reveal.title = Design.reveal
+        reveal.action = #selector(showInFinder)
+        for button in [reveal, launch] {
+            button.target = self
+            button.bezelStyle = .rounded
+            button.controlSize = .large
+            button.sizeToFit()
+            button.isHidden = true
+            surface.addSubview(button)
+        }
+        let x = round((size.width - reveal.frame.width - launch.frame.width - 6) / 2)
+        reveal.setFrameOrigin(NSPoint(x: x, y: 85))
+        launch.setFrameOrigin(NSPoint(x: reveal.frame.maxX + 6, y: 85))
     }
 
     @objc func begin() { start(in: destination) }
@@ -225,7 +250,7 @@ final class InstallController: NSObject, NSApplicationDelegate, NSWindowDelegate
         source.cancelDrag()
         target.isEnabled = false
         window.invalidateCursorRects(for: source)
-        hint.stringValue = "Копирование в папку «Программы»"
+        hint.stringValue = text("Copying to Applications", "Копирование в папку «Программы»")
         surface.showArrow = false
         spinner.startAnimation(nil)
         DispatchQueue.global(qos: .userInitiated).async {
@@ -241,8 +266,11 @@ final class InstallController: NSObject, NSApplicationDelegate, NSWindowDelegate
         switch result {
         case .success(let url):
             installed = url
-            heading.stringValue = "Clips установлена"
-            hint.stringValue = "Приложение находится в папке «Программы»"
+            heading.stringValue = Design.success
+            hint.stringValue = displayPath(url)
+            hint.toolTip = hint.stringValue
+            hint.lineBreakMode = .byTruncatingMiddle
+            reveal.isHidden = false
             target.isHidden = true
             target.keyEquivalent = ""
             sourceTitle.isHidden = true
@@ -265,32 +293,38 @@ final class InstallController: NSObject, NSApplicationDelegate, NSWindowDelegate
         let message = NSAlert()
         switch issue {
         case .damaged:
-            message.messageText = "Проверьте установщик"
-            message.informativeText = "Не удалось проверить целостность Clips"
+            message.messageText = text("Check the installer", "Проверьте установщик")
+            message.informativeText = text(
+                "The installer could not verify the app. Download a fresh copy.",
+                "Не удалось проверить целостность Clips")
         case .occupied:
-            message.messageText = "Clips уже есть в папке"
-            message.informativeText = "Существующая копия сохранена"
-            message.addButton(withTitle: "Показать в Finder")
+            message.messageText = text("Clips is already installed", "Clips уже есть в папке")
+            message.informativeText = text("The existing copy has been kept.", "Существующая копия сохранена")
+            message.addButton(withTitle: Design.reveal)
         case .permission:
-            message.messageText = "Нет доступа к папке «Программы»"
-            message.informativeText = "Установить Clips только для вашей учётной записи?"
-            if directory == InstallPayload.applications {
-                message.addButton(withTitle: "Установить для меня")
+            message.messageText = text("Can’t write to Applications", "Нет доступа к папке «Программы»")
+            message.informativeText = text(
+                "Install Clips for your account only?", "Установить Clips только для вашей учётной записи?")
+            if directory == destination {
+                message.addButton(withTitle: text("Install for Me", "Установить для меня"))
             } else {
-                message.informativeText = "Проверьте разрешения своей папки «Программы»"
+                message.informativeText = text(
+                    "Check the permissions for your Applications folder.",
+                    "Проверьте разрешения своей папки «Программы»")
             }
         case .copy:
-            message.messageText = "Не удалось установить Clips"
-            message.informativeText = "Проверьте свободное место и доступ к папке"
+            message.messageText = text("Couldn’t install Clips", "Не удалось установить Clips")
+            message.informativeText = text(
+                "Check the available storage and folder permissions.", "Проверьте свободное место и доступ к папке")
         }
-        let dismiss = message.addButton(withTitle: "Закрыть")
+        let dismiss = message.addButton(withTitle: text("Close", "Закрыть"))
         dismiss.keyEquivalent = "\u{1B}"
         message.beginSheetModal(for: window) { [weak self] response in
             guard let self, response == .alertFirstButtonReturn else { return }
             if issue == .occupied {
                 NSWorkspace.shared.activateFileViewerSelecting([directory.appendingPathComponent("Clips.app")])
-            } else if issue == .permission && directory == InstallPayload.applications {
-                let folder = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(
+            } else if issue == .permission && directory == self.destination {
+                let folder = self.home.appendingPathComponent(
                     "Applications", isDirectory: true)
                 do {
                     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -298,6 +332,11 @@ final class InstallController: NSObject, NSApplicationDelegate, NSWindowDelegate
                 } catch { self.showError(.copy, directory: folder) }
             }
         }
+    }
+
+    @objc private func showInFinder() {
+        guard let installed else { return }
+        NSWorkspace.shared.activateFileViewerSelecting([installed])
     }
 
     @objc private func openClips() {
@@ -328,7 +367,7 @@ final class InstallController: NSObject, NSApplicationDelegate, NSWindowDelegate
     func windowShouldClose(_ sender: NSWindow) -> Bool { !busy }
     #if INSTALLER_TEST
         func applicationWillTerminate(_ notification: Notification) {
-            try? FileManager.default.removeItem(at: destination)
+            try? FileManager.default.removeItem(at: root)
         }
     #endif
 }

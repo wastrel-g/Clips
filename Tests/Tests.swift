@@ -20,7 +20,16 @@ func unwrap<T>(_ value: T?, line: Int = #line) throws -> T {
 }
 @main
 struct Tests {
-    @MainActor static func main() throws {
+    @MainActor static func main() {
+        do {
+            try run()
+        } catch {
+            FileHandle.standardError.write(Data("FAIL after \(checks) checks: \(error)\n".utf8))
+            exit(1)
+        }
+    }
+
+    @MainActor private static func run() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ClipsTests-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -29,10 +38,16 @@ struct Tests {
             print("PASS \(checks) package checks")
             return
         }
+        if CommandLine.arguments.contains("--measure") {
+            try measureResponsiveness(dir)
+            print("PASS \(checks) measurement checks")
+            return
+        }
         try checkStorage(dir)
         try checkClipboard()
         try checkRules()
         try checkSnippets()
+        try checkXMLAudit(dir)
         try checkIntegration(dir)
         try checkReleaseUpdates(dir)
         try checkSearchDeletion()
@@ -40,6 +55,7 @@ struct Tests {
         try checkMedia(dir)
         try checkTimers()
         try checkAdditionalFormats(dir)
+        try checkAudit(dir)
         print("PASS \(checks) checks")
     }
 

@@ -9,35 +9,84 @@ struct ClipyTransfer {
     let skipped: Int
 }
 
+/// Always obtain new stat information, even for an NSURL whose resource values were cached.
+struct FileStamp: Equatable, Hashable, Sendable {
+    let device: dev_t
+    let inode: ino_t
+    let size: off_t
+    let modified, changed: [Int]
+    init?(_ path: String) {
+        var info = stat()
+        guard lstat(path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else { return nil }
+        device = info.st_dev
+        inode = info.st_ino
+        size = info.st_size
+        modified = [info.st_mtimespec.tv_sec, info.st_mtimespec.tv_nsec]
+        changed = [info.st_ctimespec.tv_sec, info.st_ctimespec.tv_nsec]
+    }
+}
+
 /// Reader for the public SQLite schema of Clipy 1.4. The user explicitly chooses a closed database.
 final class ClipyReader {
     private var db: OpaquePointer?
+    private var temporary: URL?
     private let file: URL
-    private let originalSize: Int
-    private let originalDate: Date
+    private let stamp: FileStamp
+    private let sidecars: [FileStamp?]
+    private static let journals = ["-wal", "-journal", "-shm"]
+
+    private static func checkJournals(_ file: URL) throws -> [FileStamp?] {
+        try journals.map { suffix in
+            let path = file.path + suffix
+            if !FileManager.default.fileExists(atPath: path) { return nil }
+            // Shared-memory bookkeeping can remain after a WAL has been fully checkpointed.
+            guard let stamp = FileStamp(path), suffix == "-shm" || stamp.size == 0 else { throw Issue.importOpen }
+            return stamp
+        }
+    }
+
+    private static func usesWAL(_ url: URL) throws -> Bool {
+        let header = try FileHandle(forReadingFrom: url)
+        defer { try? header.close() }
+        guard let data = try header.read(upToCount: 20), data.count == 20 else { throw Issue.importFile }
+        return data[18] == 2 || data[19] == 2
+    }
 
     init(_ selectedFile: URL) throws {
         let url = selectedFile.absoluteURL
         file = url
-        guard url.isFileURL,
-            let info = try? url.resourceValues(forKeys: [
-                .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey,
-            ]),
-            info.isRegularFile == true, info.isSymbolicLink != true,
-            let size = info.fileSize, size > 0, let date = info.contentModificationDate
-        else { throw Issue.importFile }
-        originalSize = size
-        originalDate = date
+        guard url.isFileURL, let stamp = FileStamp(url.path), stamp.size > 0 else { throw Issue.importFile }
+        self.stamp = stamp
+        self.sidecars = try Self.checkJournals(url)
         try verifySnapshot()
-        guard var link = URLComponents(url: url, resolvingAgainstBaseURL: false) else { throw Issue.importFile }
-        link.queryItems = [URLQueryItem(name: "mode", value: "ro"), URLQueryItem(name: "immutable", value: "1")]
+        let wal = try Self.usesWAL(url)
+        let fs = FileManager.default
+        var snapshot = url
+        if wal {
+            // A direct read of a WAL database may need to create or modify sidecar files.
+            // Keep the private checkpointed snapshot until the last SQLite read finishes.
+            let folder = fs.temporaryDirectory.appendingPathComponent(
+                "Clips-Import-" + UUID().uuidString, isDirectory: true)
+            try fs.createDirectory(
+                at: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+            temporary = folder
+            snapshot = folder.appendingPathComponent("snapshot.sqlite")
+            try fs.copyItem(at: url, to: snapshot)
+            guard FileStamp(snapshot.path)?.size == stamp.size else { throw Issue.importOpen }
+            try verifySnapshot()
+        }
+        guard var link = URLComponents(url: snapshot, resolvingAgainstBaseURL: false) else { throw Issue.importFile }
+        var options = [URLQueryItem(name: "mode", value: "ro")]
+        if wal { options.append(URLQueryItem(name: "immutable", value: "1")) }
+        link.queryItems = options
         guard let uri = link.string,
             sqlite3_open_v2(uri, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK,
             sqlite3_db_readonly(db, "main") == 1
         else { throw Issue.importFile }
         sqlite3_limit(db, SQLITE_LIMIT_LENGTH, Int32(140 * mebibyte))
         guard
-            sqlite3_exec(db, "PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; PRAGMA temp_store=MEMORY", nil, nil, nil)
+            sqlite3_exec(
+                db, "PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; PRAGMA temp_store=MEMORY; BEGIN", nil, nil, nil)
                 == SQLITE_OK
         else { throw Issue.importFile }
         var tables = Set<String>()
@@ -47,22 +96,15 @@ final class ClipyReader {
             tables.insert(try self.text(stmt, 0, maximum: 64))
         }
         guard tables.count == 4 else { throw Issue.importFile }
+        try verifySnapshot()
     }
-    deinit { sqlite3_close_v2(db) }
+    deinit {
+        sqlite3_close_v2(db)
+        if let temporary { try? FileManager.default.removeItem(at: temporary) }
+    }
 
     func verifySnapshot() throws {
-        let properties = try? file.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
-        guard properties?.fileSize == originalSize, properties?.contentModificationDate == originalDate else {
-            throw Issue.importOpen
-        }
-        for suffix in ["-wal", "-journal"] {
-            let path = file.path + suffix
-            if FileManager.default.fileExists(atPath: path) {
-                guard let info = try? FileManager.default.attributesOfItem(atPath: path),
-                    info[.size] as? Int == 0
-                else { throw Issue.importOpen }
-            }
-        }
+        guard FileStamp(file.path) == stamp, try Self.checkJournals(file) == sidecars else { throw Issue.importOpen }
     }
 
     private func rows(_ sql: String, binding: String? = nil, _ body: (OpaquePointer) throws -> Void) throws {
@@ -127,10 +169,12 @@ final class ClipyReader {
     }
 
     func forEachHistory(
-        prefs: Preferences, capacity: () -> Bool, _ consume: (Payload, Date, String?) throws -> Void
+        prefs: Preferences, capacity: () -> Bool, _ consume: (Payload, Date, Int64, Int64, String?) throws -> Void
     ) throws {
         let order = prefs.sort == .created ? "createdAt" : "updateAt"
-        try rows("SELECT id, createdAt, ocrText FROM pasteboardHistories ORDER BY \(order) DESC, id LIMIT 1000") {
+        try rows(
+            "SELECT id, createdAt, ocrText, updateAt FROM pasteboardHistories ORDER BY \(order) DESC, id LIMIT 1000"
+        ) {
             row in
             guard capacity() else { return }
             try autoreleasepool {
@@ -145,7 +189,7 @@ final class ClipyReader {
                 {
                     ocr = String(try self.text(row, 2).prefix(10000))
                 }
-                try consume(body, stamp, ocr)
+                try consume(body, stamp, timestamp, sqlite3_column_int64(row, 3), ocr)
             }
         }
     }
@@ -164,7 +208,7 @@ final class ClipyReader {
             all.insert(type)
             guard let kind = type.kind, prefs.enabled.contains(kind) else { return }
             let count = Int(sqlite3_column_bytes(row, 1))
-            bytes += count + 64
+            bytes += count
             guard count > 0, bytes <= prefs.itemSize * mebibyte, let raw = sqlite3_column_blob(row, 1) else {
                 omitted = true
                 return
@@ -199,9 +243,11 @@ final class ClipyReader {
 
 extension Folder {
     func equivalent(to other: Folder) -> Bool {
-        guard name == other.name, enabled == other.enabled, snippets.count == other.snippets.count else { return false }
+        guard name.utf8.elementsEqual(other.name.utf8), enabled == other.enabled, snippets.count == other.snippets.count
+        else { return false }
         return zip(snippets, other.snippets).allSatisfy {
-            $0.name == $1.name && $0.enabled == $1.enabled && $0.text == $1.text && $0.macros == $1.macros
+            $0.name.utf8.elementsEqual($1.name.utf8) && $0.enabled == $1.enabled
+                && $0.text.utf8.elementsEqual($1.text.utf8) && $0.macros == $1.macros
         }
     }
 }

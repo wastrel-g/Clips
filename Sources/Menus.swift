@@ -46,65 +46,111 @@ extension Clip {
     }
 }
 
-struct Row {
-    var pick: Pick
-    var title: String
-    var secondary: String?
-    var tip: String?
-    var clip: Clip?
-    var number: Int?
+struct Row: Sendable {
+    let pick: Pick
+    let title: String
+    let secondary: String?
+    let content: String?
+    let clip: Clip?
+    let number: Int?
+    let tipLength: Int
+    let words: SearchWords
+    var tip: String? {
+        guard tipLength > 0, let content, !content.isEmpty else { return nil }
+        if let match = excerpt { return match }
+        return content.clipped(tipLength)
+    }
+    /// Built only for cells actually requested by AppKit.
+    var excerpt: String? {
+        guard !words.parts.isEmpty, clip?.hidden != true else { return nil }
+        let candidates: [String?] = [content, clip?.address, clip?.indexedText, clip?.recognized, clip?.source]
+        for word in words.parts {
+            if title.localizedStandardContains(word.text) { continue }
+            for case let text? in candidates {
+                guard
+                    let range = text.range(
+                        of: word.text, options: [.diacriticInsensitive, .caseInsensitive, .widthInsensitive])
+                else { continue }
+                let start = text.index(range.lowerBound, offsetBy: -16, limitedBy: text.startIndex) ?? text.startIndex
+                let end = text.index(range.upperBound, offsetBy: 44, limitedBy: text.endIndex) ?? text.endIndex
+                let part = String(text[start..<end]).split(whereSeparator: \.isNewline).joined(separator: " ")
+                return (start == text.startIndex ? "" : "…") + part + (end == text.endIndex ? "" : "…")
+            }
+        }
+        return nil
+    }
     func image(_ p: Preferences, popup: Bool) -> NSImage? {
         if let clip { return clip.art(p, popup: popup) }
         return p.icons ? symbol("doc.text", size: popup ? 14 : CGFloat(p.menuIconSize)) : nil
     }
 }
+extension String {
+    func clipped(_ length: Int) -> String {
+        guard length > 0 else { return "" }
+        let piece = prefix(length)
+        return piece.endIndex == endIndex ? self : String(piece.dropLast()) + "…"
+    }
+}
 
-extension Session {
+extension Snippet {
+    func matches(_ words: SearchWords, folder: String, index: Data?) -> Bool {
+        words.parts.allSatisfy { word in
+            if folder.localizedStandardContains(word.text) || name.localizedStandardContains(word.text) { return true }
+            if let index { return !word.folded.isEmpty && index.range(of: word.folded) != nil }
+            return text.localizedStandardContains(word.text)
+        }
+    }
+}
+
+struct SearchSnapshot: Sendable {
+    let history: [Clip]
+    let folders: [Folder]
+    let snippetIndex: [UUID: Data]
+    let prefs: Preferences
     func rows(_ scope: Scope, matching query: String = "") -> [Row] {
         let words = SearchWords(query)
-        let showHistory = scope == .main || scope == .history
         let p = prefs
-        var clips: [Row] = []
-        if showHistory {
-            for clip in history where clip.matches(words) {
-                let tip =
-                    p.tooltips && !clip.hidden && !clip.title.isEmpty ? String(clip.title.prefix(p.tipLength)) : nil
-                let number = clips.count + (p.startZero ? 0 : 1)
-                let title = clip.label.shortened(p.titleLength)
+        let tips = p.tooltips ? p.tipLength : 0
+        var clips = [Row]()
+        if scope == .main || scope == .history {
+            for clip in history {
+                if Task.isCancelled { return [] }
+                guard clip.matches(words) else { continue }
+                let label = p.titleLength < 160 ? (clip.shortTitle ?? clip.label) : clip.label
+                let text = clip.hidden ? nil : clip.title
                 clips.append(
-                    Row(pick: .history(clip.id), title: title, secondary: nil, tip: tip, clip: clip, number: number))
+                    Row(
+                        pick: .history(clip.id), title: label.clipped(p.titleLength),
+                        secondary: (clip.objectCount ?? 0) > 1 ? clip.typeLabel : nil, content: text, clip: clip,
+                        number: clips.count + (p.startZero ? 0 : 1), tipLength: tips, words: words))
             }
         }
-        var snippets: [Row] = []
+        var snippets = [Row]()
         if scope != .history {
             for folder in folders where folder.enabled {
                 if case .folder(let id) = scope, folder.id != id { continue }
-                for snippet in folder.snippets where snippet.enabled && !snippet.text.isEmpty {
-                    if !words.parts.allSatisfy({ word in
-                        if folder.name.localizedStandardContains(word.text)
-                            || snippet.name.localizedStandardContains(word.text)
-                        {
-                            return true
-                        }
-                        if let index = snippetIndex[snippet.id] {
-                            return !word.folded.isEmpty && index.range(of: word.folded) != nil
-                        }
-                        return snippet.text.localizedStandardContains(word.text)
-                    }) {
-                        continue
-                    }
-                    let name = snippet.name.isEmpty ? localized("Без названия", "Untitled") : snippet.name
-                    let numbered = scope != .main ? snippets.count + (p.startZero ? 0 : 1) : nil
+                let title = folder.displayName
+                for item in folder.snippets where item.enabled && !item.text.isEmpty {
+                    if Task.isCancelled { return [] }
+                    guard item.matches(words, folder: title, index: snippetIndex[item.id]) else { continue }
+                    let name = item.name.isEmpty ? localized("Без названия", "Untitled") : item.name
                     snippets.append(
                         Row(
-                            pick: .snippet(snippet.id), title: name.shortened(p.titleLength), secondary: folder.name,
-                            tip: p.tooltips ? String(snippet.text.prefix(p.tipLength)) : nil, clip: nil,
-                            number: numbered))
+                            pick: .snippet(item.id), title: name.clipped(p.titleLength), secondary: title,
+                            content: item.text, clip: nil,
+                            number: scope == .main ? nil : snippets.count + (p.startZero ? 0 : 1), tipLength: tips,
+                            words: words))
                 }
             }
         }
         return p.snippetsFirst ? snippets + clips : clips + snippets
     }
+}
+extension Session {
+    var snapshot: SearchSnapshot {
+        SearchSnapshot(history: history, folders: folders, snippetIndex: snippetIndex, prefs: prefs)
+    }
+    func rows(_ scope: Scope, matching query: String = "") -> [Row] { snapshot.rows(scope, matching: query) }
 }
 
 @MainActor
@@ -115,6 +161,7 @@ final class Menus: NSObject, NSMenuDelegate {
     private var keyObserver: Any?
     private var icon: NSStatusItem?
     private var tracking: NSMenu?
+    var isTracking: Bool { tracking != nil }
     private let statusMenu = NSMenu()
     init(_ session: Session) {
         self.session = session
@@ -134,29 +181,41 @@ final class Menus: NSObject, NSMenuDelegate {
         }
         if icon == nil {
             icon = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-            icon?.menu = statusMenu
+            icon?.button?.target = self
+            icon?.button?.action = #selector(showStatus)
+            icon?.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
         }
         let name: String
         if session.blocked {
             name = "pause.circle"
-        } else if session.message != nil || !session.keyErrors.isEmpty {
+        } else if session.statusText != nil || !session.keyErrors.isEmpty {
             name = "exclamationmark.circle"
         } else {
             name = p.icon == .normal ? "doc.on.clipboard" : "doc.on.clipboard.fill"
         }
         icon?.button?.image = symbol(name, label: "Clips", size: 15)
         icon?.button?.toolTip =
-            session.message ?? (session.blocked ? localized("Запись приостановлена", "Recording paused") : "Clips")
+            session.statusText ?? (session.blocked ? localized("Запись приостановлена", "Recording paused") : "Clips")
         icon?.button?.setAccessibilityLabel("Clips")
     }
 
-    func menuNeedsUpdate(_ menu: NSMenu) {
-        guard menu === statusMenu else { return }
-        pid = session.target
+    @objc private func showStatus() {
+        let origin = session.target
         held = []
         session.updatePermissions()
         session.poll()
-        populate(menu, .main)
+        session.afterCapture { [weak self] in
+            guard let self, let button = self.icon?.button, self.session.target == origin else { return }
+            self.pid = origin
+            self.populate(self.statusMenu, .main)
+            button.highlight(true)
+            self.tracking = self.statusMenu
+            defer {
+                button.highlight(false)
+                self.tracking = nil
+            }
+            self.statusMenu.popUp(positioning: nil, at: NSPoint(x: 0, y: button.bounds.height + 2), in: button)
+        }
     }
     func menuDidClose(_ menu: NSMenu) {
         if menu === statusMenu {
@@ -169,6 +228,13 @@ final class Menus: NSObject, NSMenuDelegate {
     }
 
     func show(_ scope: Scope, shortcut: KeyChord?) {
+        let origin = session.target
+        session.afterCapture { [weak self] in
+            guard let self, self.session.target == origin else { return }
+            self.openMenu(scope, shortcut: shortcut)
+        }
+    }
+    private func openMenu(_ scope: Scope, shortcut: KeyChord?) {
         if tracking != nil {
             cancel()
             return
@@ -198,15 +264,30 @@ final class Menus: NSObject, NSMenuDelegate {
         let p = session.prefs
         menu.removeAllItems()
         menu.autoenablesItems = false
+        if session.capturePending > 0 || session.pendingPaste {
+            header(localized("Подождите", "Please wait"), in: menu)
+            return
+        }
         if session.protectedSession {
             header(localized("Clips приостановлен", "Clips is paused"), in: menu)
             return
         }
         if scope == .main {
+            if session.canUndoDeletion {
+                command(
+                    "undoDeletion", localized("Отменить удаление", "Undo deletion"), "arrow.uturn.backward", to: menu)
+            }
+            if session.pendingRemoval != nil {
+                command(
+                    "confirmRemoval", localized("Удалить вставленную запись", "Delete pasted item"), "trash", to: menu)
+            }
+            if session.writeProblem != nil {
+                command("retryCapture", localized("Повторить запись", "Retry saving"), "arrow.clockwise", to: menu)
+            }
             if session.denied {
                 command(
-                    "settings", localized("Нет доступа к буферу обмена", "Clipboard access denied"), "lock", to: menu)
-            } else if let notice = session.message {
+                    "general", localized("Нет доступа к буферу обмена", "Clipboard access denied"), "lock", to: menu)
+            } else if let notice = session.statusText {
                 let item = command("dismiss", notice.shortened(54), "exclamationmark.circle", to: menu)
                 item.toolTip = notice
             } else if !session.keyErrors.isEmpty {
@@ -214,7 +295,7 @@ final class Menus: NSObject, NSMenuDelegate {
                     "keySettings", localized("Проверить сочетания клавиш", "Review shortcuts"), "keyboard", to: menu)
             }
             command("search", localized("Поиск", "Search"), "magnifyingglass", to: menu)
-            if session.blocked && session.prefs.paused {
+            if session.recordingPaused {
                 command("pause", localized("Продолжить запись", "Resume recording"), "play", to: menu)
             }
             menu.addItem(.separator())
@@ -230,7 +311,7 @@ final class Menus: NSObject, NSMenuDelegate {
         }
         if case .folder(let id) = scope {
             if let folder = session.folders.first(where: { $0.id == id && $0.enabled }) {
-                header(folder.name, in: menu)
+                header(folder.displayName, in: menu)
                 for row in session.rows(scope) { addRow(row, to: menu) }
             }
         }
@@ -239,14 +320,14 @@ final class Menus: NSObject, NSMenuDelegate {
         }
         if scope == .main || scope == .history {
             menu.addItem(.separator())
-            if !p.paused {
+            if !session.recordingPaused {
                 menu.addItem(pauseItem())
             } else if scope == .history {
                 command("pause", localized("Продолжить запись", "Resume recording"), "play", to: menu)
             }
             if p.clearMenu {
                 let clear = command("clear", localized("Очистить историю", "Clear history"), "trash", to: menu)
-                clear.isEnabled = !session.history.isEmpty
+                clear.isEnabled = !session.history.isEmpty && !session.readOnly
             }
         }
         if scope == .main {
@@ -309,10 +390,10 @@ final class Menus: NSObject, NSMenuDelegate {
                 header(localized("Шаблоны", "Snippets"), in: menu)
                 showed = true
             }
-            let sub = NSMenu(title: folder.name)
+            let sub = NSMenu(title: folder.displayName)
             sub.autoenablesItems = false
             for row in rows { addRow(row, to: sub) }
-            let group = NSMenuItem(title: folder.name, action: nil, keyEquivalent: "")
+            let group = NSMenuItem(title: folder.displayName, action: nil, keyEquivalent: "")
             if session.prefs.icons { group.show(symbol("folder", size: CGFloat(session.prefs.menuIconSize))) }
             group.submenu = sub
             menu.addItem(group)
@@ -324,7 +405,7 @@ final class Menus: NSObject, NSMenuDelegate {
         let item = NSMenuItem(title: prefix + row.title, action: #selector(choose(_:)), keyEquivalent: "")
         item.target = self
         item.representedObject = row.pick
-        if let n = row.number, p.numericShortcuts, n < (p.startZero ? 10 : 11) {
+        if let n = row.number, p.numbers, p.numericShortcuts, n < (p.startZero ? 10 : 11) {
             item.keyEquivalent = String(n % 10)
             item.keyEquivalentModifierMask = []
         }

@@ -10,9 +10,32 @@ struct SettingsView: View {
     @LocalState private var confirmTrim = false
     @LocalState private var draftCount: Int?
     @LocalState private var draftBytes: Int?
+    @LocalState private var confirmDerived = false
+    @LocalState private var removedExclusion: (id: String, name: String)?
 
     var body: some View {
         Form {
+            if session.readOnly {
+                recovery
+            } else if let problem = session.persistentProblem {
+                HStack {
+                    note(problem)
+                    Spacer()
+                    Button(localized("Повторить", "Retry")) {
+                        if session.policyFailed {
+                            session.applyPolicy()
+                        } else if session.clearFailed {
+                            session.clear(scheduled: true)
+                        } else if session.snippetError {
+                            session.saveFolders()
+                        } else {
+                            session.retryCapture()
+                        }
+                    }
+                }
+            } else if session.applyingPolicy {
+                note(localized("Применение настроек истории", "Applying history settings"))
+            }
             if let text = session.message {
                 HStack {
                     Text(text).font(.callout).fixedSize(horizontal: false, vertical: true)
@@ -26,15 +49,17 @@ struct SettingsView: View {
                     .buttonStyle(.borderless).accessibilityLabel(localized("Закрыть сообщение", "Dismiss"))
                 }
             }
-            switch pane {
-            case .general: general
-            case .history: history
-            case .menu: menu
-            case .types: types
-            case .privacy: privacy
-            case .shortcuts: shortcuts
-            case .about: about
-            }
+            Group {
+                switch pane {
+                case .general: general
+                case .history: history
+                case .menu: menu
+                case .types: types
+                case .privacy: privacy
+                case .shortcuts: shortcuts
+                case .about: about
+                }
+            }.disabled(session.readOnly || session.installing)
         }
         .formStyle(.grouped)
         .disabled(session.transferring)
@@ -63,6 +88,15 @@ struct SettingsView: View {
                     "Clips удалит помеченные записи из истории и сохранит текущий буфер",
                     "Clips will remove marked items from history and keep the current clipboard"))
         }
+        .alert(
+            localized("Удалить миниатюры и распознанный текст?", "Remove thumbnails and recognized text?"),
+            isPresented: $confirmDerived
+        ) {
+            Button(localized("Отмена", "Cancel"), role: .cancel) {}
+            Button(localized("Удалить", "Remove"), role: .destructive) { session.clearDerived() }
+        } message: {
+            Text(localized("Исходные записи останутся в истории", "Original items will stay in history."))
+        }
         .alert(localized("Сокращение истории", "Reducing history"), isPresented: $confirmTrim) {
             Button(localized("Отмена", "Cancel"), role: .cancel) {
                 draftCount = nil
@@ -82,14 +116,42 @@ struct SettingsView: View {
     private func note(_ text: String) -> some View {
         Text(text).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
     }
+    @ViewBuilder private var recovery: some View {
+        Section(localized("Восстановление", "Recovery")) {
+            note(
+                localized(
+                    "Запись и очистка остановлены. Библиотека открыта только для чтения.",
+                    "Recording and cleanup are paused. Your library is read-only."))
+            if session.badRecords > 0 || session.badFolders {
+                note(
+                    localized(
+                        "Пропущено записей   \(session.badRecords)", "Unreadable history items   \(session.badRecords)")
+                )
+                if session.badFolders { note(localized("Шаблоны не удалось прочитать", "Couldn’t read snippets")) }
+            }
+            note(
+                localized(
+                    "Копия сохранит читаемые данные с текущим ключом в Связке ключей.",
+                    "The copy uses the same Keychain key and includes only readable data."))
+            Button(localized("Сохранить зашифрованную копию", "Save encrypted copy")) { session.exportRecovered() }
+            if session.recoveringPreferences {
+                note(
+                    localized(
+                        "Повреждённые настройки сохранены отдельно. После сброса запись останется на паузе.",
+                        "Damaged preferences were set aside. Recording will stay paused after reset."))
+                Button(localized("Сбросить настройки", "Reset preferences")) { session.restorePreferences() }
+            }
+        }
+    }
     private var pasteInstructions: String {
         if #available(macOS 27.3, *) {
             if !session.needsAccessibility {
                 return localized("Приложения для автовставки", "Apps for automatic paste")
             }
             return localized(
-                "Нажмите «+», добавьте Clips и выберите приложения\nДля ручной вставки нажмите ⌘V",
-                "Click + to add Clips, then choose apps for automatic paste\nPress ⌘V to paste manually")
+                "Добавьте Clips через «+» и выберите нужные приложения. Полный доступ к Mac не требуется. Для ручной вставки нажмите ⌘V",
+                "Click + and add Clips. Choose individual apps. Full control of your Mac is unnecessary. Press ⌘V to paste manually."
+            )
         }
         return localized(
             "Разрешите Clips управлять приложениями\nДля ручной вставки нажмите ⌘V",
@@ -101,8 +163,11 @@ struct SettingsView: View {
                 Label(localized("Доступ к буферу обмена запрещён", "Clipboard access denied"), systemImage: "lock")
                 note(
                     localized(
-                        "Разрешите Clips читать буфер обмена в настройках macOS",
-                        "Allow Clips to read the clipboard in System Settings"))
+                        "Откройте «Конфиденциальность и безопасность», затем «Вставка из других приложений». Разрешите чтение для Clips.",
+                        "In Privacy & Security, open Paste from Other Apps and allow Clips."))
+                Button(localized("Настроить чтение буфера", "Clipboard access settings")) {
+                    session.clipboardSettings()
+                }
             }
         }
         Section {
@@ -117,8 +182,10 @@ struct SettingsView: View {
                 HStack {
                     note(pasteInstructions)
                     Spacer()
-                    Button(localized("Открыть настройки", "Open Settings")) { session.accessibilitySettings() }
-                        .fixedSize()
+                    Button(localized("Настроить автовставку", "Set up automatic paste")) {
+                        session.accessibilitySettings()
+                    }
+                    .fixedSize()
                 }
             }
             Toggle(
@@ -146,7 +213,11 @@ struct SettingsView: View {
         Section {
             if let main = session.prefs.shortcuts["main"] {
                 LabeledContent(localized("Открыть историю и шаблоны", "Open history and snippets")) {
-                    Text(main.label).monospacedDigit()
+                    if session.keyErrors["main"] != nil {
+                        Button(localized("Неактивно", "Inactive")) { session.command?("keySettings") }
+                    }
+                    Text(main.label).monospacedDigit().foregroundStyle(
+                        session.keyErrors["main"] == nil ? Color.primary : Color.secondary)
                 }
             }
             if session.prefs.icon == .hidden {
@@ -160,7 +231,9 @@ struct SettingsView: View {
             }
             if let message = session.transferMessage { note(message) }
             LabeledContent(localized("Запись истории", "Recording")) {
-                Button(session.prefs.paused ? localized("Продолжить", "Resume") : localized("Приостановить", "Pause")) {
+                Button(
+                    session.recordingPaused ? localized("Продолжить", "Resume") : localized("Приостановить", "Pause")
+                ) {
                     session.togglePause()
                 }
             }
@@ -194,10 +267,10 @@ struct SettingsView: View {
                         } else {
                             session.prefs.maxSize = value
                         }
-                    }), limits: 8...4096, unit: localized("МБ", "MB"))
+                    }), limits: 8...4096, unit: localized("МиБ", "MiB"))
             Quantity(
                 label: localized("Одна запись", "Per item"), value: $session.prefs.itemSize,
-                limits: 1...min(128, session.prefs.maxSize), unit: localized("МБ", "MB"))
+                limits: 1...min(128, session.prefs.maxSize), unit: localized("МиБ", "MiB"))
             Picker(localized("Сортировка", "Sort by"), selection: $session.prefs.sort) {
                 Text(localized("По последнему использованию", "Last used")).tag(Position.used)
                 Text(localized("По времени создания", "Date created")).tag(Position.created)
@@ -208,7 +281,7 @@ struct SettingsView: View {
                 Text(localized("Пропустить повтор", "Skip duplicate")).tag(DuplicateRule.ignore)
             }
             Toggle(
-                localized("Сохранять вставленные шаблоны", "Remember pasted snippets"),
+                localized("Добавлять выбранные шаблоны в историю", "Add selected snippets to history"),
                 isOn: $session.prefs.rememberSnippets)
         }
         Section {
@@ -232,7 +305,7 @@ struct SettingsView: View {
                     localized(
                         "\(session.history.count) из \(session.prefs.maxItems)",
                         "\(session.history.count) of \(session.prefs.maxItems)"))
-                note(ByteCountFormatter.string(fromByteCount: Int64(session.storageBytes), countStyle: .file))
+                note(String(format: "%.2f ", Double(session.storageBytes) / Double(mebibyte)) + localized("МиБ", "MiB"))
                 Spacer()
                 Button(localized("Очистить историю", "Clear history")) { session.command?("clear") }.disabled(
                     session.history.isEmpty)
@@ -240,19 +313,27 @@ struct SettingsView: View {
         } footer: {
             note(
                 localized(
-                    "Очистка не затрагивает шаблоны и текущий буфер обмена",
-                    "Clearing history keeps snippets and the current clipboard"))
+                    "Лимит записи учитывает сумму форматов. Общий размер включает шифрование, заголовки и миниатюры. Очистка оставляет шаблоны и текущий буфер.",
+                    "Per item counts all formats. Total size includes encryption, titles and previews. Clearing history keeps snippets and the clipboard."
+                ))
         }
     }
 
     @ViewBuilder private var menu: some View {
-        Section(localized("Порядок", "Layout")) {
+        Section(localized("Обычное меню", "Standard menu")) {
             Quantity(
                 label: localized("Записей на верхнем уровне", "Items at top level"), value: $session.prefs.inlineCount,
                 limits: 0...100)
             Quantity(
-                label: localized("Записей в каждой папке", "Items per folder"), value: $session.prefs.folderSize,
+                label: localized("Записей в группе истории", "History items per group"),
+                value: $session.prefs.folderSize,
                 limits: 1...100)
+            note(
+                localized(
+                    "Сначала показано   \(session.prefs.inlineCount)     В каждой группе   \(session.prefs.folderSize)",
+                    "At top   \(session.prefs.inlineCount)     Per group   \(session.prefs.folderSize)"))
+        }
+        Section(localized("Меню и поиск", "Menu and search")) {
             Quantity(
                 label: localized("Длина названия", "Title length"), value: $session.prefs.titleLength, limits: 1...1000)
             Toggle(
@@ -271,6 +352,7 @@ struct SettingsView: View {
             Toggle(localized("Начинать с нуля", "Start at zero"), isOn: $session.prefs.startZero).disabled(
                 !session.prefs.numbers)
             Toggle(localized("Выбор цифрами", "Select with number keys"), isOn: $session.prefs.numericShortcuts)
+                .disabled(!session.prefs.numbers)
             Toggle(localized("Показывать подсказки", "Show tooltips"), isOn: $session.prefs.tooltips)
             if session.prefs.tooltips {
                 Quantity(
@@ -279,14 +361,18 @@ struct SettingsView: View {
             }
         }
         Section(localized("Предпросмотр", "Previews")) {
-            Toggle(localized("Миниатюры изображений", "Image thumbnails"), isOn: $session.prefs.thumbnails)
+            Toggle(localized("Показывать миниатюры", "Show thumbnails"), isOn: $session.prefs.thumbnails)
             if session.prefs.thumbnails {
                 Quantity(
-                    label: localized("Ширина", "Width"), value: $session.prefs.thumbWidth, limits: 1...512, unit: "px")
+                    label: localized("Ширина", "Width"), value: $session.prefs.thumbWidth, limits: 1...512, unit: "pt")
                 Quantity(
-                    label: localized("Высота", "Height"), value: $session.prefs.thumbHeight, limits: 1...512, unit: "px"
+                    label: localized("Высота", "Height"), value: $session.prefs.thumbHeight, limits: 1...512, unit: "pt"
                 )
             }
+            note(
+                localized(
+                    "В поиске видно до 9 строк. Миниатюры занимают до 36 × 24 пунктов.",
+                    "Search shows up to 9 rows. Thumbnails fit within 36 × 24 points."))
             Toggle(localized("Образцы цветов", "Color swatches"), isOn: $session.prefs.colors)
             if session.prefs.colors {
                 Toggle(localized("Распознавать HEX без #", "Allow hex without #"), isOn: $session.prefs.bareHex)
@@ -318,14 +404,36 @@ extension SettingsView {
         }
         Section {
             Toggle(localized("Добавлять снимки экрана", "Save screenshots"), isOn: $session.prefs.screenshots)
+            if session.prefs.screenshots {
+                note(
+                    localized(
+                        "У снимков с диска нет надёжного источника. Исключения по приложениям могут не сработать.",
+                        "Saved screenshots have no reliable source app. App exclusions may not apply."))
+                Toggle(
+                    localized("Пропускать снимки без известного источника", "Skip screenshots with an unknown source"),
+                    isOn: Binding(
+                        get: { session.prefs.skipUnattributedScreenshots == true },
+                        set: { session.prefs.skipUnattributedScreenshots = $0 }))
+                if session.recordingUnavailable {
+                    note(
+                        localized(
+                            "Не удалось запустить наблюдение за снимками", "Couldn’t start watching for screenshots"))
+                }
+            }
             Toggle(
                 localized("Распознавать текст на изображениях", "Recognize text in images"), isOn: $session.prefs.ocr)
         } footer: {
             note(
                 localized(
-                    "Clips распознаёт текст на Mac для поиска и вставки без изображения",
-                    "Clips recognizes text on this Mac for search and pasting without the image"))
+                    "Clips обрабатывает на Mac до 8 изображений за копирование. Отключение распознавания сохраняет прежний текст.",
+                    "Clips processes up to 8 images per copy on this Mac. Turning recognition off keeps earlier results."
+                ))
         }.disabled(!session.prefs.enabled.contains(.image))
+        Section {
+            Button(localized("Удалить миниатюры и распознанный текст", "Remove thumbnails and recognized text")) {
+                confirmDerived = true
+            }
+        }
     }
 
     @ViewBuilder fileprivate var privacy: some View {
@@ -346,6 +454,9 @@ extension SettingsView {
             Toggle(
                 localized("Пропускать копии с других устройств Apple", "Skip Universal Clipboard"),
                 isOn: $session.prefs.excludeRemote)
+            Toggle(
+                localized("Копировать из Clips только на этот Mac", "Keep copies from Clips on this Mac"),
+                isOn: Binding(get: { session.prefs.localOnly == true }, set: { session.prefs.localOnly = $0 }))
         } footer: {
             note(
                 localized(
@@ -364,16 +475,21 @@ extension SettingsView {
                         Image(nsImage: NSWorkspace.shared.icon(forFile: url.path)).resizable().frame(
                             width: 22, height: 22)
                     } else {
-                        Image(systemName: "app").foregroundStyle(.secondary).frame(width: 22)
+                        Text(String((session.prefs.excluded[id] ?? id).prefix(1)).uppercased()).font(
+                            .callout.weight(.medium)
+                        ).frame(width: 22, height: 22).background(.quaternary, in: Circle())
                     }
-                    Text(session.prefs.excluded[id] ?? id).help(id)
+                    let name = session.prefs.excluded[id] ?? id
+                    Text(name).help(id).accessibilityLabel(localized("\(name) исключено", "\(name) is excluded"))
                     Spacer()
                     Button {
+                        removedExclusion = (id, name)
                         session.prefs.excluded.removeValue(forKey: id)
                     } label: {
                         Image(systemName: "xmark")
                     }
-                    .buttonStyle(.borderless).accessibilityLabel(localized("Убрать из исключений", "Remove exclusion"))
+                    .buttonStyle(.borderless).accessibilityLabel(
+                        localized("Убрать \(name) из исключений", "Remove \(name) from exclusions"))
                 }
             }
             Button {
@@ -382,8 +498,19 @@ extension SettingsView {
                 Label(localized("Добавить приложение", "Add app"), systemImage: "plus")
             }
             .buttonStyle(.borderless)
+            if let removed = removedExclusion, session.prefs.excluded[removed.id] == nil {
+                Button(localized("Вернуть \(removed.name) в исключения", "Exclude \(removed.name) again")) {
+                    session.prefs.excluded[removed.id] = removed.name
+                    removedExclusion = nil
+                }
+            }
+            if !Set(Preferences().excluded.keys).isSubset(of: Set(session.prefs.excluded.keys)) {
+                Button(localized("Восстановить стандартные исключения", "Restore default exclusions")) {
+                    session.prefs.excluded.merge(Preferences().excluded) { current, _ in current }
+                }
+            }
         } header: {
-            Text(localized("Исключения", "Excluded apps"))
+            Text(localized("Запись из этих приложений отключена", "Recording is off for these apps"))
         } footer: {
             note(
                 localized(
@@ -410,6 +537,18 @@ extension SettingsView {
     }
 
     @ViewBuilder fileprivate var shortcuts: some View {
+        if !session.keyErrors.isEmpty {
+            Section(localized("Неактивные сочетания", "Inactive shortcuts")) {
+                ForEach(session.keyErrors.keys.sorted(), id: \.self) { id in
+                    if let folder = session.folders.first(where: { $0.hotKeyID == id }) {
+                        Button(folder.displayName) { session.command?("edit." + folder.id.uuidString) }
+                    } else if let action = KeyChord.actions.first(where: { $0.0 == id }) {
+                        Text(action.1)
+                    }
+                }
+                Button(localized("Повторить регистрацию", "Retry registration")) { session.registerShortcuts() }
+            }
+        }
         Section {
             ForEach(KeyChord.actions, id: \.0) { action in
                 HStack {
@@ -464,9 +603,8 @@ extension SettingsView {
 
     fileprivate var displayVersion: String {
         let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1"
-        var parts = version.split(separator: ".")
-        while parts.count > 1, parts.last == "0" { parts.removeLast() }
-        return parts.joined(separator: ".")
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"
+        return "\(version) (\(build))"
     }
     @ViewBuilder fileprivate var about: some View {
         Section {
@@ -474,9 +612,18 @@ extension SettingsView {
                 Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 72, height: 72)
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Clips").font(.title2).fontWeight(.semibold)
-                    Text(localized("Версия ", "Version ") + displayVersion).foregroundStyle(.secondary)
+                    Text(localized("Версия ", "Version ") + displayVersion).foregroundStyle(.secondary).textSelection(
+                        .enabled)
                 }
                 Spacer()
+                Button {
+                    session.copyVersion(displayVersion)
+                } label: {
+                    Image(systemName: "doc.on.doc")
+                }
+                .buttonStyle(.borderless)
+                .help(localized("Скопировать версию", "Copy version"))
+                .accessibilityLabel(localized("Скопировать версию", "Copy version"))
             }
         } footer: {
             note(
@@ -494,6 +641,7 @@ extension SettingsView {
                     Button {
                         session.prefs.updateDirectory = nil
                         session.prefs.checkEvery = 0
+                        session.prefs.lastChecked = nil
                         session.updateSummary = nil
                     } label: {
                         Image(systemName: "xmark.circle.fill")
@@ -532,10 +680,10 @@ private struct UpdateControls: View {
     var body: some View {
         Toggle(
             localized("Устанавливать обновления автоматически", "Install updates automatically"),
-            isOn: Binding(get: { updater.automatic }, set: updater.setAutomatic)
+            isOn: Binding(get: { updater.automatic }, set: { updater.setAutomatic($0) })
         )
         .toggleStyle(.checkbox)
-        .disabled(updater.status.busy && !updater.automatic)
+        .disabled(updater.isInstalling || (updater.status.busy && !updater.automatic))
         .help(
             localized(
                 "Clips проверяет GitHub раз в сутки и перезапускается после установки",
@@ -548,8 +696,11 @@ private struct UpdateControls: View {
             Spacer(minLength: 4)
             Button(localized("Проверить версию", "Check for Updates")) { updater.check() }
                 .disabled(updater.status.busy)
+            if case .ready = updater.status {
+                Button(localized("Позже", "Later")) { updater.later() }
+            }
             if case .available = updater.status {
-                Button(localized("Скачать обновление", "Download Update")) { updater.download() }
+                Button(localized("Установить и перезапустить", "Install and Restart")) { updater.download() }
                     .buttonStyle(.borderedProminent)
             }
         }

@@ -55,14 +55,22 @@ enum Preview {
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 600) { NSApp.terminate(nil) }
     }
-    static func demo() throws -> Session {
+    static func demo(english: Bool = false) throws -> Session {
         let lib = try Library(Vault(key: SymmetricKey(size: .bits256)))
         let p = Preferences()
-        let models = [
-            "Проверить обновления", "Список покупок", "Суббота в 12:00", "Фотографии с поездки", "Презентация.key",
-            "#3481F6", "Новая версия готова к проверке", "Маршрут на выходные", "Документы для договора",
-            "https://developer.apple.com", "Встреча в четверг в 11:30", "Спасибо, всё получил",
-        ]
+        let models =
+            english
+            ? [
+                "Check for updates", "Shopping list", "Saturday at noon", "Photos from the trip", "Presentation.key",
+                "#3481F6", "The new build is ready to test", "Weekend itinerary", "Contract documents",
+                "https://developer.apple.com", "Meeting on Thursday at 11:30", "Thanks, I got the files",
+            ]
+            : [
+                "Проверить обновления", "Список покупок", "Суббота в 12:00", "Фотографии с поездки", "Презентация.key",
+                "#3481F6", "Новая версия готова к проверке", "Маршрут на выходные", "Документы для договора",
+                "https://developer.apple.com", "Встреча в четверг в 11:30", "Спасибо, всё получил",
+            ]
+        let start = Calendar.current.date(bySettingHour: 10, minute: 0, second: 0, of: Date()) ?? Date()
         for (i, s) in models.enumerated() {
             var body = Payload(text: s)
             if s.hasPrefix("https://") { body.items[0].append(Flavor(BoardType.URL.rawValue, Data(s.utf8))) }
@@ -71,31 +79,53 @@ enum Preview {
                     [Flavor(BoardType.fileURL.rawValue, URL(fileURLWithPath: "/example/" + s).dataRepresentation)]
                 ])
             }
-            try lib.insert(body, prefs: p, date: Date().addingTimeInterval(-2400 + Double(i) * 150))
+            try lib.insert(body, prefs: p, date: start.addingTimeInterval(Double(i) * 150))
         }
-        let folders = [
-            Folder(
-                name: "Переписка",
-                snippets: [
-                    Snippet(
-                        name: "Ответ на письмо",
-                        text:
-                            "Добрый день\n\nСпасибо за материалы, вернусь с ответом к вечеру\n\nС уважением,\nМихаил"
-                    ),
-                    Snippet(name: "Подпись", text: "С уважением,\nМихаил"),
-                    Snippet(name: "Встреча", text: "Подойдёт четверг в 11:30?"),
-                ]),
-            Folder(
-                name: "Работа",
-                snippets: [
-                    Snippet(name: "Дата", text: "{{date:dd.MM.yyyy}}", macros: true),
-                    Snippet(name: "Ссылка", text: "[{{cursor}}]({{clipboard}})", macros: true),
-                ]),
-            Folder(name: "Адреса", snippets: [Snippet(name: "Улица", text: "Лесная улица")]),
-        ]
+        let folders =
+            english
+            ? [
+                Folder(
+                    name: "Email",
+                    snippets: [
+                        Snippet(
+                            name: "Quick reply",
+                            text:
+                                "Hi,\n\nThanks for sending the files. I’ll take a look and get back to you this afternoon.\n\nBest,\nAlex"
+                        ),
+                        Snippet(name: "Signature", text: "Best,\nAlex"),
+                        Snippet(name: "Meeting", text: "Does Thursday at 11:30 work for you?"),
+                    ]),
+                Folder(
+                    name: "Work",
+                    snippets: [
+                        Snippet(name: "Date", text: "{{date:yyyy-MM-dd}}", macros: true),
+                        Snippet(name: "Link", text: "[{{cursor}}]({{clipboard}})", macros: true),
+                    ]),
+                Folder(name: "Addresses", snippets: [Snippet(name: "Street", text: "84 Pine Street")]),
+            ]
+            : [
+                Folder(
+                    name: "Переписка",
+                    snippets: [
+                        Snippet(
+                            name: "Ответ на письмо",
+                            text:
+                                "Добрый день\n\nСпасибо за материалы, вернусь с ответом к вечеру\n\nС уважением,\nМихаил"
+                        ),
+                        Snippet(name: "Подпись", text: "С уважением,\nМихаил"),
+                        Snippet(name: "Встреча", text: "Подойдёт четверг в 11:30?"),
+                    ]),
+                Folder(
+                    name: "Работа",
+                    snippets: [
+                        Snippet(name: "Дата", text: "{{date:dd.MM.yyyy}}", macros: true),
+                        Snippet(name: "Ссылка", text: "[{{cursor}}]({{clipboard}})", macros: true),
+                    ]),
+                Folder(name: "Адреса", snippets: [Snippet(name: "Улица", text: "Лесная улица")]),
+            ]
         try lib.saveFolders(folders)
         let app = try Session(library: lib, board: NSPasteboard.withUniqueName(), defaults: nil, demo: true)
-        app.prefs.language = .ru
+        app.prefs.language = english ? .en : .ru
         return app
     }
     static func export(to dir: URL) throws {
@@ -169,7 +199,7 @@ enum Preview {
             app.needsAccessibility = false
             settings.show(.about)
             let example = AppRelease(
-                identifier: "preview", version: "1.0.3", build: 4, size: 1, sha256: Data(count: 32))
+                identifier: "preview", version: "1.0.4", build: 5, size: 1, sha256: Data(count: 32))
             for (name, state) in [
                 ("check", AppUpdater.Status.checking), ("available", .available(example)), ("current", .current),
                 ("offline", .failed(.connection)),
@@ -211,7 +241,7 @@ enum Preview {
         app.updater.preview(
             .available(
                 AppRelease(
-                    identifier: "preview", version: "1.0.3", build: 4, size: 1, sha256: Data(count: 32))))
+                    identifier: "preview", version: "1.0.4", build: 5, size: 1, sha256: Data(count: 32))))
         try snapshot(settings.window, "english-update")
         app.updater.preview(.idle)
         settings.window.setFrame(frame, display: false)
@@ -240,6 +270,19 @@ enum Preview {
         newEditor.window.orderOut(nil)
         try emptySession.finish()
         try app.finish()
-        print("Rendered both appearances in isolated session")
+        let english = try demo(english: true)
+        let englishPanel = SearchPanel(english)
+        let englishEditor = EditorWindow(english)
+        for theme in [Theme.light, Theme.dark] {
+            english.prefs.theme = theme
+            englishPanel.open(.main)
+            try snapshot(englishPanel.window, theme.rawValue + "-panel-en", content: true)
+            englishPanel.hide()
+            englishEditor.show()
+            try snapshot(englishEditor.window, theme.rawValue + "-editor-en")
+            englishEditor.window.orderOut(nil)
+        }
+        try english.finish()
+        print("Rendered both appearances in isolated sessions")
     }
 }

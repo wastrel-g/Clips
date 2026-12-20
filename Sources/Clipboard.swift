@@ -91,30 +91,107 @@ extension Payload {
             }
         }
     }
-    var text: String? {
-        let parts = items.compactMap { group -> String? in
-            for type in [BoardType.string, .URL] {
-                if let flavor = group.first(where: { $0.type == type.rawValue }),
-                    let value = String(data: flavor.bytes, encoding: .utf8), !value.isEmpty
-                {
-                    return value
-                }
+    static func localFile(_ bytes: Data) -> URL? {
+        guard let url = URL(dataRepresentation: bytes, relativeTo: nil), url.isFileURL,
+            (url.host ?? "").isEmpty || url.host == "localhost"
+        else { return nil }
+        return url
+    }
+    /// Never ask WebKit to render copied markup or load external resources.
+    private static func markupText(_ bytes: Data) -> String? {
+        guard bytes.count <= 2 * mebibyte, let html = String(data: bytes, encoding: .utf8),
+            html.range(of: "<!ENTITY", options: .caseInsensitive) == nil,
+            let doc = try? XMLDocument(xmlString: html, options: [.documentTidyHTML, .nodeLoadExternalEntitiesNever]),
+            let root = doc.rootElement()
+        else { return nil }
+        var result = ""
+        var pending = [root as XMLNode]
+        while let node = pending.popLast() {
+            if node.kind == .text {
+                if let value = node.stringValue { result += value }
+            } else if node.kind == .element {
+                let tag = node.name?.lowercased() ?? ""
+                if ["head", "script", "style", "template", "noscript"].contains(tag) { continue }
+                if ["br", "p", "div", "li", "tr"].contains(tag), !result.isEmpty { result += "\n" }
+                if let children = node.children { pending.append(contentsOf: children.reversed()) }
             }
-            if let bytes = group.first(where: { $0.type == BoardType.rtf.rawValue })?.bytes,
-                bytes.count <= 2 * mebibyte,
-                let value = NSAttributedString(rtf: bytes, documentAttributes: nil)?.string, !value.isEmpty
-            {
-                return value
-            }
-            return nil
         }
+        result = result.trimmingCharacters(in: .newlines)
+        return result.isEmpty ? nil : result
+    }
+    private static func string(_ group: [Flavor], _ type: BoardType) -> String? {
+        guard let f = group.first(where: { $0.type == type.rawValue }), let s = String(data: f.bytes, encoding: .utf8),
+            !s.isEmpty
+        else { return nil }
+        return s
+    }
+    private static func plainText(_ group: [Flavor]) -> String? {
+        if let s = string(group, .string) ?? string(group, .URL) { return s }
+        for f in group where f.bytes.count <= 2 * mebibyte {
+            let value: String?
+            switch BoardType(f.type) {
+            case .rtf: value = NSAttributedString(rtf: f.bytes, documentAttributes: nil)?.string
+            case .rtfd: value = NSAttributedString(rtfd: f.bytes, documentAttributes: nil)?.string
+            case .html: value = markupText(f.bytes)
+            default: continue
+            }
+            if let value, !value.isEmpty { return value }
+        }
+        return nil
+    }
+    var text: String? {
+        let parts = items.compactMap(Self.plainText)
         guard !parts.isEmpty, parts.count == items.count else { return nil }
         return parts.joined(separator: "\n")
     }
-    var summary: String {
-        if concealed { return "" }
-        if kind == .files { return String(fileURLs.map(\.lastPathComponent).joined(separator: ", ").prefix(10000)) }
-        return String((text ?? "").prefix(10000))
+    var indexDetails: (title: String, other: String?, plain: Bool, address: String?, kinds: [Kind]) {
+        guard !concealed else { return ("", nil, false, nil, []) }
+        var parts = [String]()
+        var extra = [String]()
+        var kinds = [Kind]()
+        var plain = true
+        var address: String?
+        for group in items {
+            let type = Payload([group]).kind
+            if !kinds.contains(type) { kinds.append(type) }
+            let name = group.first(where: { $0.type == BoardType.fileURL.rawValue }).flatMap {
+                Self.localFile($0.bytes)?.lastPathComponent
+            }
+            let value = Self.plainText(group)
+            if value == nil { plain = false }
+            if let name {
+                parts.append(name)
+                if let value, value != name { extra.append(value) }
+            } else if let value {
+                parts.append(value)
+            }
+            if let link = Self.string(group, .URL), link != value {
+                if items.count == 1 && link.utf8.count <= 8192 {
+                    address = link
+                    if let host = URL(string: link)?.host, let value, !value.localizedCaseInsensitiveContains(host) {
+                        parts[parts.count - 1] += "  " + host
+                    }
+                } else {
+                    extra.append(link)
+                }
+            }
+        }
+        let title = parts.joined(separator: kinds == [.files] ? ", " : "\n").shortened(10000)
+        return (title, extra.isEmpty ? nil : extra.joined(separator: "\n").shortened(10000), plain, address, kinds)
+    }
+    var summary: String { indexDetails.title }
+    var filesAvailable: Bool {
+        let references = items.flatMap { $0 }.filter { BoardType($0.type) == .fileURL }
+        return references.allSatisfy { item in
+            guard let url = Self.localFile(item.bytes),
+                let values = try? url.resourceValues(forKeys: [
+                    .isReadableKey, .isUbiquitousItemKey, .ubiquitousItemDownloadingStatusKey,
+                ]),
+                values.isReadable == true
+            else { return false }
+            return values.isUbiquitousItem != true || values.ubiquitousItemDownloadingStatus == .current
+                || values.ubiquitousItemDownloadingStatus == .downloaded
+        }
     }
     func plain() throws -> Payload {
         guard let value = text, !value.isEmpty else { throw Issue.noText }
@@ -223,14 +300,14 @@ struct BoardMonitor {
                     && !result.contains(where: { $0.type == BoardType.png.rawValue }),
                     let png = read(.png), !png.isEmpty
                 {
-                    consumed += png.count + 64
-                    guard consumed <= limit else { throw Issue.tooLarge }
+                    consumed += png.count
+                    guard consumed <= limit else { throw Issue.size(consumed, limit) }
                     result.append(Flavor(BoardType.png.rawValue, png))
                     continue
                 }
                 guard let data = read(t), !data.isEmpty else { continue }
-                consumed += data.count + 64
-                guard consumed <= limit else { throw Issue.tooLarge }
+                consumed += data.count
+                guard consumed <= limit else { throw Issue.size(consumed, limit) }
                 result.append(Flavor(key.rawValue, data))
             }
             return result
@@ -269,8 +346,8 @@ struct BoardMonitor {
             guard list.count <= 1000 else { throw Issue.tooLarge }
             groups = try list.map {
                 let data = URL(fileURLWithPath: $0).dataRepresentation
-                consumed += data.count + 64
-                guard consumed <= limit else { throw Issue.tooLarge }
+                consumed += data.count
+                guard consumed <= limit else { throw Issue.size(consumed, limit) }
                 return [Flavor(BoardType.fileURL.rawValue, data)]
             }
         }
@@ -279,15 +356,20 @@ struct BoardMonitor {
             if allTypes.contains(where: accept) { throw Issue.changed }
             return nil
         }
+        guard entries.count <= 1 || groups.count == entries.count else {
+            throw Issue.incomplete(groups.count, entries.count)
+        }
         let origin = sources.first ?? active
         let secret = allTypes.contains(.secret) || allTypes.contains(BoardType("com.agilebits.onepassword"))
         return Payload(groups, source: origin.map { String($0.prefix(255)) }, concealed: secret, remote: remote)
     }
 
-    mutating func write(_ value: Payload, to board: NSPasteboard, expected: Int? = nil) throws {
+    mutating func write(_ value: Payload, to board: NSPasteboard, expected: Int? = nil, localOnly: Bool = false) throws
+    {
         let items = try value.objects()
         if let expected, board.changeCount != expected { throw Issue.changed }
-        let own = board.clearContents()
+        let own =
+            (localOnly || value.concealed) ? board.prepareForNewContents(with: .currentHostOnly) : board.clearContents()
         count = own
         guard board.writeObjects(items) else { throw Issue.write }
         count = board.changeCount

@@ -26,7 +26,10 @@ final class AppUpdater: ObservableObject {
             case .available(let item):
                 return localized("Доступна версия \(item.version)", "Version \(item.version) is available")
             case .downloading(let version): return localized("Загрузка Clips ", "Downloading Clips ") + version
-            case .ready: return localized("Установка после завершения работы", "Ready to install when Clips is idle")
+            case .ready:
+                return localized(
+                    "Закройте поиск и завершите редактирование для установки",
+                    "Close search and finish editing to install")
             case .installing(let version): return localized("Установка Clips ", "Installing Clips ") + version
             case .installed(let version): return localized("Установлена версия ", "Updated to version ") + version
             case .failed(let reason):
@@ -40,6 +43,7 @@ final class AppUpdater: ObservableObject {
                     return localized("Нужна более новая версия macOS", "A newer version of macOS is required")
                 case .install: return localized("Не удалось заменить Clips", "Couldn’t replace Clips")
                 case .restart: return localized("Не удалось перезапустить Clips", "Couldn’t relaunch Clips")
+                case .notReady: return localized("Установка отложена", "Installation deferred")
                 case .save: return localized("Сначала сохраните изменения", "Save your changes first")
                 }
             }
@@ -70,6 +74,18 @@ final class AppUpdater: ObservableObject {
         self.fetch = fetch
         automatic = defaults?.bool(forKey: Self.preference) ?? false
         due = defaults?.object(forKey: Self.nextCheck) as? Date ?? .distantPast
+    }
+
+    var isInstalling: Bool {
+        if case .installing = status { return true }
+        return false
+    }
+    func later() {
+        guard case .ready = status, let pending else { return }
+        self.pending = nil
+        status = .available(pending.release)
+        if automatic { schedule(after: 86400) }
+        background = false
     }
 
     func setAutomatic(_ enabled: Bool) {
@@ -104,7 +120,12 @@ final class AppUpdater: ObservableObject {
             status = .installing(staged.release.version)
             task = Task {
                 do {
+                    guard !Task.isCancelled else { return }
+                    guard canRestart?(background) == true else { throw UpdateError.notReady }
                     try await install(staged, background)
+                } catch UpdateError.notReady {
+                    pending = staged
+                    status = .ready(staged.release.version)
                 } catch {
                     fail(error, fallback: .install)
                 }

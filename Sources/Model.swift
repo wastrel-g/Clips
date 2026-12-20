@@ -1,9 +1,14 @@
 import CryptoKit
 import Foundation
+import os
 
 enum Language: String, Codable, CaseIterable {
     case automatic, ru, en
-    static var current: Language = .automatic
+    private static let state = OSAllocatedUnfairLock(initialState: Language.automatic)
+    static var current: Language {
+        get { state.withLock { $0 } }
+        set { state.withLock { $0 = newValue } }
+    }
     static var russian: Bool {
         current == .ru || (current == .automatic && Locale.preferredLanguages.first?.hasPrefix("ru") == true)
     }
@@ -13,11 +18,27 @@ func localized(_ ru: String, _ en: String) -> String { Language.russian ? ru : e
 let mebibyte = 1_048_576
 
 enum Issue: LocalizedError {
-    case importFile, importOpen
+    case importFile, importOpen, conflict, unavailableFile
+    case incomplete(Int, Int)
+    case size(Int, Int)
+    case busy, recovery
+    case xml(String)
     case storage, key, read, write, noText, noSelection, changed, tooLarge, format, duplicate, expression, permission,
         missing, target, tooBusy, shortcut, privacy, invalidUpdate
     var errorDescription: String? {
         switch self {
+        case .conflict: return localized("Оставьте одну клавишу действия", "Hold only one action key")
+        case .busy: return localized("Дождитесь завершения выбора", "Finishing the previous selection")
+        case .recovery: return localized("Библиотека открыта только для чтения", "This library is read-only")
+        case .xml(let reason): return reason
+        case .unavailableFile: return localized("Исходный файл недоступен", "The original file is unavailable")
+        case .incomplete(let count, let total):
+            return localized(
+                "Группа пропущена. Доступно \(count) из \(total)",
+                "Group skipped. Only \(count) of \(total) items available")
+        case .size(let required, let available):
+            return localized(
+                "Нужно \(required) байт. Лимит \(available) байт", "Needs \(required) bytes. Limit \(available) bytes")
         case .importFile: return localized("Выберите исходную базу Clipy", "Choose the original Clipy database")
         case .importOpen:
             return localized(
@@ -42,7 +63,8 @@ enum Issue: LocalizedError {
         case .expression:
             return localized(
                 "Проверьте подстановки и наличие текста для шаблона", "Check the placeholders and available text")
-        case .permission: return localized("Запись скопирована, для вставки нажмите ⌘V", "Copied, press ⌘V to paste")
+        case .permission:
+            return localized("Автовставка недоступна. Нажмите ⌘V", "Automatic paste unavailable. Press ⌘V.")
         case .missing: return localized("Запись больше недоступна", "Item is no longer available")
         case .target:
             return localized(
@@ -184,6 +206,10 @@ struct Preferences: Codable, Equatable {
     var updateDirectory: URL?
     var lastChecked: Date?
     var pausedUntil: Date?
+    // Optional additions keep preferences from 1.0.x decodable.
+    var schema: Int? = 2
+    var localOnly: Bool?
+    var skipUnattributedScreenshots: Bool?
 
     func modifier(for verb: Verb) -> KeyMod { modifiers[verb.rawValue] ?? .none }
 
@@ -196,7 +222,7 @@ struct Preferences: Codable, Equatable {
 
     func action(_ keys: Set<KeyMod>) throws -> Verb? {
         let active = keys.subtracting([.none])
-        guard active.count <= 1 else { throw Issue.duplicate }
+        guard active.count <= 1 else { throw Issue.conflict }
         guard let key = active.first else { return nil }
         let matches = Verb.allCases.filter { modifier(for: $0) == key }
         guard matches.count <= 1 else { throw Issue.duplicate }
@@ -246,7 +272,8 @@ struct Payload: Codable, Equatable {
     init(text: String, concealed: Bool = false) {
         self.init([[Flavor("public.utf8-plain-text", Data(text.utf8))]], concealed: concealed)
     }
-    var byteCount: Int { items.reduce(0) { $0 + $1.reduce(0) { $0 + $1.bytes.count + $1.type.utf8.count + 32 } } }
+    /// Per-copy limits count the bytes of all accepted representations, without storage overhead.
+    var byteCount: Int { items.reduce(0) { $0 + $1.reduce(0) { $0 + $1.bytes.count } } }
     var fingerprint: Data {
         var hash = SHA256()
         func addLength(_ n: Int) {
@@ -300,9 +327,48 @@ struct Clip: Identifiable, Codable, Equatable {
     var source: String?
     var thumbnail: Data?
     var recognized: String?
+    var copiedAt: Date?
+    // A repeat may reuse the row ID. A pending removal applies only to the copy that was seen.
+    var copyID: UUID?
+    var captureID: UUID { copyID ?? id }
+    var supportsUndo: Bool { !hidden && footprint <= 16 * mebibyte }
+    var imageRevision: Data?
+    var imageItems: [Int]?
+    var scannedImages: Int?
+    var objectCount: Int?
+    var offersPlain: Bool?
+    var address: String?
+    var indexedText: String?
+    var groupKinds: [Kind]?
     private(set) var searchIndex: Data?
+    private var firstLine: String?
+    private(set) var shortTitle: String?
+    var supportsPlain: Bool { offersPlain ?? [.text, .rtf, .url].contains(kind) }
+    var searchBody: String {
+        [title, indexedText, address, recognized, source].compactMap { $0 }.joined(separator: "\n")
+    }
+    var typeLabel: String {
+        if hidden { return label }
+        guard let count = objectCount, count > 1 else { return kind.name }
+        return "\(count) " + (groupKinds ?? [kind]).map(\.name).joined(separator: ", ")
+    }
+
+    mutating func indexPayload(_ payload: Payload) {
+        guard !hidden else { return }
+        let info = payload.indexDetails
+        title = info.title
+        offersPlain = info.plain
+        objectCount = payload.items.count
+        address = info.address
+        indexedText = info.other
+        groupKinds = info.kinds
+        let images = Media.candidates(payload)
+        imageItems = images.isEmpty ? nil : images
+    }
     private enum CodingKeys: String, CodingKey {
         case id, created, lastUse, date, digest, size, title, kind, hidden, source, thumbnail, recognized
+        case copiedAt, copyID, imageRevision, imageItems, scannedImages, objectCount, offersPlain, address, indexedText,
+            groupKinds
     }
 
     mutating func prepareSearch() {
@@ -310,21 +376,26 @@ struct Clip: Identifiable, Codable, Equatable {
             searchIndex = nil
             return
         }
-        let value = [title, recognized ?? "", source ?? ""].joined(separator: "\n")
-        searchIndex = SearchWords.normalize(value)
+        searchIndex = SearchWords.normalize(searchBody)
+        firstLine = Self.line(title)
+        shortTitle = firstLine?.shortened(160)
     }
-
+    private static func line(_ value: String) -> String? {
+        let line = value.drop(while: \.isWhitespace).prefix { !$0.isNewline }
+        return line.isEmpty ? nil : String(line)
+    }
     var label: String {
         if hidden { return localized("Конфиденциальная запись", "Confidential item") }
-        let first = title.trimmingCharacters(in: .whitespacesAndNewlines).prefix { !$0.isNewline }
-        return first.isEmpty ? kind.name : String(first)
+        if let firstLine { return firstLine }
+        if searchIndex != nil { return kind.name }
+        return Self.line(title) ?? kind.name
     }
     var icon: String { hidden ? "lock" : kind.symbol }
     func matches(_ words: SearchWords) -> Bool {
         guard !words.parts.isEmpty else { return true }
         guard !hidden else { return false }
         let body =
-            searchIndex ?? SearchWords.normalize([title, recognized ?? "", source ?? ""].joined(separator: "\n"))
+            searchIndex ?? SearchWords.normalize(searchBody)
         return words.parts.allSatisfy {
             !$0.folded.isEmpty && (body.range(of: $0.folded) != nil || kind.name.localizedStandardContains($0.text))
         }
@@ -343,6 +414,14 @@ struct Folder: Identifiable, Codable, Equatable {
     var enabled = true
     var shortcut: KeyChord?
     var snippets: [Snippet] = []
+    var displayName: String {
+        guard name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return name }
+        let fallback = localized("Без названия", "Untitled")
+        if let item = snippets.first(where: { !$0.name.isEmpty }) {
+            return fallback + " (" + item.name.clipped(24) + ")"
+        }
+        return fallback
+    }
     var hotKeyID: String { "folder." + id.uuidString }
 }
 extension String {

@@ -90,13 +90,13 @@ final class SettingsWindow: NSObject, NSToolbarDelegate {
         window.contentView = host
         let preferred: CGFloat
         switch p {
-        case .general: preferred = session.showsPasteSettings ? 522 : 462
+        case .general: preferred = session.showsPasteSettings ? 550 : 462
         case .about: preferred = 380
-        case .menu: preferred = 630
+        case .menu: preferred = 705
         case .shortcuts: preferred = 698
-        case .types: preferred = 503
-        case .history: preferred = 488
-        case .privacy: preferred = 540
+        case .types: preferred = 580
+        case .history: preferred = 530
+        case .privacy: preferred = 584
         }
         let visible = (window.screen ?? NSScreen.main)?.visibleFrame ?? window.frame
         var rect = window.frame
@@ -260,7 +260,13 @@ struct ShortcutControl: View {
         do {
             try session.setShortcut(id, chord: value)
             problem = nil
-        } catch { problem = error.localizedDescription }
+        } catch {
+            if let value, let owner = session.shortcutOwner(value, except: id) {
+                problem = localized("Сочетание занято. \(owner)", "Shortcut in use by \(owner)")
+            } else {
+                problem = error.localizedDescription
+            }
+        }
     }
 }
 

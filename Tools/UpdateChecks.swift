@@ -12,7 +12,7 @@ private final class FixtureProtocol: URLProtocol {
                 request.value(forHTTPHeaderField: "Cookie") == nil,
                 request.value(forHTTPHeaderField: "Authorization") == nil,
                 url == AppRelease.feed
-                    || url.absoluteString == "https://github.com/wastrel-g/Clips/releases/download/v1.0.2/Clips.zip"
+                    || url.absoluteString == "https://github.com/wastrel-g/Clips/releases/download/v1.0.3/Clips.zip"
             else { throw UpdateError.invalid }
             let file = UpdateChecks.root.appendingPathComponent("release").appendingPathComponent(url.lastPathComponent)
             let data = try Data(contentsOf: file)
@@ -30,37 +30,79 @@ private final class FixtureProtocol: URLProtocol {
 
 enum UpdateChecks {
     static let root = Bundle.main.bundleURL.deletingLastPathComponent().deletingLastPathComponent()
-    static let automatic = root.lastPathComponent == "automatic"
+    static let fault = ["crash", "database", "hang", "late"].contains(root.lastPathComponent)
+    static let automatic = !["manual", "interactive"].contains(root.lastPathComponent)
     static let interactive = root.lastPathComponent == "interactive"
     static let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
 
     @MainActor static func session() throws -> Session {
         guard Bundle.main.bundleIdentifier?.hasPrefix("dev.wstrl.Clips.updatecheck.") == true,
-            ["automatic", "manual", "interactive"].contains(root.lastPathComponent)
+            ["automatic", "manual", "interactive", "legacy", "crash", "database", "hang", "late", "delayed", "later"]
+                .contains(root.lastPathComponent)
         else { throw UpdateError.location }
         let defaults = UserDefaults.standard
+        #if UPDATED_FIXTURE
+            switch root.lastPathComponent {
+            case "crash": exit(42)
+            case "database": throw Issue.read
+            case "hang": Thread.sleep(forTimeInterval: 65)
+            default: break
+            }
+        #endif
         let file = root.appendingPathComponent("test.sqlite")
         let vault = try Vault(url: file, key: SymmetricKey(data: Data(repeating: 3, count: 32)))
         let library = try Library(vault)
         #if !UPDATED_FIXTURE
-            guard version == "1.0.1" else { throw UpdateError.invalid }
+            guard version == "1.0.2" else { throw UpdateError.invalid }
             defaults.set(automatic, forKey: "updates.automatic")
             try library.insert(Payload(text: "example"), prefs: Preferences())
-            try library.saveFolders([Folder(name: "Saved")])
+            try library.saveFolders([Folder(name: "Saved", snippets: [Snippet(name: "Greeting", text: "hello")])])
         #endif
         let updater = AppUpdater(defaults: defaults) { url, limit in
             let configuration = URLSessionConfiguration.ephemeral
             configuration.protocolClasses = [FixtureProtocol.self]
             return try await ReleaseDownload.fetch(url, limit: limit, configuration: configuration)
         }
-        let session = try Session(
-            library: library, board: .withUniqueName(), defaults: defaults, demo: true, updater: updater)
+        #if ORIGINAL_FIXTURE
+            let session = try Session(
+                library: library, board: .withUniqueName(), defaults: defaults, demo: true, updater: updater)
+        #else
+            let supervised = UpdateRelaunch(arguments: CommandLine.arguments)?.supervised == true
+            let session = try Session(
+                library: library, board: .withUniqueName(), defaults: defaults, demo: true, updater: updater,
+                startingUpdate: supervised)
+        #endif
         #if !UPDATED_FIXTURE
             session.prefs.language = .ru
             session.prefs.maxItems = 41
             session.prefs.clearOnQuit = true
+            if root.lastPathComponent == "late" {
+                session.prefs.clearEvery = 300
+                defaults.set(Date.distantPast, forKey: "clearDeadline")
+            }
+            if fault { try Data(contentsOf: file).write(to: root.appendingPathComponent("original.sqlite")) }
         #endif
         return session
+    }
+
+    @MainActor static func beforeAcknowledgement() throws {
+        #if UPDATED_FIXTURE
+            if root.lastPathComponent == "late" { throw UpdateError.restart }
+        #endif
+    }
+
+    @MainActor private static func diskIsIntact(_ session: Session) -> Bool {
+        do {
+            let file = root.appendingPathComponent("test.sqlite")
+            guard try Data(contentsOf: file) == Data(contentsOf: root.appendingPathComponent("original.sqlite")),
+                !session.blocked
+            else { return false }
+            let library = try Library(Vault(url: file, key: SymmetricKey(data: Data(repeating: 3, count: 32))))
+            guard let first = library.records.first, try library.payload(first.id).text == "example",
+                try library.folders().first?.snippets.first?.text == "hello"
+            else { return false }
+            return true
+        } catch { return false }
     }
 
     @MainActor private static func finish(_ message: String) {
@@ -74,11 +116,22 @@ enum UpdateChecks {
     @MainActor static func start(_ session: Session, relaunched: UpdateRelaunch?, aboutWindow: NSWindow?) {
         let updater = session.updater
         session.startTimers()
+        #if !UPDATED_FIXTURE && !ORIGINAL_FIXTURE
+            if ["delayed", "later"].contains(root.lastPathComponent) {
+                let check = updater.canRestart
+                var count = 0
+                updater.canRestart = { mode in
+                    count += 1
+                    if count == 2 || self.root.lastPathComponent == "later" { return false }
+                    return check?(mode) == true
+                }
+            }
+        #endif
         Task {
             #if UPDATED_FIXTURE
-                guard let relaunched, relaunched.background == automatic, version == "1.0.2",
-                    updater.status == .installed("1.0.2"), updater.automatic == automatic,
-                    session.history.first?.title == "example", session.folders.first?.name == "Saved",
+                guard let relaunched, relaunched.background == automatic, version == "1.0.3",
+                    updater.status == .installed("1.0.3"), updater.automatic == automatic,
+                    session.history.first?.title == "example", session.folders.first?.snippets.first?.text == "hello",
                     session.prefs.clearOnQuit, session.prefs.maxItems == 41,
                     (try? String(contentsOf: root.appendingPathComponent("previous"), encoding: .utf8))
                         == String(relaunched.previousPID),
@@ -97,6 +150,24 @@ enum UpdateChecks {
                             to: root.appendingPathComponent("updated.png"))
                     }
                 }
+                if fault {
+                    finish("FAIL expected a failed startup")
+                    return
+                }
+                if root.lastPathComponent != "legacy" {
+                    guard relaunched.supervised else {
+                        finish("FAIL missing supervisor")
+                        return
+                    }
+                    for _ in 0..<50 {
+                        if getpgid(relaunched.previousPID) == -1 && errno == ESRCH { break }
+                        try? await Task.sleep(nanoseconds: 100_000_000)
+                    }
+                    guard getpgid(relaunched.previousPID) == -1 && errno == ESRCH else {
+                        finish("FAIL previous app still running")
+                        return
+                    }
+                }
                 updater.check()
             #else
                 try? Data(String(getpid()).utf8).write(to: root.appendingPathComponent("previous"))
@@ -109,16 +180,34 @@ enum UpdateChecks {
             for _ in 0..<(interactive ? 3000 : 350) {
                 try? await Task.sleep(nanoseconds: 100_000_000)
                 if case .failed(let reason) = updater.status {
+                    if fault, reason == .restart, (try? InstalledApp(at: Bundle.main.bundleURL).version) == "1.0.2",
+                        session.history.first?.title == "example", session.folders.first?.name == "Saved",
+                        diskIsIntact(session)
+                    {
+                        finish("PASS restored prior build after \(root.lastPathComponent) with original data\n")
+                        return
+                    }
                     finish("FAIL \(reason)")
                     return
                 }
                 #if UPDATED_FIXTURE
                     if case .current = updater.status {
                         finish(
-                            "PASS \(root.lastPathComponent) 1.0.1 to 1.0.2, new process, data retained, up to date\n")
+                            "PASS \(root.lastPathComponent) 1.0.2 to 1.0.3, new process, data retained, up to date\n")
                         return
                     }
                 #else
+                    #if !ORIGINAL_FIXTURE
+                        if root.lastPathComponent == "later", case .ready = updater.status {
+                            updater.later()
+                            if case .available = updater.status {
+                                finish("PASS defer staged update\n")
+                            } else {
+                                finish("FAIL could not defer")
+                            }
+                            return
+                        }
+                    #endif
                     if !interactive && !automatic, case .available = updater.status { updater.download() }
                 #endif
             }
