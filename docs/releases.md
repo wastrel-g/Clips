@@ -26,6 +26,12 @@ Use the same Mac, OS, SDK and power settings for both revisions. Pause heavy bui
 
 A manual release can be distributed without touching the signed channel. Run `make preflight` and package only `Clips-Installer.zip`, `Clips.dmg`, `Clips.zip` and their three-line `SHA256SUMS`. Use a clean staging directory. Never include a previous build’s feed. Keep the existing signed release as GitHub’s “Latest” so the stable feed URL still resolves. Link manual downloads by their exact tag. Include the **Clear on quit** warning and migration boundary, then verify every public archive, digest and signature described below. A manually installed newer version ignores an authenticated channel entry only when its version and build are both older. Verification errors and inconsistent version pairs still fail.
 
+### Promoting an existing manual release
+
+Use the original tested checkout and packages. Compare all three public downloads byte for byte with the preflight outputs and run `Tools/Package.sh verify`. Repackaging changes the ZIP digest. If the application has changed, prepare a new version and build instead.
+
+For identical packages, run `make build/sign-update build/verify-feed`, then `build/sign-update build/Clips.app/Contents/Info.plist build/Clips.zip build/Clips-update.json` and `make checksums verify-checksums`. Upload only the signed feed and the new checksum file. Verify the versioned downloads before changing Latest. Update the release notes, switch Latest and check the public feed with the previous client.
+
 ## Signed release files
 
 On the release Mac, run `make update-feed`. The command repeats preflight, packages the universal app, signs the final update metadata in Keychain and generates `SHA256SUMS`. It stops on a public key mismatch. The default build uses local ad hoc code signing.

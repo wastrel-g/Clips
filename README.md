@@ -29,9 +29,9 @@ To find a link you copied earlier, press <kbd>⇧⌘V</kbd> and type part of the
 
 The installer follows your Mac’s language and keeps any existing copy in place. Clips 1.1 supports English, Russian, German, Italian, Japanese, Ukrainian, Brazilian Portuguese and Simplified Chinese. Choose a language in General or follow macOS.
 
-**Already using Clips?** For 1.1.1, turn off **Clear on quit** in **History** before quitting. [Replace the app in Finder](docs/README.en.md#updating-clips) using the [1.1.1 disk image](https://github.com/wastrel-g/Clips/releases/download/v1.1.1/Clips.dmg). The installer keeps any existing app in place. If you might need to go back, back up your closed library and keep its Keychain key. Older versions cannot open the migrated snippet store.
+**Updating to 1.1.1?** In Clips 1.0.2 or later, open **About → Check for Updates**. Choose **Install and Restart** (**Download Update** in 1.0.2). Clips checks the signature and archive before installing. [Update instructions and manual installation](docs/README.en.md#updating-clips) cover older copies and the DMG.
 
-This build is for manual installation. In-app checks still follow the separate signed [update channel](docs/README.en.md#updating-clips).
+If you may need to go back, back up your closed library and keep its Keychain key before updating. Older versions cannot open the migrated snippet store. For manual replacement, turn off **Clear on quit** in **History** before quitting to keep your entries.
 
 Allow clipboard reading if macOS asks. To set up [automatic paste](docs/README.en.md#automatic-paste), go to **General** in Clips, turn on **Paste automatically after selection** and click **Set up automatic paste**. You can always paste manually with <kbd>⌘V</kbd>.
 

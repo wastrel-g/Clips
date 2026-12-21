@@ -26,11 +26,11 @@ In an app without permission, select a result in Clips and press <kbd>⌘V</kbd>
 
 ## Updating Clips
 
-**Install 1.1.1 manually** using the DMG instructions below. The installer leaves existing copies untouched. In-app checks follow the separate signed update channel.
+**Clips 1.1.1 is available through the signed in-app update.** The standalone installer leaves existing copies untouched. For manual replacement, use the DMG instructions below.
 
 If you might need to go back, save a copy of the closed [library folder](#local-storage) and keep its original Keychain key before launching the new app. Clips moves existing snippets to a new storage format after confirming startup. An empty library switches when you save snippets. Older versions can’t open the migrated database. If migration fails, the original data remains available. Check free space and Keychain access before retrying.
 
-**In Clips 1.0.2 or later**, open **About** and click **Check for Updates**. Choose **Download Update** in 1.0.2 or **Install and Restart** in newer versions. Clips downloads and verifies the archive, installs it and reopens About with the new version and build number. If you have the latest release, Clips says **You’re up to date**.
+**In Clips 1.0.2 or later**, open **About** and click **Check for Updates**. Choose **Download Update** in 1.0.2 or **Install and Restart** in newer versions. Clips downloads and verifies the archive, installs it and reopens About with the new version. Click **Copy version** to include the build number in a support request. If you have the latest release, Clips says **You’re up to date**.
 
 **Install updates automatically** checks immediately and then daily while Clips runs. A background update waits for the current paste, import, edit or search to finish. Choose **Later** to defer a staged update. Restarting through the updater keeps your history even when **Clear on quit** is enabled.
 
