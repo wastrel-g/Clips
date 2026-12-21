@@ -3,6 +3,8 @@ import CryptoKit
 
 @MainActor
 func checkMigration(_ directory: URL) throws {
+    try checkCaptureTransactions(directory)
+    try checkFullHistory(directory.appendingPathComponent("full.sqlite"))
     try checkHistoryLayout(directory)
     let path = directory.appendingPathComponent("migration.sqlite")
     let key = SymmetricKey(size: .bits256)
@@ -400,5 +402,169 @@ private func checkHistoryLayout(_ directory: URL) throws {
         try expect(
             try lib.recovering && lib.unreadable == 1 && lib.records.count == 20
                 && v.hasLegacyLayout() && Data(contentsOf: damaged) == corrupted, "original protected during recovery")
+    }
+}
+
+private func checkFullHistory(_ path: URL) throws {
+    let key = SymmetricKey(size: .bits256)
+    let vault = try Vault(url: path, key: key)
+    let lib = try Library(vault)
+    var prefs = Preferences()
+    prefs.maxItems = 3
+    prefs.sort = .created
+    try lib.confirmLaunch()
+    try lib.apply(prefs)
+    let a = try unwrap(lib.insert(Payload(text: "a"), prefs: prefs))
+    let b = try unwrap(lib.insert(Payload(text: "b"), prefs: prefs))
+    try lib.setPinned(true, captureID: b, prefs: prefs)
+    let c = try unwrap(lib.insert(Payload(text: "c"), prefs: prefs))
+    let keys = try Set(vault.keys())
+    try withFixture(
+        path, sql: "CREATE TRIGGER keepOld BEFORE DELETE ON vault BEGIN SELECT RAISE(FAIL,'keep old'); END")
+    try mustFail("eviction must commit with the new record") {
+        try lib.insert(Payload(text: "d"), prefs: prefs)
+    }
+    try expect(
+        try Set(vault.keys()) == keys && lib.records.map(\.id) == [c, b, a]
+            && lib.payload(a).text == "a", "failed eviction keeps the database and order intact")
+    try withFixture(path, sql: "DROP TRIGGER keepOld")
+    let d = try unwrap(lib.insert(Payload(text: "d"), prefs: prefs))
+    try expect(lib.records.map(\.id) == [d, c, b], "evict the unpinned tail")
+    let e = try unwrap(lib.insert(Payload(text: "e"), prefs: prefs))
+    let disk = try Library(Vault(url: path, key: key))
+    try disk.apply(prefs)
+    try expect(
+        disk.records.map(\.id) == [e, d, b] && disk.records.last?.isPinned == true,
+        "pinned tail moves eviction to the preceding record")
+    try mustFail("eviction removes the old payload") { _ = try disk.payload(c) }
+    try lib.clear()
+    prefs.duplicates = .keep
+    let body = Payload(text: "same")
+    let older = try unwrap(lib.insert(body, prefs: prefs))
+    let newer = try unwrap(lib.insert(body, prefs: prefs))
+    try lib.touch(older, prefs: prefs)
+    prefs.duplicates = .update
+    try expect(
+        try lib.insert(body, prefs: prefs) == older && lib.records.map(\.id) == [newer, older],
+        "merge the most recently used duplicate even in creation order")
+    prefs.sort = .used
+    try lib.apply(prefs)
+    try lib.touch(newer, prefs: prefs)
+    try expect(try lib.insert(body, prefs: prefs) == newer, "merge the first match in usage order")
+    prefs.duplicates = .ignore
+    let untouched = lib.records
+    try expect(try lib.insert(body, prefs: prefs) == nil && lib.records == untouched, "ignore leaves ranks unchanged")
+    let rich = Payload([body.items[0] + [Flavor(BoardType.html.rawValue, Data("<b>same</b>".utf8))]])
+    let group = Payload(body.items + body.items)
+    for input in [rich, group] {
+        let id = try unwrap(lib.insert(input, prefs: prefs))
+        try mustFail("a plain rendition cannot prove delivery of the original copy") {
+            _ = try lib.removeForUndo(id, captureID: id, requireUndo: true)
+        }
+        try expect(try lib.payload(id) == input, "the original representations remain available")
+    }
+    try lib.clear()
+    prefs.duplicates = .keep
+    try lib.insert(body, prefs: prefs)
+    let remaining = try unwrap(lib.insert(body, prefs: prefs))
+    prefs.duplicates = .ignore
+    try lib.insert(Payload(text: "one"), prefs: prefs)
+    try lib.insert(Payload(text: "two"), prefs: prefs)
+    try expect(
+        try lib.records.last?.id == remaining && lib.insert(body, prefs: prefs) == nil,
+        "eviction of one duplicate leaves the remaining digest indexed")
+    try lib.insert(Payload(text: "three"), prefs: prefs)
+    try expect(try lib.insert(body, prefs: prefs) != nil, "eviction of the last matching digest permits insertion")
+    try expect(try lib.insert(body, prefs: prefs) == nil, "the new copy is indexed immediately")
+    try lib.delete(unwrap(lib.records.first?.id))
+    try expect(try lib.insert(body, prefs: prefs) != nil, "manual deletion invalidates the digest index")
+    try lib.clear()
+    try expect(try lib.insert(body, prefs: prefs) != nil, "clearing history invalidates the digest index")
+}
+
+private func checkCaptureTransactions(_ directory: URL) throws {
+    let path = directory.appendingPathComponent("transactions.sqlite")
+    let key = SymmetricKey(size: .bits256)
+    var prefs = Preferences()
+    prefs.maxItems = 12
+    prefs.protect = false
+    let vault = try Vault(url: path, key: key)
+    let lib = try Library(vault)
+    try lib.confirmLaunch()
+    try lib.apply(prefs)
+    let first = try unwrap(lib.insert(Payload(text: "first"), prefs: prefs))
+    let original = try Set(vault.keys())
+    try withFixture(
+        path,
+        sql: """
+            CREATE TRIGGER rejectMetadata BEFORE INSERT ON vault WHEN NEW.id LIKE 'clip/%'
+            BEGIN SELECT RAISE(FAIL,'simulate failure between writes'); END;
+            """)
+    try mustFail("metadata failure rolls back the body") {
+        try lib.insert(Payload(text: "orphan"), prefs: prefs)
+    }
+    try expect(
+        try Set(vault.keys()) == original && lib.records.map(\.id) == [first], "failed transaction stays invisible")
+    try withFixture(path, sql: "DROP TRIGGER rejectMetadata")
+    try lib.insert(Payload(text: "second", concealed: true), prefs: prefs)
+    try lib.touch(first, prefs: prefs)
+    prefs.sort = .created
+    try lib.insert(Payload(text: "third"), prefs: prefs)
+    try expect(lib.records.map(\.title) == ["third", "", "first"], "sort change invalidates retained ordering")
+    prefs.protect = true
+    let last = try unwrap(lib.insert(Payload(text: "fourth"), prefs: prefs))
+    try expect(lib.records.map(\.title) == ["fourth", "third", "first"], "privacy policy change trims hidden items")
+    try lib.setPinned(true, captureID: first, prefs: prefs)
+    try mustFail("last-minute pin blocks verified deletion") {
+        _ = try lib.removeForUndo(first, captureID: first, requireUndo: true)
+    }
+    prefs.maxItems = 2
+    try lib.insert(Payload(text: "fifth"), prefs: prefs)
+    let reloaded = try Library(Vault(url: path, key: key))
+    try reloaded.apply(prefs)
+    try expect(
+        try reloaded.records.map(\.title) == ["fifth", "first"] && reloaded.records.last?.isPinned == true
+            && !vault.keys().contains("clip/" + last.uuidString), "retention applies to the committed database")
+    prefs.maxItems = 12
+    let big = Payload([[Flavor(BoardType.string.rawValue, Data(repeating: 97, count: 4 * mebibyte))]])
+    try withFixture(
+        path,
+        sql: """
+            CREATE TRIGGER afterBlob BEFORE INSERT ON vault WHEN NEW.id LIKE 'clip/%'
+            BEGIN SELECT RAISE(FAIL,'simulate failure after BLOB write'); END;
+            """)
+    let priorKeys = try Set(vault.keys())
+    try mustFail("large reservation and fill roll back with metadata") {
+        try lib.insert(big, prefs: prefs)
+    }
+    try expect(try Set(vault.keys()) == priorKeys && lib.records.count == 2, "large failure leaves no orphan")
+    try withFixture(path, sql: "DROP TRIGGER afterBlob")
+    let largeID = try unwrap(lib.insert(big, prefs: prefs))
+    var changed = big
+    changed.source = "org.example.Another"
+    try expect(
+        try lib.insert(changed, prefs: prefs) == largeID && lib.payload(largeID) == changed,
+        "overwrite the existing row and preserve new origin")
+    let disk = try Library(Vault(url: path, key: key))
+    try expect(try disk.payload(largeID) == changed, "reopen large encrypted body")
+    let content = "سلام 👩🏽‍💻"
+    let bytes = Data(String(repeating: content, count: 55000).utf8)
+    let group = [Flavor(BoardType.string.rawValue, bytes), Flavor(BoardType.rtf.rawValue, Data("rtf".utf8))]
+    let payload = Payload(
+        [[Flavor(BoardType.string.rawValue, Data("prefix".utf8))], group],
+        source: "org.example.Test", concealed: false, remote: true)
+    try expect(payload.byteCount > mebibyte && payload.indexDetails.more, "large groups stay tail-searchable")
+    try expect(
+        payload.summary == String(payload.text!.prefix(10000)), "bounded group index retains grapheme boundaries")
+    for secret in [true, false] {
+        var item = payload
+        item.concealed = secret
+        if secret { item.source = nil }
+        let data = try vault.seal(item, id: "test/large")
+        try expect(
+            try vault.unseal(data, at: "test/large", as: Payload.self) == item, "all large payload fields survive")
+        try mustFail("authenticated row binding remains enabled") {
+            _ = try vault.unseal(data, at: "test/other", as: Payload.self)
+        }
     }
 }

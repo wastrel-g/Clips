@@ -634,3 +634,4 @@
 "xml.invalid.element" = "Riga {0}. Controlla l’elemento {1}";
 "yesterday" = "Ieri";
 "you.re.up.to.date" = "App aggiornata";
+"paste.removed.undo" = "Elemento eliminato. Premi ⌘Z in Clips entro 10 secondi per ripristinarlo.";

@@ -34,6 +34,10 @@ struct Tests {
             try readTestDrag(try unwrap(UUID(uuidString: CommandLine.arguments[2])))
             return
         }
+        if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--replace-test-copy" {
+            try replaceTestCopy(try unwrap(UUID(uuidString: CommandLine.arguments[2])))
+            return
+        }
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ClipsTests-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }

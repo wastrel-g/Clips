@@ -33,7 +33,7 @@ plutil -replace CFBundleExecutable -string ClipsInstaller "$info"
 plutil -remove LSUIElement "$info"
 plutil -remove NSPasteboardUsageDescription "$info"
 plutil -remove ClipsUpdatePublicKey "$info"
-for language in en ru de it ja uk pt-BR zh-Hans; do
+for language in en ru de it ja uk pt-BR zh-Hans fa; do
     mkdir -p "$content/Resources/$language.lproj"
     plutil -lint -- "Resources/$language.lproj/Installer.strings"
     # The full catalogs are already in Clips.zip. Include only installer keys and
@@ -101,7 +101,7 @@ case "$mode" in
         codesign --verify --strict --all-architectures "build/$name.app"
         ;;
     check)
-        for locale in en ru de it ja uk pt-BR zh-Hans; do
+        for locale in en ru de it ja uk pt-BR zh-Hans fa; do
             for action in return drag personal; do
                 "$content/MacOS/ClipsInstaller" --check "$PWD/build/preview" "$locale" "$action" -AppleLanguages "($locale)"
             done

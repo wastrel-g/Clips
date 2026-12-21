@@ -634,3 +634,4 @@
 "xml.invalid.element" = "第 {0} 行。请检查元素 {1}";
 "yesterday" = "昨天";
 "you.re.up.to.date" = "已是最新版本";
+"paste.removed.undo" = "已删除。可在 10 秒内在 Clips 中按 ⌘Z 撤销。";

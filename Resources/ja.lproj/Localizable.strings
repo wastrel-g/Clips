@@ -634,3 +634,4 @@
 "xml.invalid.element" = "{0}行目。要素「{1}」を確認してください";
 "yesterday" = "昨日";
 "you.re.up.to.date" = "最新バージョンです";
+"paste.removed.undo" = "削除しました。10秒以内なら Clips で ⌘Z を押して元に戻せます。";

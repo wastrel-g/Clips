@@ -634,3 +634,4 @@
 "xml.invalid.element" = "Linha {0}. Verifique o elemento {1}";
 "yesterday" = "Ontem";
 "you.re.up.to.date" = "Tudo atualizado";
+"paste.removed.undo" = "Item apagado. Para desfazer, pressione ⌘Z no Clips em até 10 segundos.";

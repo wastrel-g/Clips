@@ -6,6 +6,8 @@ import AppKit
 enum ArchiveDialog {
     private static func layout(_ alert: NSAlert, _ views: [NSView]) {
         let stack = NSStackView(views: views)
+        stack.userInterfaceLayoutDirection = Language.rtl ? .rightToLeft : .leftToRight
+        for view in views { view.userInterfaceLayoutDirection = stack.userInterfaceLayoutDirection }
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 7

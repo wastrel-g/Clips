@@ -506,10 +506,22 @@ private struct EditorView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                HSplitView {
-                    folderList.frame(minWidth: 182, idealWidth: 196, maxWidth: 280)
-                    snippetList.frame(minWidth: 190, idealWidth: 235, maxWidth: 330)
-                    detail.frame(minWidth: 348, maxWidth: .infinity, maxHeight: .infinity)
+                let folders = folderList.frame(minWidth: 182, idealWidth: 196, maxWidth: 280)
+                let snippets = snippetList.frame(minWidth: 190, idealWidth: 235, maxWidth: 330)
+                let content = detail.frame(minWidth: 348, maxWidth: .infinity, maxHeight: .infinity)
+                // NSSplitView keeps the arranged panes in physical order.
+                if Language.rtl {
+                    HSplitView {
+                        content
+                        snippets
+                        folders
+                    }
+                } else {
+                    HSplitView {
+                        folders
+                        snippets
+                        content
+                    }
                 }
             }
         }
@@ -536,6 +548,7 @@ private struct EditorView: View {
             Text(editor.error ?? "")
         }
         .environment(\.locale, Language.locale)
+        .environment(\.layoutDirection, Language.rtl ? .rightToLeft : .leftToRight)
     }
     private var folderList: some View {
         let tree = FolderTree(session.folders)

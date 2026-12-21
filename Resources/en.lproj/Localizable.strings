@@ -634,3 +634,4 @@
 "xml.invalid.element" = "Line {0}. Check the {1} element";
 "yesterday" = "Yesterday";
 "you.re.up.to.date" = "You’re up to date";
+"paste.removed.undo" = "Removed. Undo in Clips with ⌘Z within 10 seconds.";

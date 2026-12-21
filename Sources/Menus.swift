@@ -302,6 +302,7 @@ final class Menus: NSObject, NSMenuDelegate {
     }
 
     func populate(_ menu: NSMenu, _ scope: Scope) {
+        menu.userInterfaceLayoutDirection = Language.rtl ? .rightToLeft : .leftToRight
         let p = session.prefs
         menu.removeAllItems()
         menu.autoenablesItems = false
@@ -446,6 +447,7 @@ final class Menus: NSObject, NSMenuDelegate {
         return sub
     }
     func menuNeedsUpdate(_ menu: NSMenu) {
+        menu.userInterfaceLayoutDirection = Language.rtl ? .rightToLeft : .leftToRight
         guard let sub = menu as? DeferredMenu, !sub.pending.isEmpty else { return }
         let rows = sub.pending
         sub.pending = []

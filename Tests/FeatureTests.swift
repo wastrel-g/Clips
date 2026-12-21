@@ -7,6 +7,7 @@ import UniformTypeIdentifiers
 @MainActor
 func checkNewFeatures() throws {
     try checkLanguages()
+    try checkPersianPanel()
     try checkCaptureQueue()
     try checkFilters()
     try checkCopies()
@@ -16,9 +17,15 @@ func checkNewFeatures() throws {
 private func checkLanguages() throws {
     let saved = Language.current
     defer { Language.current = saved }
-    try expect(Language.supported.count == 8 && Language.catalogs.count == 8, "all eight catalogs packaged")
+    try expect(Language.supported.count == 9 && Language.catalogs.count == 9, "all nine catalogs packaged")
     try expect(Language.resolve(["fr-CA", "de-AT", "ru"]) == .de, "preferred supported language")
     try expect(Language.resolve(["zh-CN"]) == .zhHans && Language.resolve(["pt-PT"]) == .ptBR, "regional aliases")
+    try expect(Language.resolve(["fa-IR"]) == .fa, "Persian locale")
+    Language.current = .fa
+    try expect(Language.rtl && formatBytes(23).contains("۲۳"), "Persian direction and short numbers")
+    try expect(tr("xml.invalid.element", 3, "test").contains("\u{2068}test\u{2069}"), "bidirectional parameters")
+    Language.current = .en
+    try expect(!Language.rtl && formatBytes(23).contains("23"), "restore left to right")
     try expect(Language.resolve(["xx"]) == .en, "English fallback")
     try expect(
         [1, 2, 5, 11, 21, 24, 112].map(Language.uk.plural) == ["one", "few", "many", "many", "one", "few", "many"],
@@ -52,6 +59,17 @@ private func checkLanguages() throws {
         let raw = try unwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
         try expect(["automatic", "ru", "en"].contains(raw["language"] as? String ?? ""), "legacy wire language")
         try expect(try JSONDecoder().decode(Preferences.self, from: data) == p, "preferences round trip")
+        let portable = PortableSettings(p)
+        let archive = try JSONEncoder().encode(portable)
+        let restored = try JSONDecoder().decode(PortableSettings.self, from: archive)
+        try expect(
+            restored.apply(to: Preferences(), replace: true, trusted: true).language == language, "archive language")
+        if language == .fa {
+            let encoded = try unwrap(JSONSerialization.jsonObject(with: archive) as? [String: Any])
+            try expect(
+                raw["interfaceLanguage"] == nil && encoded["language"] as? String == "automatic",
+                "1.1.3 can read Persian preferences and pending imports")
+        }
         if language == .automatic { continue }
         Language.current = language
         let table = try unwrap(Language.catalogs[language])
@@ -374,4 +392,45 @@ private func checkSnippetKeys() throws {
     try reopened.setShortcut(two.hotKeyID, chord: key)
     EditorState(reopened).removeItem(two.id)
     try expect(reopened.shortcutOwner(key, except: "main") == nil, "delete releases shortcut")
+}
+
+@MainActor
+private func checkPersianPanel() throws {
+    let saved = Language.current
+    let board = NSPasteboard.withUniqueName()
+    let library = try Library(Vault(key: SymmetricKey(size: .bits256)))
+    let body = Payload(text: "پروژهٔ Clips 1.1.4 · سلام ۱۲۳")
+    let id = try unwrap(library.insert(body, prefs: Preferences()))
+    let s = try Session(library: library, board: board, defaults: nil, demo: true)
+    let panel = SearchPanel(s)
+    defer {
+        panel.hide()
+        try? s.finish()
+        Language.current = saved
+    }
+    for language: Language in [.en, .fa, .en] {
+        s.prefs.language = language
+        panel.open(.history)
+        panel.searchFor("سلام")
+        try spinUntil { panel.selectedItem == .history(id) }
+        let box = try unwrap(panel.window.contentView)
+        box.layoutSubtreeIfNeeded()
+        let field = try unwrap(box.subviews.compactMap { $0 as? NSTextField }.first { $0.isEditable })
+        let glass = try unwrap(box.subviews.compactMap { $0 as? NSImageView }.first)
+        try expect(
+            field.frame.width > 100 && (glass.frame.midX > field.frame.midX) == (language == .fa),
+            "search controls mirror after language changes")
+        try expect(field.stringValue == "سلام" && panel.count == 1, "Persian filter and selection")
+        let table = try unwrap(box.subviews.compactMap { ($0 as? NSScrollView)?.documentView as? NSTableView }.first)
+        let cell = try unwrap(table.view(atColumn: 0, row: 0, makeIfNecessary: true))
+        let text = try unwrap(cell.subviews.compactMap { $0 as? NSTextField }.first { $0.stringValue.contains("سلام") })
+        let picture = try unwrap(cell.subviews.compactMap { $0 as? NSImageView }.first { !$0.isHidden })
+        picture.image = NSImage(size: NSSize(width: 8, height: 8))
+        try expect(try panel.route(stroke(53)), "Esc handles Persian search")
+        panel.hide()
+        try expect(
+            picture.image == nil && text.stringValue.isEmpty && cell.toolTip == nil
+                && cell.accessibilityLabel()?.contains("سلام") != true, "cached rows discard images and text on close")
+    }
+    try expect(try library.payload(id) == body, "UI direction never rewrites the copy")
 }

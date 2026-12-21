@@ -26,7 +26,7 @@ In an app without permission, select a result in Clips and press <kbd>⌘V</kbd>
 
 ## Updating Clips
 
-This guide describes version 1.1.3. Download links and in-app checks point to the latest published release. The standalone installer leaves existing copies untouched. For manual replacement, use the DMG instructions below.
+The standalone installer leaves existing copies untouched. For manual replacement, use the DMG instructions below.
 
 **Why macOS might ask for a password.** In a writable folder, Clips can replace its app without administrator privileges. After restarting, it asks Keychain for the key that decrypts your history and snippets. macOS checks the password. Clips never receives it.
 
@@ -50,7 +50,7 @@ Expand **Local folder checks** to look for newer copies of Clips in a trusted fo
 
 ## Shortcuts
 
-In General, choose **Language** to switch immediately or select **System**. Clips and its installer support English, Russian, German, Italian, Japanese, Ukrainian, Brazilian Portuguese and Simplified Chinese. System uses the first supported language in macOS preferences and defaults to English. A manual selection is saved in Clips. The installer and system permission dialogs follow macOS.
+In General, choose **Language** to switch immediately or select **System**. Clips and its installer support English, Russian, German, Italian, Japanese, Ukrainian, Brazilian Portuguese, Simplified Chinese and Persian. System uses the first supported language in macOS preferences and defaults to English. A manual selection is saved in Clips. The installer and system permission dialogs follow macOS.
 
 Change global shortcuts in **Shortcuts**. Clips identifies inactive shortcuts. Free the combination in the other app and retry, or choose another key. Disabling a folder releases its shortcut. To use the standard menu with folders, turn off **Show search in shortcut menus** in General.
 
@@ -69,6 +69,7 @@ Change global shortcuts in **Shortcuts**. Clips identifies inactive shortcuts. F
 | ⌘0 | Reset the text size |
 | ⌘C | Copy the selected item when no search text is selected |
 | ⌘⌫ | Delete one history item when the search field is empty |
+| F8 | Paste the selected entry and delete after verification |
 | ⌘Z | Undo a recent deletion with an empty search field |
 | Space | Preview an item outside text entry |
 | Esc | Clear the search or close the panel |
@@ -76,7 +77,11 @@ Change global shortcuts in **Shortcuts**. Clips identifies inactive shortcuts. F
 
 Right-click a result to see its actions. Named links offer separate commands for the label and the address. If a local file has moved, you can copy its old path, choose a new file or delete the entry. Number shortcuts select only fully visible numbered rows. When numbers are hidden you can type digits into search.
 
-**Paste and delete** keeps the entry until you confirm deletion for an external app. Check the paste first, then choose **Delete pasted item** in the Clips menu or the search panel’s actions menu. An accepted text replacement in the Clips editor can be verified directly. For ten seconds after deletion you can restore an ordinary item that fits within 16 MiB and the current history limits. Confidential or larger entries require confirmation before permanent deletion.
+With automatic paste available, select one history result and press **F8** (**fn F8** on some keyboards) for **Paste and delete**. A failed delivery keeps the item in history.
+
+For plain text up to 4 KiB in an external text area with an empty selection, Clips uses the app’s existing Accessibility access to check the caret, change in length and just the inserted range. Only an unpinned item eligible for undo can be removed automatically. If the result is uncertain, check the paste, then choose **Delete pasted item** in the Clips menu or the panel’s actions menu. The Clips editor checks the insertion directly.
+
+For ten seconds after deletion you can restore an ordinary item that fits within 16 MiB and the current history limits. Confidential or larger entries require confirmation before permanent deletion.
 
 ### Cycling through copies and choosing a paste format
 
@@ -212,13 +217,15 @@ Screenshot recording is optional. Spotlight may report a file after you switch a
 
 Clips encrypts history and snippets with AES-GCM before writing them to `~/Library/Application Support/dev.wstrl.Clips/library.sqlite`. Restoring this database requires the original Keychain key. XML exports are separate from the encrypted database.
 
-After a successful launch, 1.1.3 reorganizes encrypted history once. This can temporarily require extra disk space. If storage runs out, Clips rolls back the transaction and retries on a later launch. The layout remains readable by 1.1.2. Memory-only mode defers this operation.
+Since 1.1.3, Clips reorganizes older encrypted history once after a successful launch. This can temporarily require extra disk space. If storage runs out, Clips rolls back the transaction and retries on a later launch. The layout remains readable by 1.1.2. Memory-only mode defers this operation.
 
-New installations start with 30 items, 32 MiB per copy and 128 MiB of history. Updates preserve existing limits. The copy limit adds up the bytes of all accepted representations. History size includes encrypted payloads and an estimate for metadata and thumbnails. A group is skipped if an entire object is unavailable or filtered out. Search checks the first 10,000 characters of text and recognition results immediately and loads the rest on demand. Clips stores references to files, so moving a file may affect later pastes.
+Version 1.1.4 uses SQLite write-ahead logging for the active history. Quit Clips before making a backup. Copy the entire library directory, including any remaining journal files, and keep the original Keychain key. After a rollback, 1.1.3 uses the system language if you chose Persian.
 
-In **History**, turn on **Reduce idle activity** to check every half second after 30 seconds without copying. A detected change, app switch or opening history restores the fast interval. Two quick copies after inactivity may leave only the second one in history. Keep the default setting or start queue collection before copying a batch.
+New installations start with 30 items, 64 MiB per copy and 128 MiB of history. Updates preserve existing limits. The copy limit adds up the bytes of all accepted representations. History size includes encrypted payloads and an estimate for metadata and thumbnails. For a 128 MiB copy, set the per-item limit to 128 MiB and allow more space for history, for example 256 MiB. A group is skipped if an entire object is unavailable or filtered out. Search checks the first 10,000 characters of text and recognition results immediately and loads the rest on demand. Clips stores references to files, so moving a file may affect later pastes.
 
-By default, Clips checks for clipboard changes every 75 ms, or every 25 ms while collecting into the queue. Actual timing depends on system load. Only the last of several rapid changes may be available. Polling stops during a pause, sleep or screen lock. Some apps omit source or privacy markers. Pause recording before copying secrets. Clearing history leaves snippets and the current clipboard intact.
+In **History**, turn on **Reduce idle activity** to check every half second after 30 seconds without copying. Releasing the left mouse button or pressing the right one briefly restores fast polling for 1.5 seconds. This uses no keystrokes or extra permissions. A detected change, app switch or opening history restores the fast interval. Two quick copies after inactivity may leave only the second one in history. Keep the default setting or start queue collection before copying a batch.
+
+By default, Clips checks for clipboard changes every 75 ms. After a copy it checks every 50 ms until three consecutive checks detect no change. While collecting into the queue it checks every 25 ms. Actual timing depends on system load. Only the last of several rapid changes may be available. Polling stops during a pause, sleep or screen lock. Some apps omit source or privacy markers. Pause recording before copying secrets. Clearing history leaves snippets and the current clipboard intact.
 
 If a write fails, retry while the original copy is still current. History settings show any pending cleanup. If Clips detects a damaged entry, it can open the library read-only. Choose **Save encrypted copy** in **Recovery** and keep the original Keychain key. When preferences cannot be decoded, Clips sets them aside. Resetting preferences leaves recording paused so you can review storage and privacy settings before resuming.
 

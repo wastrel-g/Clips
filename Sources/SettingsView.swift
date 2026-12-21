@@ -65,6 +65,7 @@ struct SettingsView: View {
         .formStyle(.grouped)
         .disabled(session.transferring)
         .environment(\.locale, Language.locale)
+        .environment(\.layoutDirection, Language.rtl ? .rightToLeft : .leftToRight)
         .alert(
             tr("saving.confidential.data"), isPresented: $confirmSensitive
         ) {

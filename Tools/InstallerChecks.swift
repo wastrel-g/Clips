@@ -45,11 +45,15 @@ extension InstallController {
             let surface = window.contentView, surface.bounds.size == size,
             let label = fields.first(where: { $0.stringValue == "Created by wstrl" }),
             !label.isHidden, surface.bounds.insetBy(dx: 10, dy: 10).contains(label.frame),
-            label.frame.width >= label.intrinsicContentSize.width
+            label.frame.width >= label.intrinsicContentSize.width,
+            (label.frame.midX < surface.bounds.midX) == (language == "fa")
         else { throw InstallIssue.damaged }
         guard Language.resolved.rawValue == language,
             window.title == InstallerDesign.heading,
-            fields.contains(where: { $0.stringValue == InstallerDesign.hint && $0.stringValue.contains("Return") }),
+            fields.contains(where: {
+                $0.stringValue == InstallerDesign.hint && $0.stringValue.contains("Return")
+                    && (language != "fa" || $0.baseWritingDirection == .rightToLeft)
+            }),
             fields.allSatisfy({ $0.frame.width >= $0.intrinsicContentSize.width }),
             Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String
                 == tr("clips.installer")
@@ -65,7 +69,10 @@ extension InstallController {
             throw InstallIssue.copy
         }
         let button = surface.subviews.compactMap { $0 as? NSButton }.first { $0.keyEquivalent == "\r" }
-        guard let button, button.isEnabled else { throw InstallIssue.copy }
+        guard let button, button.isEnabled,
+            let source = surface.subviews.compactMap({ $0 as? NSImageView }).first,
+            (source.frame.midX > button.frame.midX) == (language == "fa")
+        else { throw InstallIssue.copy }
         let end = Date().addingTimeInterval(15)
         switch action {
         case "return":
@@ -100,15 +107,24 @@ extension InstallController {
         guard (busy && !windowShouldClose(window)) || (personal && installed != nil) else { throw InstallIssue.copy }
         while busy && Date() < end { try await Task.sleep(nanoseconds: 20_000_000) }
         guard let target = installed, target == folder.appendingPathComponent("Clips.app", isDirectory: true),
-            fields.contains(where: { $0.stringValue == InstallerDesign.success }),
+            fields.contains(where: {
+                $0.stringValue == InstallerDesign.success
+                    && (language != "fa" || $0.baseWritingDirection == .rightToLeft)
+            }),
             fields.contains(where: {
                 $0.stringValue == (personal ? "~/Applications/Clips.app" : "/Applications/Clips.app")
+                    && $0.baseWritingDirection == .leftToRight
             }),
             fields.allSatisfy({ $0.isHidden || $0.frame.width >= $0.intrinsicContentSize.width }),
             let reveal = surface.subviews.compactMap({ $0 as? NSButton }).first(where: {
                 $0.title == InstallerDesign.reveal
             }),
-            !reveal.isHidden, reveal.isEnabled, reveal.action != nil, surface.bounds.contains(reveal.frame)
+            let launch = surface.subviews.compactMap({ $0 as? NSButton }).first(where: {
+                $0.title == tr("open.clips")
+            }),
+            !reveal.isHidden, reveal.isEnabled, reveal.action != nil, surface.bounds.contains(reveal.frame),
+            !launch.isHidden, launch.keyEquivalent == "\r", surface.bounds.contains(launch.frame),
+            !launch.frame.intersects(reveal.frame), (launch.frame.midX < reveal.frame.midX) == (language == "fa")
         else { throw InstallIssue.copy }
         try InstallPayload.validate(target)
         try snapshot(output, name: "installer-done" + suffix)

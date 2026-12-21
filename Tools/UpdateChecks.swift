@@ -34,13 +34,17 @@ enum UpdateChecks {
     static let from110 = root.lastPathComponent.hasSuffix("110")
     static let from111 = root.lastPathComponent.hasSuffix("111")
     static let from112 = root.lastPathComponent.hasSuffix("112")
-    static let modern = from110 || from111 || from112
-    static let patch = from112 ? 2 : (from111 ? 1 : 0)
+    static let from113 = root.lastPathComponent.hasSuffix("113")
+    static let modern = from110 || from111 || from112 || from113
+    static let patch = from113 ? 3 : (from112 ? 2 : (from111 ? 1 : 0))
     static let prior = modern ? "1.1.\(patch)" : "1.0.2"
     static let next = modern ? "1.1.\(patch + 1)" : "1.0.3"
-    static let fault = ["crash", "database", "hang", "late", "rollback110", "rollback111", "rollback112"].contains(
+    static let fault = [
+        "crash", "database", "hang", "late", "rollback110", "rollback111", "rollback112", "rollback113",
+    ].contains(
         root.lastPathComponent)
-    static let automatic = !["manual", "manual111", "manual112", "interactive"].contains(root.lastPathComponent)
+    static let automatic = !["manual", "manual111", "manual112", "manual113", "interactive"].contains(
+        root.lastPathComponent)
     static let interactive = root.lastPathComponent == "interactive"
     static let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
 
@@ -55,6 +59,7 @@ enum UpdateChecks {
             [
                 "automatic", "manual", "interactive", "legacy", "crash", "database", "hang", "late", "delayed", "later",
                 "from110", "rollback110", "auto111", "manual111", "rollback111", "auto112", "manual112", "rollback112",
+                "auto113", "manual113", "rollback113",
             ]
             .contains(root.lastPathComponent)
         else { throw UpdateError.location }
@@ -74,7 +79,7 @@ enum UpdateChecks {
             guard version == prior else { throw UpdateError.invalid }
             defaults.set(automatic, forKey: "updates.automatic")
             try library.insert(Payload(text: "example"), prefs: Preferences())
-            #if PREVIOUS_110 || PREVIOUS_111 || PREVIOUS_112
+            #if PREVIOUS_110 || PREVIOUS_111 || PREVIOUS_112 || PREVIOUS_113
                 var greeting = Snippet(name: "Greeting", text: "hello")
                 greeting.shortcut = KeyChord(code: 16, flags: KeyChord.ctrl | KeyChord.opt)
                 guard let first = library.records.first else { throw Issue.read }
@@ -106,20 +111,22 @@ enum UpdateChecks {
                 session.prefs.clearEvery = 300
                 defaults.set(Date.distantPast, forKey: "clearDeadline")
             }
-            if fault || from112 { try Data(contentsOf: file).write(to: root.appendingPathComponent("original.sqlite")) }
+            if fault || from112 || from113 {
+                try Data(contentsOf: file).write(to: root.appendingPathComponent("original.sqlite"))
+            }
         #endif
         return session
     }
 
     @MainActor static func beforeAcknowledgement() throws {
         #if UPDATED_FIXTURE
-            if from112 {
+            if from112 || from113 {
                 guard
                     try Data(contentsOf: root.appendingPathComponent("test.sqlite"))
                         == Data(contentsOf: root.appendingPathComponent("original.sqlite"))
                 else { throw Issue.read }
             }
-            if ["late", "rollback110", "rollback111", "rollback112"].contains(root.lastPathComponent) {
+            if ["late", "rollback110", "rollback111", "rollback112", "rollback113"].contains(root.lastPathComponent) {
                 throw UpdateError.restart
             }
         #endif
@@ -178,6 +185,7 @@ enum UpdateChecks {
                     do {
                         try session.store.finish { _ in }
                         if from112 && session.prefs.itemSize != 16 { throw Issue.read }
+                        if from113 && session.prefs.itemSize != 32 { throw Issue.read }
                         let file = root.appendingPathComponent("test.sqlite")
                         let key = try storageKey()
                         let vault = try Vault(url: file, key: key)

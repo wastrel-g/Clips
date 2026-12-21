@@ -51,7 +51,10 @@ final class ActionNotice {
             userInfo: [.announcement: notice, .priority: NSAccessibilityPriorityLevel.medium.rawValue])
         hideTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 5_000_000_000)
-            if !Task.isCancelled { self?.window.orderOut(nil) }
+            if !Task.isCancelled {
+                self?.window.orderOut(nil)
+                self?.last = nil
+            }
         }
     }
 }
@@ -202,7 +205,20 @@ private final class ResultCell: NSTableCellView {
             badge.stroke()
         }
     }
+    func discardContent() {
+        art.image = nil
+        title.stringValue = ""
+        detail.stringValue = ""
+        number.stringValue = ""
+        toolTip = nil
+        setAccessibilityLabel(nil)
+    }
     func configure(_ row: Row, _ settings: Preferences, selecting: Bool, rank: Int?) {
+        let direction: NSUserInterfaceLayoutDirection = Language.rtl ? .rightToLeft : .leftToRight
+        if userInterfaceLayoutDirection != direction {
+            userInterfaceLayoutDirection = direction
+            for view in subviews { view.userInterfaceLayoutDirection = direction }
+        }
         let step = CGFloat(settings.fontStep)
         title.font = .systemFont(ofSize: 13 + step)
         number.font = .monospacedDigitSystemFont(ofSize: 11 + step * 0.75, weight: .regular)
@@ -221,6 +237,12 @@ private final class ResultCell: NSTableCellView {
                     .font, value: NSFont.boldSystemFont(ofSize: 13 + step), range: NSRange(range, in: displayTitle))
             }
         }
+        if direction == .rightToLeft {
+            let paragraph = NSMutableParagraphStyle()
+            paragraph.lineBreakMode = .byTruncatingTail
+            paragraph.alignment = .right
+            rich.addAttribute(.paragraphStyle, value: paragraph, range: NSRange(location: 0, length: rich.length))
+        }
         title.attributedStringValue = rich
         detail.stringValue = row.secondary ?? ""
         let pinned = row.clip?.isPinned == true
@@ -229,8 +251,11 @@ private final class ResultCell: NSTableCellView {
         marking = selecting
         marked = rank != nil
         let value = selecting ? rank : (settings.numbers ? row.number : nil)
-        number.alignment = selecting ? .center : .right
-        number.stringValue = value.map(String.init) ?? ""
+        number.alignment = selecting ? .center : (Language.rtl ? .left : .right)
+        number.stringValue =
+            value.map {
+                direction == .rightToLeft ? $0.formatted(.number.grouping(.never).locale(Language.locale)) : String($0)
+            } ?? ""
         let digits = number.stringValue.count
         numberWidth.constant =
             selecting || value != nil ? (digits >= 4 ? 40 : digits == 3 ? 30 : 19) + max(step, 0) * 2 : 0
@@ -303,6 +328,7 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
     private let conditions = NSButton()
     private var headerHeight: NSLayoutConstraint!
     private var panelLanguage: Language?
+    private var directionConstraints = [NSLayoutConstraint]()
     private var suggestion: String?
     private var searchRevision = 0
     private var deferredKeys: Set<KeyMod>?
@@ -450,24 +476,18 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
         scroll.documentView = table
         footerHeight = bottomRule.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -36)
         NSLayoutConstraint.activate([
-            glass.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 15),
             glass.widthAnchor.constraint(equalToConstant: 20),
             glass.centerYAnchor.constraint(equalTo: box.topAnchor, constant: 25),
-            search.leadingAnchor.constraint(equalTo: glass.trailingAnchor, constant: 8),
             search.topAnchor.constraint(equalTo: box.topAnchor, constant: 14),
             search.heightAnchor.constraint(equalToConstant: 26),
-            search.trailingAnchor.constraint(equalTo: clearButton.leadingAnchor, constant: -4),
             clearButton.centerYAnchor.constraint(equalTo: glass.centerYAnchor),
-            clearButton.trailingAnchor.constraint(equalTo: multiple.leadingAnchor, constant: -3),
             clearButton.widthAnchor.constraint(equalToConstant: 21),
             clearButton.heightAnchor.constraint(equalToConstant: 21),
-            multiple.trailingAnchor.constraint(equalTo: more.leadingAnchor, constant: -3),
             multiple.centerYAnchor.constraint(equalTo: more.centerYAnchor), multipleWidth,
             multiple.heightAnchor.constraint(equalToConstant: 28),
             more.centerYAnchor.constraint(equalTo: search.centerYAnchor, constant: -1),
             more.widthAnchor.constraint(equalToConstant: 28),
             more.heightAnchor.constraint(equalToConstant: 28),
-            more.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -11),
             headerHeight,
             conditions.topAnchor.constraint(equalTo: box.topAnchor, constant: 46),
             conditions.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 16),
@@ -493,13 +513,11 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
             batchBar.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -15),
             batchBar.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -36),
             batchBar.heightAnchor.constraint(equalToConstant: 31),
-            footer.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 17),
             footer.centerYAnchor.constraint(equalTo: box.bottomAnchor, constant: -19),
-            footer.trailingAnchor.constraint(lessThanOrEqualTo: footerAction.leadingAnchor, constant: -8),
-            footerAction.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -15),
             footerAction.centerYAnchor.constraint(equalTo: footer.centerYAnchor),
             footerAction.heightAnchor.constraint(equalToConstant: 25),
         ])
+        applyDirection()
         observation = session.objectWillChange.receive(on: DispatchQueue.main).sink { [weak self] in
             guard let self, self.visible else { return }
             if self.cycling {
@@ -507,7 +525,7 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
             } else if self.session.protectedSession {
                 self.hide()
             } else if !self.menuOpen {
-                if self.session.listVersion != self.listVersion
+                if self.panelLanguage != Language.current || self.session.listVersion != self.listVersion
                     || self.awaitingCapture != (self.session.capturePending > 0)
                 {
                     self.refresh(keep: true)
@@ -555,7 +573,7 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
         let width = min(458, safe.width)
         let height = min(405, safe.height)
         maximumHeight = height
-        let x = min(safe.maxX - width, max(safe.minX, anchor.x - 44))
+        let x = min(safe.maxX - width, max(safe.minX, anchor.x - (Language.rtl ? width - 44 : 44)))
         let y = max(safe.minY, min(safe.maxY - height, anchor.y - height + 28))
         panel.setFrame(.init(x: x, y: y, width: width, height: height), display: false)
         refresh(keep: false)
@@ -633,6 +651,12 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
         refresh(keep: false)
     }
     func numberOfRows(in tableView: NSTableView) -> Int { results.count }
+    func tableView(_ tableView: NSTableView, didRemove rowView: NSTableRowView, forRow row: Int) {
+        // AppKit can keep a detached row in its reuse pool until the next
+        // search. Drop the image and text as soon as the row leaves the list.
+        (rowView.view(atColumn: 0) as? ResultCell)?.discardContent()
+    }
+
     func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
         let id = NSUserInterfaceItemIdentifier("selection")
         let view = tableView.makeView(withIdentifier: id, owner: nil) as? ResultRow ?? ResultRow()
@@ -641,7 +665,7 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
     }
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         guard results.indices.contains(row) else { return nil }
-        let id = NSUserInterfaceItemIdentifier("item")
+        let id = NSUserInterfaceItemIdentifier(Language.rtl ? "item-rtl" : "item")
         let cell = tableView.makeView(withIdentifier: id, owner: nil) as? ResultCell ?? ResultCell(frame: .zero)
         cell.identifier = id
         let rank = results[row].clip.flatMap { ranks[$0.captureID] }
@@ -669,11 +693,43 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
             ? .monospacedSystemFont(ofSize: 13 + step, weight: .regular) : .systemFont(ofSize: 13 + step)
     }
 
+    // AppKit can keep the constraints of an existing panel in the original
+    // direction when the language is changed independently of the system.
+    private func applyDirection() {
+        guard let box = panel.contentView else { return }
+        let rtl = Language.rtl
+        let direction: NSUserInterfaceLayoutDirection = rtl ? .rightToLeft : .leftToRight
+        NSLayoutConstraint.deactivate(directionConstraints)
+        box.userInterfaceLayoutDirection = direction
+        for view in box.subviews + batchBar.arrangedSubviews { view.userInterfaceLayoutDirection = direction }
+        search.alignment = rtl ? .right : .natural
+        search.baseWritingDirection = rtl ? .rightToLeft : .natural
+        footer.alignment = rtl ? .right : .natural
+        let sign: CGFloat = rtl ? -1 : 1
+        func start(_ v: NSView) -> NSLayoutXAxisAnchor { rtl ? v.rightAnchor : v.leftAnchor }
+        func end(_ v: NSView) -> NSLayoutXAxisAnchor { rtl ? v.leftAnchor : v.rightAnchor }
+        directionConstraints = [
+            start(glass).constraint(equalTo: start(box), constant: 15 * sign),
+            start(search).constraint(equalTo: end(glass), constant: 8 * sign),
+            end(search).constraint(equalTo: start(clearButton), constant: -4 * sign),
+            end(clearButton).constraint(equalTo: start(multiple), constant: -3 * sign),
+            end(multiple).constraint(equalTo: start(more), constant: -3 * sign),
+            end(more).constraint(equalTo: end(box), constant: -11 * sign),
+            start(footer).constraint(equalTo: start(box), constant: 17 * sign),
+            rtl
+                ? footer.leftAnchor.constraint(greaterThanOrEqualTo: footerAction.rightAnchor, constant: 8)
+                : footer.rightAnchor.constraint(lessThanOrEqualTo: footerAction.leftAnchor, constant: -8),
+            end(footerAction).constraint(equalTo: end(box), constant: -15 * sign),
+        ]
+        NSLayoutConstraint.activate(directionConstraints)
+    }
+
     private func refresh(keep: Bool) {
         closePreview()
         applyScale()
         if panelLanguage != Language.current {
             panelLanguage = Language.current
+            applyDirection()
             let currentSeparator = separator
             joinSeparator.removeAllItems()
             joinSeparator.addItems(withTitles: JoinSeparator.allCases.map(\.title))
@@ -1150,6 +1206,8 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
         case 121: move(to: min(results.count - 1, selection + 9), manual: true)
         case 36, 76:
             if !event.isARepeat { activate(selection, keys: mods) }
+        case 100 where mods.isEmpty && !selecting && !previewing:
+            if !event.isARepeat { pasteAndRemove() }
         case 51, 117:
             // A held shortcut may have just cleared the search field. Never repeat into history.
             guard search.stringValue.isEmpty, mods == [.command], results.indices.contains(selection) else {
@@ -1183,6 +1241,15 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
         }
         return true
     }
+    private func pasteAndRemove() {
+        guard !loading, !cycling, !selecting, !previewing, session.pasteQueue == nil,
+            !session.blocked, canPaste, results.indices.contains(selection),
+            let clip = results[selection].clip, clip.canGroup(session.prefs)
+        else { return }
+        hide()
+        session.select(.history(clip.id), pid: target, explicitAction: .pasteRemove, requireFocus: true)
+    }
+
     private func previewSelection() {
         guard results.indices.contains(selection), results[selection].clip?.hidden != true else { return }
         let selected = results[selection]
@@ -1210,6 +1277,7 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
     }
     @objc private func menu() {
         let menu = NSMenu()
+        menu.userInterfaceLayoutDirection = Language.rtl ? .rightToLeft : .leftToRight
         func add(_ id: String, _ title: String, _ icon: String) {
             let item = NSMenuItem(title: title, action: #selector(performAction(_:)), keyEquivalent: "")
             item.target = self
@@ -1265,10 +1333,15 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
     func contextual(_ index: Int) -> NSMenu? {
         guard !cycling, !loading, results.indices.contains(index) else { return nil }
         let menu = NSMenu()
+        menu.userInterfaceLayoutDirection = Language.rtl ? .rightToLeft : .leftToRight
         menu.delegate = self
         func add(_ id: String, _ title: String, _ icon: String) {
             let item = NSMenuItem(title: title, action: #selector(performAction(_:)), keyEquivalent: "")
             if id == "pin" { item.keyEquivalent = "p" }
+            if id == "pasteRemove" {
+                item.keyEquivalent = String(UnicodeScalar(NSF8FunctionKey)!)
+                item.keyEquivalentModifierMask = []
+            }
             item.target = self
             item.representedObject = id
             item.show(symbol(icon))
@@ -1300,6 +1373,11 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
         let canPaste = self.canPaste
         if canPaste {
             add("choose", tr("paste"), "doc.on.clipboard")
+            if !selecting, !session.blocked, session.pasteQueue == nil,
+                results[index].clip?.canGroup(session.prefs) == true
+            {
+                add("pasteRemove", tr("paste.and.delete"), "trash")
+            }
         }
         add("copy", tr("copy"), "doc.on.doc")
         if let clip = results[index].clip {
@@ -1390,6 +1468,7 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
     @objc private func performAction(_ item: NSMenuItem) {
         guard let action = item.representedObject as? String else { return }
         switch action {
+        case "pasteRemove": pasteAndRemove()
         case "rescan":
             guard results.indices.contains(selection), let clip = results[selection].clip else { return }
             session.rescan(clip.captureID)
@@ -1440,7 +1519,7 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
             marked = []
             filter = HistoryFilter()
             scope = action == "history" ? .history : (action == "snippets" ? .snippets : .main)
-            search.placeholderString = item.title
+            setPlaceholder(item.title)
             searchFor("")
         default:
             hide()
@@ -1591,12 +1670,31 @@ extension SearchPanel {
         panel.makeFirstResponder(search)
     }
 
+    private func setPlaceholder(_ title: String?) {
+        guard Language.rtl, let title else {
+            search.placeholderString = title
+            return
+        }
+        // The field editor follows the caret. Its placeholder has a
+        // separate paragraph style, even when the editor is right aligned.
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.alignment = .right
+        paragraph.baseWritingDirection = .rightToLeft
+        paragraph.lineBreakMode = .byTruncatingTail
+        search.placeholderAttributedString = NSAttributedString(
+            string: title,
+            attributes: [
+                .paragraphStyle: paragraph, .foregroundColor: NSColor.placeholderTextColor,
+                .font: search.font ?? .systemFont(ofSize: 17),
+            ])
+    }
+
     private func updatePlaceholder() {
         switch selecting ? .history : scope {
-        case .main: search.placeholderString = tr("history.and.snippets")
-        case .history: search.placeholderString = tr("search.history")
-        case .snippets: search.placeholderString = tr("search.snippets")
-        case .folder(let id): search.placeholderString = session.folders.first(where: { $0.id == id })?.displayName
+        case .main: setPlaceholder(tr("history.and.snippets"))
+        case .history: setPlaceholder(tr("search.history"))
+        case .snippets: setPlaceholder(tr("search.snippets"))
+        case .folder(let id): setPlaceholder(session.folders.first(where: { $0.id == id })?.displayName)
         }
     }
 
@@ -1888,7 +1986,7 @@ extension SearchPanel {
             chord: chord, count: session.board.changeCount, focus: session.focusGeneration,
             element: focus, bundle: session.destination(origin))
         search.isEnabled = false
-        search.placeholderString = tr("cycle.title")
+        setPlaceholder(tr("cycle.title"))
         more.isEnabled = false
         table.isEnabled = false
         panel.makeFirstResponder(panel)
@@ -1993,6 +2091,7 @@ extension SearchPanel {
             let group = root.addItem(withTitle: kind.title, action: nil, keyEquivalent: "")
             group.show(symbol(kind == .tag ? "tag" : "rectangle.stack"))
             let menu = NSMenu()
+            menu.userInterfaceLayoutDirection = Language.rtl ? .rightToLeft : .leftToRight
             group.submenu = menu
             organizationItem(menu, kind.create, .assign(clip.captureID, kind, nil))
             let names = kind.all(in: session.history)

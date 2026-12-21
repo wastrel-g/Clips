@@ -14,7 +14,7 @@ struct RollbackCheck {
             let library = try Library(Vault(url: database, key: key))
             let preferences = try JSONDecoder().decode([Preferences].self, from: Data(contentsOf: config))
             let folders = try library.folders()
-            guard preferences.count == 9, preferences.allSatisfy({ $0.maxItems == 213 }),
+            guard preferences.count == 10, preferences.allSatisfy({ $0.maxItems == 213 }),
                 preferences[0].language == .automatic, preferences[1].language == .ru, preferences[2].language == .en,
                 preferences.dropFirst(3).allSatisfy({ $0.language == .automatic }),
                 !library.recovering, let clip = library.records.first, clip.isPinned,

@@ -24,6 +24,8 @@ enum ArchivePart: String, Codable, CaseIterable {
 struct PortableSettings: Codable, Equatable {
     var theme: Theme
     var language: Language
+    // A replacement may be rolled back while a presentation is still staged.
+    private var additionalLanguage: String?
     var shortcuts: [String: KeyChord]
     var switches: [String: Bool]
     var sizes: [String: Int]
@@ -46,7 +48,8 @@ struct PortableSettings: Codable, Equatable {
 
     init(_ p: Preferences) {
         theme = p.theme
-        language = p.language
+        language = p.language == .fa ? .automatic : p.language
+        additionalLanguage = p.language == .fa ? p.language.rawValue : nil
         shortcuts = p.shortcuts
         switches = Self.flags.mapValues { p[keyPath: $0] }
         sizes = Self.dimensions.mapValues { p[keyPath: $0] }
@@ -65,7 +68,9 @@ struct PortableSettings: Codable, Equatable {
         for (key, path) in Self.dimensions where replace || current[keyPath: path] == standard[keyPath: path] {
             if let value = sizes[key] { next[keyPath: path] = value }
         }
-        if replace || current.language == standard.language { next.language = language }
+        if replace || current.language == standard.language {
+            next.language = additionalLanguage.flatMap(Language.init(rawValue:)) ?? language
+        }
         if replace || current.theme == standard.theme { next.theme = theme }
         if replace || current.fontStep == 0 { next.panelScale = fontStep }
         if replace || current.monoPreview == nil { next.monoPreview = mono }

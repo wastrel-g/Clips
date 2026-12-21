@@ -24,10 +24,10 @@ To find a link you copied earlier, press <kbd>⇧⌘V</kbd> and type part of the
 ## Installation
 
 1. Unzip [Clips-Installer.zip](https://github.com/wastrel-g/Clips/releases/latest/download/Clips-Installer.zip) and open **Clips Installer**.
-2. Drag Clips onto the Applications folder on the right, or press <kbd>Return</kbd>.
+2. Drag Clips onto the Applications folder, or press <kbd>Return</kbd>.
 3. Open Clips from Applications. A clipboard icon will appear in the menu bar.
 
-The installer follows your Mac’s language and keeps any existing copy in place. Clips 1.1 supports English, Russian, German, Italian, Japanese, Ukrainian, Brazilian Portuguese and Simplified Chinese. Choose a language in General or follow macOS.
+The installer follows your Mac’s language and keeps any existing copy in place. Clips supports English, Russian, German, Italian, Japanese, Ukrainian, Brazilian Portuguese, Simplified Chinese and Persian. Choose a language in General or follow macOS.
 
 **Updating Clips** In Clips 1.0.2 or later, open **About → Check for Updates**. Choose **Install and Restart** (**Download Update** in 1.0.2). Clips checks the signature and archive before installing. [Update instructions and manual installation](docs/README.en.md#updating-clips) cover older copies and the DMG.
 
@@ -37,11 +37,11 @@ If you’re running 1.1.0 or earlier and may need to roll back, back up your clo
 
 Allow clipboard reading if macOS asks. To set up [automatic paste](docs/README.en.md#automatic-paste), go to **General** in Clips, turn on **Paste automatically after selection** and click **Set up automatic paste**. You can always paste manually with <kbd>⌘V</kbd>.
 
-The app and installer are signed locally without a Developer ID certificate or Apple notarization. See [Apple’s guidance on unverified apps](https://support.apple.com/guide/mac-help/mh40616/mac) if macOS displays a warning. The [release page](https://github.com/wastrel-g/Clips/releases/tag/v1.1.3) includes SHA-256 checksums and a standalone app archive.
+The app and installer are signed locally without a Developer ID certificate or Apple notarization. See [Apple’s guidance on unverified apps](https://support.apple.com/guide/mac-help/mh40616/mac) if macOS displays a warning. The [release page](https://github.com/wastrel-g/Clips/releases/tag/v1.1.4) includes SHA-256 checksums and a standalone app archive.
 
-## Changes in 1.1.3
+## What’s new in 1.1.4
 
-Clips 1.1.3 adds an optional power-saving mode, a choice of daily, weekly or monthly update checks, and more compact storage for encrypted history. It also improves text recognition on narrow screenshots and reduces memory use in previews. See [the guide](docs/README.en.md#local-storage) for details on how power-saving mode affects rapid copies.
+On a new installation, Clips accepts up to 64 MiB per copy. Existing limits stay in place. With automatic paste enabled, press **F8** on a history result to paste and delete. If Clips cannot verify the insertion, it keeps the entry for confirmation. You can undo eligible deletions for ten seconds. See the [guide](docs/README.en.md#local-storage) for storage and idle polling.
 
 ## Search and snippets
 

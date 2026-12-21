@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 import SQLite3
 import Security
@@ -41,6 +42,7 @@ final class Vault {
     func didActivateSnippets() { schema = 2 }
     private let encoder = PropertyListEncoder()
     private let decoder = PropertyListDecoder()
+    private var statements = [String: OpaquePointer]()
     static let maximumRecordBytes = 140 * mebibyte
     private let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
@@ -111,7 +113,28 @@ final class Vault {
         try FileManager.default.moveItem(at: stage, to: target)
     }
 
-    deinit { sqlite3_close_v2(db) }
+    deinit {
+        for statement in statements.values { sqlite3_finalize(statement) }
+        sqlite3_close_v2(db)
+    }
+
+    // Only the live, local store can use sidecars. Keep exports standalone
+    // and leave the retiring process's file untouched until handover.
+    private var preparedForHistory = false
+    fileprivate func prepareForHistoryWrite() throws {
+        guard !preparedForHistory, location != nil, !readOnly else { return }
+        try exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA journal_size_limit=4194304")
+        preparedForHistory = true
+    }
+
+    fileprivate func trimLargeJournal() {
+        guard preparedForHistory else { return }
+        // A single large transaction can exceed the WAL reuse limit until
+        // the next write. Never wait for another reader or retry a commit.
+        sqlite3_busy_timeout(db, 0)
+        defer { sqlite3_busy_timeout(db, 2000) }
+        sqlite3_wal_checkpoint_v2(db, nil, SQLITE_CHECKPOINT_TRUNCATE, nil, nil)
+    }
 
     #if CLIPS_TESTS
         func preventGrowthForTest() throws {
@@ -136,9 +159,20 @@ final class Vault {
         }
     }
     private func withStatement<T>(_ sql: String, id: String? = nil, _ body: (OpaquePointer) throws -> T) throws -> T {
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { throw Issue.storage }
-        defer { sqlite3_finalize(stmt) }
+        // A single store queue owns these fixed, parameterized statements.
+        // Check a statement out so nested reads never reuse an active cursor.
+        var prepared = statements.removeValue(forKey: sql)
+        if prepared == nil, sqlite3_prepare_v2(db, sql, -1, &prepared, nil) != SQLITE_OK { throw Issue.storage }
+        guard let stmt = prepared else { throw Issue.storage }
+        defer {
+            if id != nil, sqlite3_reset(stmt) == SQLITE_OK, sqlite3_clear_bindings(stmt) == SQLITE_OK,
+                statements[sql] == nil
+            {
+                statements[sql] = stmt
+            } else {
+                sqlite3_finalize(stmt)
+            }
+        }
         if let id, sqlite3_bind_text(stmt, 1, id, -1, transient) != SQLITE_OK { throw Issue.storage }
         return try body(stmt)
     }
@@ -217,14 +251,73 @@ final class Vault {
     }
 
     func seal<T: Encodable>(_ value: T, id: String) throws -> Data {
+        if let payload = value as? Payload, payload.byteCount >= mebibyte {
+            return try sealLargePayload(payload, id: id)
+        }
+        return try encrypt(encoder.encode(value), id: id)
+    }
+
+    // Same binary property list and authenticated envelope as older clients.
+    // Give CF a bounded anonymous buffer instead of growing a second copy of
+    // the whole payload. No file is created, even for an in-memory library.
+    private func sealLargePayload(_ payload: Payload, id: String) throws -> Data {
+        let length = payload.byteCount
+        guard length < Self.maximumRecordBytes else { throw Issue.tooLarge }
+        let capacity = min(Self.maximumRecordBytes, length + mebibyte)
+        guard let raw = mmap(nil, capacity, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0), raw != MAP_FAILED
+        else { throw Issue.tooBusy }
+        defer { munmap(raw, capacity) }
+        let entries = payload.items.map { group in
+            group.map { ["type": $0.type as NSString, "bytes": $0.bytes as NSData] as NSDictionary }
+        }
+        var properties: [String: Any] = [
+            "items": entries, "concealed": payload.concealed, "remote": payload.remote,
+        ]
+        if let source = payload.source { properties["source"] = source }
+        guard let stream = CFWriteStreamCreateWithBuffer(nil, raw.assumingMemoryBound(to: UInt8.self), capacity),
+            CFWriteStreamOpen(stream)
+        else { throw Issue.write }
+        let size = CFPropertyListWrite(properties as NSDictionary, stream, .binaryFormat_v1_0, 0, nil)
+        CFWriteStreamClose(stream)
+        guard size > 0, size <= capacity else { throw Issue.tooLarge }
+        return try encrypt(Data(bytesNoCopy: raw, count: size, deallocator: .none), id: id)
+    }
+
+    private func encrypt(_ plaintext: Data, id: String) throws -> Data {
         guard
-            let encrypted = try AES.GCM.seal(encoder.encode(value), using: key, authenticating: Data(id.utf8)).combined
+            let encrypted = try AES.GCM.seal(plaintext, using: key, authenticating: Data(id.utf8)).combined
         else { throw Issue.write }
         guard encrypted.count <= Self.maximumRecordBytes else { throw Issue.tooLarge }
         return encrypted
     }
+    // Keep an oversized encrypted body out of SQLite's contiguous record
+    // buffer. Both the reservation and the fill belong to the same transaction.
+    private func writeLargeBody(_ data: Data, at id: String) throws {
+        let row: sqlite3_int64 = try withStatement(
+            "INSERT INTO vault(id,data) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data RETURNING rowid",
+            id: id
+        ) { statement in
+            guard sqlite3_bind_zeroblob64(statement, 2, UInt64(data.count)) == SQLITE_OK,
+                sqlite3_step(statement) == SQLITE_ROW
+            else { throw Issue.storage }
+            let row = sqlite3_column_int64(statement, 0)
+            guard sqlite3_step(statement) == SQLITE_DONE else { throw Issue.storage }
+            return row
+        }
+        var handle: OpaquePointer?
+        guard sqlite3_blob_open(db, "main", "vault", "data", row, 1, &handle) == SQLITE_OK, let handle else {
+            throw Issue.storage
+        }
+        let status = data.withUnsafeBytes { sqlite3_blob_write(handle, $0.baseAddress, Int32($0.count), 0) }
+        guard sqlite3_blob_close(handle) == SQLITE_OK, status == SQLITE_OK else { throw Issue.storage }
+    }
     func write(_ data: Data, at id: String) throws {
         guard data.count <= Self.maximumRecordBytes else { throw Issue.tooLarge }
+        if preparedForHistory, data.count >= 4 * mebibyte, id.hasPrefix("body/"),
+            sqlite3_get_autocommit(db) == 0, try !hasLegacyLayout()
+        {
+            return try writeLargeBody(data, at: id)
+        }
         try withStatement(
             "INSERT INTO \(table(for: id))(id,data) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data",
             id: id
@@ -419,7 +512,18 @@ final class Library {
     private let home: Vault
     private var vault: Vault
     var memoryOnly: Bool { vault !== home }
-    private(set) var records: [Clip] = []
+    // Only a successful retention pass certifies the current ordering, privacy
+    // policy and byte total. Any other edit invalidates that certificate.
+    private var retained: (sort: Position, protect: Bool, bytes: Int)?
+    // Built on demand. A digest can occur more than once after switching
+    // from "keep". Counts let us evict one copy without hiding the others.
+    private var digestCounts: [Data: Int]?
+    private(set) var records: [Clip] = [] {
+        didSet {
+            retained = nil
+            digestCounts = nil
+        }
+    }
     private(set) var savedFilters = [SavedFilter]()
     private weak var undoUpdates: DeletedClip.Updates?
     private var snippets: SnippetStore
@@ -584,6 +688,17 @@ final class Library {
         return serial
     }
 
+    private func previousCopy(_ digest: Data) -> Clip? {
+        if digestCounts == nil {
+            var counts = [Data: Int](minimumCapacity: records.count)
+            for record in records { counts[record.digest, default: 0] += 1 }
+            digestCounts = counts
+        }
+        guard let count = digestCounts?[digest] else { return nil }
+        if count == 1 || retained?.sort == .used { return records.first { $0.digest == digest } }
+        return records.lazy.filter { $0.digest == digest }.max { $0.lastUse < $1.lastUse }
+    }
+
     @discardableResult
     func insert(
         _ body: Payload, prefs: Preferences, date: Date = Date(), thumbnail: Data? = nil, revision: Data? = nil,
@@ -597,22 +712,23 @@ final class Library {
             throw Issue.size(byteCount, prefs.itemSize * mebibyte)
         }
         let digest = body.fingerprint
-        let previous =
-            prefs.duplicates == .keep
-            ? nil : records.lazy.filter { $0.digest == digest }.max { $0.lastUse < $1.lastUse }
+        let previous = prefs.duplicates == .keep ? nil : previousCopy(digest)
         if previous != nil && prefs.duplicates == .ignore { return nil }
+        if launchConfirmed { try vault.prepareForHistoryWrite() }
         let order = next()
+        let kind = body.kind
         var clip =
             previous
             ?? Clip(
-                created: order, lastUse: order, date: date, digest: digest, size: 0, title: "", kind: body.kind,
+                created: order, lastUse: order, date: date, digest: digest, size: 0, title: "", kind: kind,
                 hidden: body.concealed, source: body.source)
         clip.lastUse = order
         clip.copiedAt = date
         if previous != nil { clip.copyID = UUID() }
         clip.source = body.source
+        clip.kind = kind
         clip.indexPayload(body)
-        if clip.imageRevision != revision || (body.kind == .files && revision == nil) {
+        if clip.imageRevision != revision || (kind == .files && revision == nil) {
             clip.clearMedia()
         }
         clip.imageRevision = revision
@@ -633,7 +749,8 @@ final class Library {
             let key = "body/" + clip.id.uuidString
             let encrypted = try vault.seal(body, id: key)
             clip.size = encrypted.count
-            try commit(clip, prefs: prefs, body: encrypted)
+            try commit(clip, prefs: prefs, body: encrypted, inserting: previous == nil)
+            if byteCount >= 4 * mebibyte { vault.trimLargeJournal() }
         }
         return clip.id
     }
@@ -720,8 +837,9 @@ final class Library {
     func apply(_ prefs: Preferences) throws {
         try commit(nil, prefs: prefs)
     }
-    func removeForUndo(_ id: UUID, captureID: UUID) throws -> DeletedClip? {
+    func removeForUndo(_ id: UUID, captureID: UUID, requireUndo: Bool = false) throws -> DeletedClip? {
         guard let item = records.first(where: { $0.id == id }), item.captureID == captureID else { throw Issue.changed }
+        guard !requireUndo || item.canVerifyPaste else { throw Issue.changed }
         var undo: DeletedClip?
         if item.supportsUndo {
             undo = try DeletedClip(
@@ -778,11 +896,40 @@ final class Library {
         records = []
         undoUpdates = nil
     }
-    private func commit(_ updated: Clip?, prefs: Preferences, body: Data? = nil, ocr: Data? = nil) throws {
+    private func commit(
+        _ updated: Clip?, prefs: Preferences, body: Data? = nil, ocr: Data? = nil, inserting: Bool = false
+    ) throws {
+        // A fresh capture ranks first under both orders. At capacity, only
+        // an unpinned last row can be evicted without reapplying the policy.
+        if inserting, let clip = updated, let body, let last = retained, last.sort == prefs.sort,
+            last.protect == prefs.protect, prefs.maxItems > 0, records.count <= prefs.maxItems
+        {
+            let tail = records.count == prefs.maxItems ? records.last : nil
+            let bytes = last.bytes + clip.footprint - (tail?.footprint ?? 0)
+            if tail?.isPinned != true, bytes <= prefs.maxSize * mebibyte {
+                let key = clip.id.uuidString
+                let metadata = try vault.seal(clip, id: "clip/" + key)
+                try vault.transaction {
+                    try vault.write(body, at: "body/" + key)
+                    try vault.write(metadata, at: "clip/" + key)
+                    if let tail { try vault.removeCopy(tail.id) }
+                }
+                var counts = digestCounts
+                if tail != nil { records.removeLast() }
+                records.insert(clip, at: 0)
+                if let digest = tail?.digest, let n = counts?[digest] {
+                    counts?[digest] = n == 1 ? nil : n - 1
+                }
+                counts?[clip.digest, default: 0] += 1
+                digestCounts = counts
+                retained = (prefs.sort, prefs.protect, bytes)
+                return
+            }
+        }
         var next = records
         var removeOCR = false
         if let updated {
-            if let idx = next.firstIndex(where: { $0.id == updated.id }) {
+            if !inserting, let idx = next.firstIndex(where: { $0.id == updated.id }) {
                 removeOCR = next[idx].ocrBytes != nil && updated.ocrBytes == nil
                 next[idx] = updated
             } else {
@@ -836,6 +983,7 @@ final class Library {
             }
         }
         records = next
+        retained = (prefs.sort, prefs.protect, prefs.maxSize * mebibyte - available)
     }
 }
 

@@ -44,7 +44,9 @@ final class SettingsWindow: NSObject, NSToolbarDelegate {
         contentRect: .init(x: 0, y: 0, width: 636, height: 548),
         styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
     private let session: Session
-    private let toolbar = NSToolbar(identifier: "ClipsSettings")
+    // AppKit mirrors insertions and removals between all toolbars sharing an
+    // identifier. Another session may be showing a different reading order.
+    private let toolbar = NSToolbar(identifier: .init("ClipsSettings." + UUID().uuidString))
     private var pane: SettingsPane = .general
     private var language: Language
     init(_ session: Session) {
@@ -71,6 +73,12 @@ final class SettingsWindow: NSObject, NSToolbarDelegate {
     func refreshLanguage() {
         guard language != session.prefs.language else { return }
         language = session.prefs.language
+        let order = toolbarDefaultItemIdentifiers(toolbar)
+        if toolbar.items.map(\.itemIdentifier) != order {
+            for i in toolbar.items.indices.reversed() { toolbar.removeItem(at: i) }
+            for (i, id) in order.enumerated() { toolbar.insertItem(withItemIdentifier: id, at: i) }
+            toolbar.selectedItemIdentifier = pane.id
+        }
         for item in toolbar.items {
             if let p = SettingsPane(rawValue: item.itemIdentifier.rawValue) {
                 item.image = symbol(p.symbolName, label: p.title, size: 19)
@@ -113,7 +121,8 @@ final class SettingsWindow: NSObject, NSToolbarDelegate {
         SettingsPane.allCases.map(\.id)
     }
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        toolbarAllowedItemIdentifiers(toolbar)
+        let items = toolbarAllowedItemIdentifiers(toolbar)
+        return Language.rtl != (NSApp.userInterfaceLayoutDirection == .rightToLeft) ? Array(items.reversed()) : items
     }
     func toolbarSelectableItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
         toolbarAllowedItemIdentifiers(toolbar)

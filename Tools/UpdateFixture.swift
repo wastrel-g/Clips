@@ -20,7 +20,8 @@ enum UpdateFixture {
         let from110 = root.lastPathComponent.hasSuffix("110")
         let from111 = root.lastPathComponent.hasSuffix("111")
         let from112 = root.lastPathComponent.hasSuffix("112")
-        let patch = from112 ? 2 : (from111 ? 1 : 0)
+        let from113 = root.lastPathComponent.hasSuffix("113")
+        let patch = from113 ? 3 : (from112 ? 2 : (from111 ? 1 : 0))
         let key = Curve25519.Signing.PrivateKey()
         // The retiring and replacement test processes share a disposable
         // storage key for this fixture only. Never consult the user's Keychain.
@@ -53,7 +54,7 @@ enum UpdateFixture {
                 to: contents.appendingPathComponent("Resources/Clips.icns"))
             guard var values = try PropertyListSerialization.propertyList(from: template, format: nil) as? [String: Any]
             else { throw UpdateError.invalid }
-            let modern = from110 || from111 || from112
+            let modern = from110 || from111 || from112 || from113
             let version = modern ? "1.1.\(index + patch)" : "1.0.\(index + 2)"
             let build = index + (modern ? 6 + patch : 3)
             values["CFBundleIdentifier"] = id

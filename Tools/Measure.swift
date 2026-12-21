@@ -215,7 +215,8 @@ struct Measure {
         s.board.clearContents()
         precondition(s.board.setString("first after 90s", forType: .string))
         try wait { s.history.first?.title == "first after 90s" }
-        precondition(s.pollInterval == 0.075)
+        precondition(s.pollInterval == 0.05)
+        try wait { s.pollInterval == 0.075 }
     }
 
     static func writes(_ dir: URL, count: Int, group: Int) throws {

@@ -74,7 +74,8 @@ final class Session: NSObject, ObservableObject {
     private var retryClearIDs: Set<UUID>?
     private var retryWrite: (count: Int, epoch: UInt64, app: String?, attempt: Int)?
     @Published private(set) var canUndoDeletion = false
-    @Published private(set) var pendingRemoval: UUID?
+    @Published private(set) var pendingRemoval: UUID? { didSet { removalGeneration &+= 1 } }
+    private var removalGeneration: UInt64 = 0
     private var undoClip: DeletedClip?
     private var undoVersion = 0
     var missingFile: ((UUID) -> Void)?
@@ -119,9 +120,13 @@ final class Session: NSObject, ObservableObject {
     weak var dragOffer: DragOffer?
     let extendedSearch = ExtendedSearch()
     private var timer: Timer?
+    private var quickPolls = 0
+    private static let burstInterval = 0.050
+    private static let fastInterval = 0.075
     private var housekeeping: Timer?
     private var slowAfter: TimeInterval?
     private var economical = false
+    private var selectionMonitor: Any?
     var pollerActive: Bool { timer?.isValid == true }
     var pollInterval: TimeInterval? { timer?.timeInterval }
     var pollTolerance: TimeInterval? { timer?.tolerance }
@@ -388,11 +393,13 @@ final class Session: NSObject, ObservableObject {
 
     func optimizeHistory() {
         guard !memoryOnly, !readOnly else { return }
-        store.perform({ try $0.optimizeHistory() }) { [weak self] result in
-            if case .failure(let error) = result, let self, !self.readOnly, !self.finishing {
-                if case Issue.storage = error { self.notify(tr("migration.retry")) } else { self.report(error) }
-            }
-        }
+        store.perform(
+            { try $0.optimizeHistory() },
+            completion: { [weak self] result in
+                if case .failure(let error) = result, let self, !self.readOnly, !self.finishing {
+                    if case Issue.storage = error { self.notify(tr("migration.retry")) } else { self.report(error) }
+                }
+            })
     }
 
     func updateReady() {
@@ -491,7 +498,25 @@ final class Session: NSObject, ObservableObject {
         refreshPoller(idle: true)
     }
 
+    // A selection ending or a context menu opening can precede a copy. Never
+    // inspect the event or subscribe to keys, movement or scrolling. A hint
+    // alone earns a short burst, not another 30 seconds of fast polling.
+    func anticipateCopy() {
+        guard economical, !blocked else { return }
+        refreshPoller()
+        slowAfter = ProcessInfo.processInfo.systemUptime + 1.5
+    }
+
+    private func stopObservingSelection() {
+        if let selectionMonitor {
+            NSEvent.removeMonitor(selectionMonitor)
+            self.selectionMonitor = nil
+        }
+    }
+
     private func refreshPoller(idle: Bool = false) {
+        stopObservingSelection()
+        quickPolls = 0
         economical = false
         slowAfter = nil
         guard housekeeping != nil, !blocked else {
@@ -504,8 +529,23 @@ final class Session: NSObject, ObservableObject {
             economical = idle
             if !idle { slowAfter = ProcessInfo.processInfo.systemUptime + 30 }
         }
-        let interval = collecting ? 0.025 : (economical ? 0.5 : 0.075)
+        if economical && !demo {
+            selectionMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseUp, .rightMouseDown]) {
+                [weak self] _ in self?.anticipateCopy()
+            }
+        }
+        if collecting {
+            installPoller(every: 0.025, tolerance: 0.004)
+        } else if economical {
+            installPoller(every: 0.5, tolerance: 0.05)
+        } else {
+            installPoller(every: Self.fastInterval)
+        }
+    }
+
+    private func installPoller(every interval: TimeInterval, tolerance: TimeInterval = 0) {
         guard timer?.timeInterval != interval else { return }
+        let changingBurst = timer?.timeInterval == Self.burstInterval || interval == Self.burstInterval
         timer?.invalidate()
         let poller = Timer(timeInterval: interval, repeats: true) { [weak self] timer in
             MainActor.assumeIsolated {
@@ -514,15 +554,21 @@ final class Session: NSObject, ObservableObject {
                     Counts.tick(0)
                 #endif
                 // No SwiftUI reads on the hot path for an unchanged board.
-                if self.retryWrite == nil && !self.lastPause && self.monitor.count == self.board.changeCount {
-                    if self.slowAfter != nil { self.reducePollingIfIdle(at: ProcessInfo.processInfo.systemUptime) }
+                let version = self.board.changeCount
+                if self.monitor.count == version {
+                    if self.quickPolls > 0 {
+                        self.quickPolls -= 1
+                        if self.quickPolls == 0 { self.installPoller(every: Self.fastInterval) }
+                    } else if self.slowAfter != nil {
+                        self.reducePollingIfIdle(at: ProcessInfo.processInfo.systemUptime)
+                    }
                     return
                 }
-                self.poll()
+                self.pollWhenReady(version)
             }
         }
-        if economical { poller.fireDate = Date().addingTimeInterval(interval) }
-        poller.tolerance = collecting ? 0.004 : (economical ? 0.05 : 0.012)
+        if economical || changingBurst { poller.fireDate = Date().addingTimeInterval(interval) }
+        poller.tolerance = tolerance
         RunLoop.main.add(poller, forMode: .common)
         timer = poller
     }
@@ -560,6 +606,7 @@ final class Session: NSObject, ObservableObject {
         pauseTimer?.invalidate()
         NotificationCenter.default.removeObserver(self)
         if !forUpdate { updater.stop() }
+        stopObservingSelection()
         timer?.invalidate()
         housekeeping?.invalidate()
         timer = nil
@@ -859,10 +906,26 @@ final class Session: NSObject, ObservableObject {
         monitor.reset(board, active: demo ? nil : activeApp)
         refreshPoller()
     }
-    func poll(force: Bool = false) {
+    func poll(force: Bool = false) { poll(force: force, observed: board.changeCount) }
+
+    // AppKit announces ownership before a writer finishes declaring items.
+    // Give it one turn on a changed board only. Manual queue boundaries
+    // still sample synchronously and use the same declaration checks.
+    private func pollWhenReady(_ version: Int) {
+        let epoch = captureEpoch
+        let previous = monitor.count
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.001) { [weak self] in
+            guard let self, self.captureEpoch == epoch, !self.blocked, !self.finishing,
+                self.monitor.count == previous, self.board.changeCount == version
+            else { return }
+            self.poll(observed: version)
+        }
+    }
+
+    private func poll(force: Bool = false, observed: Int) {
         guard !polling else { return }
         // A version change, app activation or an explicit panel request ends
-        // the idle phase immediately. No observation of keys or mouse events.
+        // the idle phase immediately.
         if economical {
             refreshPoller()
         } else if slowAfter != nil {
@@ -873,8 +936,7 @@ final class Session: NSObject, ObservableObject {
             return
         }
         if let retry = retryWrite {
-            if retry.count != board.changeCount || retry.app != (demo ? nil : activeApp) || retry.epoch != captureEpoch
-            {
+            if retry.count != observed || retry.app != (demo ? nil : activeApp) || retry.epoch != captureEpoch {
                 retryWrite = nil
                 writeProblem = nil
             } else if force && retry.attempt < 3 {
@@ -882,7 +944,7 @@ final class Session: NSObject, ObservableObject {
                 return
             }
         }
-        guard !blocked, force || monitor.count != board.changeCount else { return }
+        guard !blocked, force || monitor.count != observed else { return }
         polling = true
         defer { polling = false }
         // A system pasteboard permission sheet can spin a nested run loop.
@@ -891,7 +953,8 @@ final class Session: NSObject, ObservableObject {
         var sample = monitor
         defer { if captureEpoch == epoch { monitor = sample } }
         do {
-            if let payload = try sample.sample(board, active: demo ? nil : activeApp, prefs: prefs, suspended: blocked),
+            let source = demo ? nil : activeApp
+            if let payload = try sample.sample(board, active: source, prefs: prefs, observed: observed),
                 captureEpoch == epoch, !blocked
             {
                 if pasteQueue?.collecting == true {
@@ -901,8 +964,17 @@ final class Session: NSObject, ObservableObject {
                         batchError(error)
                     }
                     refreshUI?()
+                } else if timer != nil {
+                    // A second copy can follow closely. Reuse the one timer
+                    // and revert after three unchanged ticks, even in fast mode.
+                    quickPolls = 3
+                    installPoller(every: Self.burstInterval)
                 }
-                add(payload, boardVersion: sample.count)
+                add(payload, boardVersion: sample.count, sourceApp: source)
+            } else if sample.count != observed, sample.needsQuickRetry, captureEpoch == epoch, !blocked {
+                // Allow one early retry for an unfinished publication. Keep
+                // the final retry on the regular tick for slower providers.
+                pollWhenReady(observed)
             }
         } catch {
             if captureEpoch == epoch {
@@ -982,13 +1054,15 @@ final class Session: NSObject, ObservableObject {
                 writeProblem = nil
                 return
             }
-            add(payload, boardVersion: retry.count, attempt: retry.attempt + 1)
+            add(payload, boardVersion: retry.count, sourceApp: retry.app, attempt: retry.attempt + 1)
         } catch { report(error) }
     }
-    func add(_ body: Payload, boardVersion: Int? = nil, attempt: Int = 0, completion: ((Bool) -> Void)? = nil) {
+    func add(
+        _ body: Payload, boardVersion: Int? = nil, sourceApp: String? = nil, attempt: Int = 0,
+        completion: ((Bool) -> Void)? = nil
+    ) {
         let captured = prefs
         let epoch = captureEpoch
-        let app = demo ? nil : activeApp
         guard !blocked, !captured.excludes(body.source) else {
             completion?(false)
             return
@@ -1030,7 +1104,7 @@ final class Session: NSObject, ObservableObject {
                         return
                     }
                     writeProblem = tr("copy.not.saved.retry.saving")
-                    retryWrite = (boardVersion, epoch, app, attempt)
+                    retryWrite = (boardVersion, epoch, sourceApp, attempt)
                     if attempt < 2 {
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6 * Double(attempt + 1)) { [weak self] in
                             guard let self, self.retryWrite?.count == boardVersion, self.retryWrite?.attempt == attempt
@@ -1224,7 +1298,7 @@ final class Session: NSObject, ObservableObject {
         return alert.runModal() == .alertSecondButtonReturn
     }
 
-    func delete(_ id: UUID, expected: UUID? = nil) {
+    func delete(_ id: UUID, expected: UUID? = nil, verifiedPaste: Bool = false) {
         guard !readOnly, !finishing else {
             report(Issue.recovery)
             return
@@ -1233,6 +1307,7 @@ final class Session: NSObject, ObservableObject {
             report(Issue.changed)
             return
         }
+        if verifiedPaste && !item.canVerifyPaste { return }
         guard item.supportsUndo || confirmPermanentRemoval() else { return }
         guard !protectedSession, !finishing else { return }
         let captureID = item.captureID
@@ -1242,7 +1317,7 @@ final class Session: NSObject, ObservableObject {
         let version = undoVersion
         store.perform(
             { lib in
-                let undo = try lib.removeForUndo(id, captureID: captureID)
+                let undo = try lib.removeForUndo(id, captureID: captureID, requireUndo: verifiedPaste)
                 return (lib.records, undo)
             },
             completion: { [weak self] result in
@@ -1254,6 +1329,7 @@ final class Session: NSObject, ObservableObject {
                     message = nil
                     undoClip = undo
                     canUndoDeletion = true
+                    if verifiedPaste { batchNotice?(tr("paste.removed.undo")) }
                     DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in
                         if self?.undoVersion == version { self?.forgetDeletion() }
                     }
@@ -1261,15 +1337,74 @@ final class Session: NSObject, ObservableObject {
             })
     }
     func undoDeletion() {
-        guard let undoClip, !protectedSession else { return }
+        guard canUndoDeletion, let undoClip, !protectedSession, !readOnly, !finishing else { return }
         let current = prefs
-        forgetDeletion()
-        modify { try $0.restore(undoClip, prefs: current) }
+        let version = undoVersion
+        canUndoDeletion = false
+        store.perform(
+            { lib in
+                try lib.restore(undoClip, prefs: current)
+                return lib.records
+            },
+            completion: { [weak self] result in
+                guard let self else { return }
+                do {
+                    receive(try result.get())
+                    if version == undoVersion { forgetDeletion() }
+                } catch {
+                    // A failed transaction can be retried within the original
+                    // ten seconds. Never revive an expired or superseded undo.
+                    guard version == undoVersion, !protectedSession, !finishing else { return }
+                    canUndoDeletion = true
+                    report(error)
+                }
+            })
     }
     func confirmRemoval() {
         guard let stamp = pendingRemoval, let item = history.first(where: { $0.captureID == stamp }) else { return }
         message = nil
         delete(item.id, expected: stamp)
+    }
+
+    // Keep an explicit confirmation for every unverified delivery. The
+    // selection, destination, policy and board must still match after AX.
+    func awaitRemoval(
+        _ id: UUID, capture: UUID, pid: pid_t, plan: PastePlan, receipt: PasteTarget.Receipt?
+    ) {
+        pendingRemoval = capture
+        guard let receipt else {
+            resolveRemoval(id, capture: capture, verified: false)
+            return
+        }
+        let attempt = removalGeneration
+        let version = monitor.count
+        let focus = focusGeneration
+        let epoch = pasteEpoch
+        let policy = captureEpoch
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { [weak self] in
+            guard let self, self.removalGeneration == attempt, !self.finishing, !self.protectedSession else { return }
+            @MainActor func current() -> Bool {
+                !self.blocked && self.focusGeneration == focus && self.target == pid && self.pasteEpoch == epoch
+                    && self.captureEpoch == policy && self.prefs.automatic && self.destination(pid) == plan.bundle
+                    && self.prefs.style(for: plan.bundle) == plan.configured && !self.prefs.excludes(plan.bundle)
+                    && self.board.changeCount == version
+            }
+            let verified = current() && receipt.confirmed(in: pid) && current()
+            guard self.removalGeneration == attempt else { return }
+            self.resolveRemoval(id, capture: capture, verified: verified)
+        }
+    }
+
+    func resolveRemoval(_ id: UUID, capture: UUID, verified: Bool) {
+        guard pendingRemoval == capture, !finishing, !protectedSession,
+            let item = history.first(where: { $0.id == id && $0.captureID == capture })
+        else { return }
+        guard verified, !blocked, item.canGroup(prefs), item.canVerifyPaste else {
+            notify(removalMessage)
+            batchNotice?(removalMessage)
+            return
+        }
+        delete(id, expected: capture, verifiedPaste: true)
     }
     func setPinned(_ pinned: Bool, captureID: UUID) {
         guard !protectedSession, !readOnly, !finishing else { return }
@@ -1536,7 +1671,7 @@ extension Session {
         do {
             let verb = try resolve(pick, keys: keys, explicit: explicitAction, copyOnly: copyOnly)
             let focus = focusGeneration
-            let format: PasteStyle? = verb == .plain ? .plain : (original || verb == .pasteRemove ? .original : nil)
+            let format: PasteStyle? = verb == .plain ? .plain : (original ? .original : nil)
             let planForApp = pastePlan(pid, choice: format, copyOnly: copyOnly)
             if case .history(let id) = pick, verb == .remove {
                 delete(id)
@@ -1641,6 +1776,17 @@ extension Session {
                         {
                             throw Issue.target
                         }
+                        var receipt: PasteTarget.Receipt?
+                        if verb == .pasteRemove, !demo, let pid, pid != getpid(), target == pid, !blocked,
+                            prefs.automatic, !planForApp.manual, let bundle = planForApp.bundle,
+                            !prefs.excludes(bundle), !prefs.excludes(value.source), !value.concealed, !value.remote,
+                            value.items.count == 1, value.items[0].count == 1, value.byteCount <= 4096,
+                            value.items[0][0].type == BoardType.string.rawValue,
+                            let row = history.first(where: { $0.captureID == selectedCopy }),
+                            row.canVerifyPaste
+                        {
+                            receipt = PasteTarget.Receipt(pid: pid, payload: value)
+                        }
                         let posted =
                             try deliver(
                                 value, to: pid, count: count, copyOnly: copyOnly, cursor: cursor, plan: planForApp)
@@ -1649,9 +1795,9 @@ extension Session {
                             if verb == .pasteRemove {
                                 if posted && pid == getpid() {
                                     delete(id, expected: selectedCopy)
-                                } else if posted {
-                                    pendingRemoval = selectedCopy
-                                    notify(removalMessage)
+                                } else if posted, let selectedCopy, let pid {
+                                    awaitRemoval(
+                                        id, capture: selectedCopy, pid: pid, plan: planForApp, receipt: receipt)
                                 } else {
                                     notify(
                                         tr("automatic.paste.unavailable.press.v.item"))

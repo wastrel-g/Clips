@@ -146,7 +146,7 @@ struct KeyChord: Hashable, Codable {
 struct Preferences: Codable, Equatable {
     var maxItems = 30
     var maxSize = 128
-    var itemSize = 32
+    var itemSize = 64
     var sort = Position.used
     var duplicates = DuplicateRule.update
     var clearOnQuit = false
@@ -168,17 +168,22 @@ struct Preferences: Codable, Equatable {
     // choices in an optional field ignored by the old synthesized decoder.
     private var legacyLanguage = Language.automatic
     private var interfaceLanguage: Language?
+    // Older builds decode interfaceLanguage as a closed enum. Send them
+    // "automatic" and keep newer identifiers in an optional string.
+    private var additionalLanguage: String?
     var language: Language {
-        get { interfaceLanguage ?? legacyLanguage }
+        get { additionalLanguage.flatMap(Language.init(rawValue:)) ?? interfaceLanguage ?? legacyLanguage }
         set {
             let legacy = [Language.automatic, .ru, .en].contains(newValue)
             legacyLanguage = legacy ? newValue : .automatic
-            interfaceLanguage = legacy ? nil : newValue
+            interfaceLanguage = legacy || newValue == .fa ? nil : newValue
+            additionalLanguage = newValue == .fa ? newValue.rawValue : nil
         }
     }
     private enum CodingKeys: String, CodingKey {
         case legacyLanguage = "language"
-        case interfaceLanguage, destinations, panelScale, monoPreview, syntaxColors, quickActions, economicalPolling
+        case interfaceLanguage, additionalLanguage, destinations, panelScale, monoPreview, syntaxColors, quickActions,
+            economicalPolling
         case maxItems, maxSize, itemSize, sort, duplicates, clearOnQuit, clearEvery, automatic, rememberSnippets,
             confirmClear, clearMenu, icon, theme, enabled, protect, excludeRemote, screenshots, ocr, excluded,
             inlineCount, folderSize, titleLength, tooltips, tipLength, icons, menuIconSize, numbers, startZero,
@@ -423,6 +428,11 @@ struct Clip: Identifiable, Codable, Equatable {
     var copyID: UUID?
     var captureID: UUID { copyID ?? id }
     var supportsUndo: Bool { !hidden && footprint <= 16 * mebibyte }
+    // A destination can request a plain rendition of rich or grouped data.
+    // Verifying that rendition cannot confirm the original representations.
+    var canVerifyPaste: Bool {
+        supportsUndo && !isPinned && kind == .text && objectCount == 1 && formats == nil
+    }
     var imageRevision: Data?
     var imageItems: [Int]?
     var scannedImages: Int?

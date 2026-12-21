@@ -394,15 +394,22 @@ enum Preview {
             englishEditor.window.orderOut(nil)
         }
         let localizedSettings = SettingsWindow(english)
-        guard Language.catalogs.count == 8 else { throw Issue.read }
+        let originalItems = settings.window.toolbar?.items.map(\.itemIdentifier)
+        guard Language.catalogs.count == 9 else { throw Issue.read }
         for language in Language.supported {
             english.prefs.language = language
             localizedSettings.refreshLanguage()
+            guard let toolbar = localizedSettings.window.toolbar,
+                toolbar.items.map(\.itemIdentifier) == localizedSettings.toolbarDefaultItemIdentifiers(toolbar),
+                toolbar.items.count == SettingsPane.allCases.count,
+                settings.window.toolbar?.items.map(\.itemIdentifier) == originalItems
+            else { throw Issue.read }
             for theme in [Theme.light, Theme.dark] {
                 english.prefs.theme = theme
                 let prefix = "qa-" + language.rawValue + "-" + theme.rawValue + "-"
                 let editCopy = CopyPanel(.edit)
-                editCopy.show(Payload(text: "Clips\n123"), prefs: english.prefs)
+                let text = language == .fa ? "نسخهٔ Clips 1.1.4\nآزمایش ۱۲۳" : "Clips\n123"
+                editCopy.show(Payload(text: text), prefs: english.prefs)
                 try snapshot(editCopy.window, prefix + "edit-copy")
                 editCopy.close()
                 let qr = CopyPanel(.qr(0))

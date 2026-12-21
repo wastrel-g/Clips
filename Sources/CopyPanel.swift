@@ -204,6 +204,13 @@ final class CopyPanel: NSObject, NSWindowDelegate {
 
     func refreshLanguage() {
         window.title = action.title
+        if let stack = window.contentView as? NSStackView {
+            let direction: NSUserInterfaceLayoutDirection = Language.rtl ? .rightToLeft : .leftToRight
+            stack.userInterfaceLayoutDirection = direction
+            stack.alignment = Language.rtl ? .centerX : .leading
+            note.alignment = Language.rtl ? .right : .natural
+            for view in stack.arrangedSubviews { view.userInterfaceLayoutDirection = direction }
+        }
         for view in [choices, text, picture] as [NSView] { view.setAccessibilityLabel(action.title) }
         cancel.title = tr("cancel")
         paste.title = tr("paste") + "  ⌘↩"
@@ -410,6 +417,8 @@ final class CopyPanel: NSObject, NSWindowDelegate {
                     save.isHidden = output.original != nil
                 } else {
                     text.string = action.editing ? output.text : output.text.shortened(160_000)
+                    text.baseWritingDirection = .natural
+                    text.alignment = action.editing && Language.rtl ? .right : .natural
                     if text.string.utf8.count < output.text.utf8.count { result?.note = tr("action.excerpt") }
                     text.scrollToBeginningOfDocument(nil)
                     SyntaxPreview.paint(spans, in: text)

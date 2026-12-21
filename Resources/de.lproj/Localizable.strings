@@ -634,3 +634,4 @@
 "xml.invalid.element" = "Zeile {0}. Element {1} prüfen";
 "yesterday" = "Gestern";
 "you.re.up.to.date" = "Auf dem neuesten Stand";
+"paste.removed.undo" = "Eintrag gelöscht. Mit ⌘Z in Clips innerhalb von 10 Sekunden wiederherstellen.";

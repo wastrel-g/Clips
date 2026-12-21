@@ -189,6 +189,84 @@ final class HotKeys {
 }
 
 enum PasteTarget {
+    // Posting Command-V is not an acknowledgement. Only check a bounded
+    // plain-text insertion at an empty selection in an ordinary text area.
+    // Never request AXValue, the document, or text outside the new range.
+    struct Insertion {
+        let start: Int
+        let before: Int
+        let text: String
+
+        init?(payload: Payload, selection: CFRange, count: Int) {
+            guard !payload.concealed, !payload.remote, payload.items.count == 1, payload.items[0].count == 1,
+                let part = payload.items[0].first, part.type == BoardType.string.rawValue,
+                (1...4096).contains(part.bytes.count), let text = String(data: part.bytes, encoding: .utf8),
+                selection.length == 0, selection.location >= 0, selection.location <= count,
+                count <= Int.max - text.utf16.count
+            else { return nil }
+            start = selection.location
+            before = count
+            self.text = text
+        }
+
+        func matches(selection: CFRange, count: Int, read: (CFRange) -> String?) -> Bool {
+            let length = text.utf16.count
+            guard count == before + length, selection.length == 0, selection.location == start + length,
+                let inserted = read(CFRange(location: start, length: length))
+            else { return false }
+            return text.utf8.elementsEqual(inserted.utf8)
+        }
+    }
+
+    @MainActor
+    struct Receipt {
+        private let element: AXUIElement
+        private let insertion: Insertion
+
+        private static func position(_ element: AXUIElement) -> (CFRange, Int)? {
+            let names = [kAXRoleAttribute, kAXSelectedTextRangeAttribute, kAXNumberOfCharactersAttribute]
+            var raw: CFArray?
+            guard AXUIElementSetMessagingTimeout(element, 0.04) == .success,
+                AXUIElementCopyMultipleAttributeValues(element, names as CFArray, .stopOnError, &raw) == .success,
+                let values = raw as? [AnyObject], values.count == 3, values[0] as? String == kAXTextAreaRole,
+                CFGetTypeID(values[1]) == AXValueGetTypeID(), let count = values[2] as? NSNumber
+            else { return nil }
+            var range = CFRange()
+            guard AXValueGetValue(values[1] as! AXValue, .cfRange, &range) else { return nil }
+            var subrole: CFTypeRef?
+            switch AXUIElementCopyAttributeValue(element, kAXSubroleAttribute as CFString, &subrole) {
+            case .noValue, .attributeUnsupported: break
+            case .success:
+                guard let role = subrole as? String, role != kAXSecureTextFieldSubrole else { return nil }
+            default: return nil
+            }
+            return (range, count.intValue)
+        }
+
+        init?(pid: pid_t, payload: Payload) {
+            guard let element = PasteTarget.focusedElement(pid), let (range, count) = Self.position(element),
+                let insertion = Insertion(payload: payload, selection: range, count: count)
+            else { return nil }
+            self.element = element
+            self.insertion = insertion
+        }
+
+        func confirmed(in pid: pid_t) -> Bool {
+            guard let current = PasteTarget.focusedElement(pid), CFEqual(current, element),
+                let (range, count) = Self.position(element)
+            else { return false }
+            return insertion.matches(selection: range, count: count) { inserted in
+                var span = inserted
+                var result: CFTypeRef?
+                guard let requested = AXValueCreate(.cfRange, &span),
+                    AXUIElementCopyParameterizedAttributeValue(
+                        element, kAXStringForRangeParameterizedAttribute as CFString, requested, &result) == .success
+                else { return nil }
+                return result as? String
+            }
+        }
+    }
+
     // On macOS 27.3 a positive general trust check can cover just one application.
     static func allowsPaste(
         in bundleID: String?, check: (CFDictionary?) -> Bool = AXIsProcessTrustedWithOptions

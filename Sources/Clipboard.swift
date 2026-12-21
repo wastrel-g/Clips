@@ -62,12 +62,12 @@ extension Preferences {
         }
         if excludeRemote && types.contains(.remote) { return false }
         if excludes(active) || excludes(previous) || sources.contains(where: excludes) { return false }
-        for type in types where type.kind == nil {
-            if excludes(type.rawValue) { return false }
-            if type.rawValue.contains(".")
-                && excluded.keys.contains(where: { $0.lowercased().hasPrefix(type.rawValue.lowercased() + ".") })
-            {
-                return false
+        for type in types where type.kind == nil && !excluded.isEmpty {
+            let name = type.rawValue.lowercased()
+            let prefix = name.contains(".") ? name + "." : nil
+            for key in excluded.keys {
+                let id = key.lowercased()
+                if name == id || name.hasPrefix(id + ".") || prefix.map(id.hasPrefix) == true { return false }
             }
         }
         return true
@@ -183,13 +183,26 @@ extension Payload {
         var kinds = [Kind]()
         var plain = true
         var address: String?
+        var truncated = false
         for group in items {
-            let type = Payload([group]).kind
+            let part = Payload([group])
+            let type = part.kind
             if !kinds.contains(type) { kinds.append(type) }
             let name = group.first(where: { $0.type == BoardType.fileURL.rawValue }).flatMap {
                 Self.localFile($0.bytes)?.lastPathComponent
             }
-            let value = Self.plainText(group)
+            let value: String?
+            if name == nil, !group.contains(where: { $0.type == BoardType.URL.rawValue }),
+                group.contains(where: { $0.type == BoardType.string.rawValue && $0.bytes.count > 40_004 }),
+                let cut = part.excerpt(10000)
+            {
+                // A long part may fill the title on its own. Do not decode
+                // all parts into memory just to join and truncate them again.
+                value = cut.value
+                truncated = truncated || cut.more
+            } else {
+                value = Self.plainText(group)
+            }
             if value == nil { plain = false }
             if let name {
                 parts.append(name)
@@ -212,7 +225,7 @@ extension Payload {
         let detail = extra.joined(separator: "\n")
         let title = full.shortened(10000)
         let other = detail.shortened(10000)
-        let more = title.utf8.count < full.utf8.count || other.utf8.count < detail.utf8.count
+        let more = truncated || title.utf8.count < full.utf8.count || other.utf8.count < detail.utf8.count
         return (title, extra.isEmpty ? nil : other, plain, address, kinds, more)
     }
     var searchableParts: [String] {
@@ -232,8 +245,8 @@ extension Payload {
     }
     var summary: String { indexDetails.title }
     var filesAvailable: Bool {
-        let references = items.flatMap { $0 }.filter { BoardType($0.type) == .fileURL }
-        return references.allSatisfy { item in
+        items.joined().allSatisfy { item in
+            guard item.type == BoardType.fileURL.rawValue else { return true }
             guard let url = Self.localFile(item.bytes),
                 let values = try? url.resourceValues(forKeys: [
                     .isReadableKey, .isUbiquitousItemKey, .ubiquitousItemDownloadingStatusKey,
@@ -245,6 +258,12 @@ extension Payload {
         }
     }
     func plain() throws -> Payload {
+        if items.count == 1, items[0].count == 1, let first = items[0].first,
+            first.type == BoardType.string.rawValue, !first.bytes.isEmpty,
+            String(data: first.bytes, encoding: .utf8) != nil
+        {
+            return self
+        }
         guard let value = text, !value.isEmpty else { throw Issue.noText }
         var copy = Payload(text: value, concealed: concealed)
         copy.source = source
@@ -274,6 +293,7 @@ struct BoardMonitor {
     private(set) var count: Int
     private var previous: String?
     private var retries = 0
+    var needsQuickRetry: Bool { retries == 1 }
 
     init(_ board: NSPasteboard, active: String? = nil) {
         count = board.changeCount
@@ -286,11 +306,11 @@ struct BoardMonitor {
     }
 
     mutating func sample(
-        _ board: NSPasteboard, active: String?, prefs: Preferences, suspended: Bool = false
+        _ board: NSPasteboard, active: String?, prefs: Preferences, suspended: Bool = false, observed: Int? = nil
     ) throws -> Payload? {
         let old = previous
         previous = active
-        let now = board.changeCount
+        let now = observed ?? board.changeCount
         guard count != now else { return nil }
         guard !suspended, !prefs.paused, !prefs.excludes(active), !prefs.excludes(old) else {
             count = now
@@ -327,10 +347,20 @@ struct BoardMonitor {
         guard !root.isEmpty || !entries.isEmpty else { throw Issue.changed }
         guard entries.count <= 1000 else { throw Issue.tooLarge }
         let itemTypes = entries.map(\.types)
+        // A producer can append items (including a final privacy marker)
+        // without changing owners. Match the root and every item in order.
+        func checkDeclarations() throws {
+            let current = board.pasteboardItems ?? []
+            guard current.count == itemTypes.count,
+                current.indices.allSatisfy({ current[$0].types == itemTypes[$0] }),
+                (board.types ?? []) == root, board.changeCount == expected
+            else { throw Issue.changed }
+        }
         var allTypes = Set(root)
         for types in itemTypes { allTypes.formUnion(types) }
         let remote = allTypes.contains(.remote)
         guard prefs.accepts(allTypes, active: active, previous: previous, sources: []) else { return nil }
+        try checkDeclarations()
         // Reject private types before asking any provider for bytes. Check
         // origins on every item as well as root-only declarations.
         var origin: String?
@@ -424,7 +454,7 @@ struct BoardMonitor {
                 return [Flavor(BoardType.fileURL.rawValue, data)]
             }
         }
-        guard board.changeCount == expected else { throw Issue.changed }
+        try checkDeclarations()
         guard !groups.isEmpty else {
             if allTypes.contains(where: accept) { throw Issue.changed }
             return nil
@@ -439,12 +469,45 @@ struct BoardMonitor {
 
     mutating func write(_ value: Payload, to board: NSPasteboard, expected: Int? = nil, localOnly: Bool = false) throws
     {
-        let items = try value.objects()
+        // The root setters only address the first item. Restrict them to
+        // native byte representations, with no privacy or remote promises.
+        // All other copies are fully prepared before taking ownership.
+        let direct: Bool
+        if value.items.count == 1, !value.concealed, !value.remote, let first = value.items[0].first {
+            let group = value.items[0]
+            switch BoardType(first.type) {
+            case .png: direct = group.count == 1
+            case .string:
+                direct =
+                    group.count <= 3 && (group.count < 3 || group[1].type != group[2].type)
+                    && group.dropFirst().allSatisfy {
+                        $0.type == BoardType.rtf.rawValue || $0.type == BoardType.html.rawValue
+                    }
+            default: direct = false
+            }
+        } else {
+            direct = false
+        }
+        let items = direct ? nil : try value.objects()
+        let origin = direct ? Data((value.source ?? "").utf8) : Data()
         if let expected, board.changeCount != expected { throw Issue.changed }
         let own =
             (localOnly || value.concealed) ? board.prepareForNewContents(with: .currentHostOnly) : board.clearContents()
         count = own
-        guard board.writeObjects(items) else { throw Issue.write }
+        if let items {
+            guard board.writeObjects(items) else { throw board.changeCount == own ? Issue.write : Issue.changed }
+        } else {
+            for flavor in value.items[0] {
+                guard board.changeCount == own else { throw Issue.changed }
+                guard board.setData(flavor.bytes, forType: BoardType(flavor.type)) else {
+                    throw board.changeCount == own ? Issue.write : Issue.changed
+                }
+            }
+            guard board.changeCount == own else { throw Issue.changed }
+            guard board.setData(origin, forType: .origin) else {
+                throw board.changeCount == own ? Issue.write : Issue.changed
+            }
+        }
         // Do not mistake another app's intervening change for our own.
         guard board.changeCount == own else { throw Issue.changed }
         retries = 0

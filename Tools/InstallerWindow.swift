@@ -74,7 +74,15 @@ private final class InstallerSurface: NSView {
     override func draw(_ dirtyRect: NSRect) {
         NSColor.white.setFill()
         bounds.fill()
-        if let context = NSGraphicsContext.current?.cgContext { Design.wave(context) }
+        guard let context = NSGraphicsContext.current?.cgContext else { return }
+        NSGraphicsContext.saveGraphicsState()
+        defer { NSGraphicsContext.restoreGraphicsState() }
+        // The wave leaves a clear patch for the credit on the trailing edge.
+        if Language.rtl {
+            context.translateBy(x: bounds.width, y: 0)
+            context.scaleBy(x: -1, y: 1)
+        }
+        Design.wave(context)
         if showArrow { Design.arrow() }
     }
 }
@@ -177,17 +185,18 @@ final class InstallController: NSObject, NSApplicationDelegate, NSWindowDelegate
     ) {
         field.font = font
         field.textColor = Design.color(ink)
+        if Language.rtl, field === heading || field === hint { field.baseWritingDirection = .rightToLeft }
         field.alignment = .center
         field.isSelectable = false
         field.sizeToFit()
         let w = x == nil && right == nil ? size.width - 32 : ceil(field.frame.width) + 4
-        let origin = right.map { size.width - w - $0 } ?? (x ?? size.width / 2) - w / 2
+        let origin = right.map { Language.rtl ? $0 : size.width - w - $0 } ?? (x ?? size.width / 2) - w / 2
         field.frame = NSRect(
             x: round(origin), y: size.height - y - field.frame.height, width: w, height: field.frame.height)
         surface.addSubview(field)
     }
     private func configure() {
-        let left = CGFloat(Design.iconX)
+        let left = Language.rtl ? size.width - CGFloat(Design.iconX) : CGFloat(Design.iconX)
         let right = size.width - left
         let side = CGFloat(Design.iconSize)
         let base = size.height - CGFloat(Design.iconY) - side / 2
@@ -237,8 +246,9 @@ final class InstallController: NSObject, NSApplicationDelegate, NSWindowDelegate
             surface.addSubview(button)
         }
         let x = round((size.width - reveal.frame.width - launch.frame.width - 6) / 2)
-        reveal.setFrameOrigin(NSPoint(x: x, y: 85))
-        launch.setFrameOrigin(NSPoint(x: reveal.frame.maxX + 6, y: 85))
+        let (first, second) = Language.rtl ? (launch, reveal) : (reveal, launch)
+        first.setFrameOrigin(NSPoint(x: x, y: 85))
+        second.setFrameOrigin(NSPoint(x: first.frame.maxX + 6, y: 85))
     }
 
     @objc func begin() { start(in: destination) }
@@ -266,6 +276,7 @@ final class InstallController: NSObject, NSApplicationDelegate, NSWindowDelegate
         case .success(let url):
             installed = url
             heading.stringValue = Design.success
+            hint.baseWritingDirection = .leftToRight
             hint.stringValue = displayPath(url)
             hint.toolTip = hint.stringValue
             hint.lineBreakMode = .byTruncatingMiddle

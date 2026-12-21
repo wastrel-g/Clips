@@ -112,6 +112,11 @@ $(BUILD)/update-112: Tools/UpdateChecks.swift Makefile | $(BUILD)
 	git archive v1.1.2 Sources | tar -xf - -C $(BUILD)/from-112
 	$(SWIFT) $(FLAGS) -D UPDATE_CHECK -D PREVIOUS_112 $(BUILD)/from-112/Sources/*.swift Tools/UpdateChecks.swift -o $@
 
+$(BUILD)/update-113: Tools/UpdateChecks.swift Makefile | $(BUILD)
+	mkdir -p $(BUILD)/from-113
+	git archive v1.1.3 Sources | tar -xf - -C $(BUILD)/from-113
+	$(SWIFT) $(FLAGS) -D UPDATE_CHECK -D PREVIOUS_113 $(BUILD)/from-113/Sources/*.swift Tools/UpdateChecks.swift -o $@
+
 $(BUILD)/update-old: $(SOURCES) Tools/UpdateChecks.swift Makefile | $(BUILD)
 	$(SWIFT) $(FLAGS) -D UPDATE_CHECK $(SOURCES) Tools/UpdateChecks.swift -o $@
 
@@ -121,7 +126,7 @@ $(BUILD)/update-new: $(SOURCES) Tools/UpdateChecks.swift Makefile | $(BUILD)
 $(BUILD)/update-fixture: Sources/Release.swift Sources/UpdateInstallation.swift Tools/UpdateFixture.swift Makefile | $(BUILD)
 	$(SWIFT) $(FLAGS) Sources/Release.swift Sources/UpdateInstallation.swift Tools/UpdateFixture.swift -o $@
 
-update-check: $(BUILD)/update-legacy $(BUILD)/update-110 $(BUILD)/update-111 $(BUILD)/update-112 $(BUILD)/update-old $(BUILD)/update-new $(BUILD)/update-fixture $(BUILD)/Clips.icns
+update-check: $(BUILD)/update-legacy $(BUILD)/update-110 $(BUILD)/update-111 $(BUILD)/update-112 $(BUILD)/update-113 $(BUILD)/update-old $(BUILD)/update-new $(BUILD)/update-fixture $(BUILD)/Clips.icns
 	Tools/UpdateCheck.sh
 
 $(BUILD)/sign-update: Sources/Release.swift Tools/SignUpdate.swift | $(BUILD)
