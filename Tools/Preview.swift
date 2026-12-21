@@ -227,9 +227,18 @@ enum Preview {
             else { throw Issue.noSelection }
         }
         func batchPreviews(_ panel: SearchPanel, _ session: Session, _ prefix: String) throws {
+            // The store completion and the panel's selection update can arrive on separate run loop passes.
+            func waitForPanel(_ ready: () -> Bool) throws {
+                let deadline = Date().addingTimeInterval(3)
+                while !ready() {
+                    guard Date() < deadline else { throw Issue.noSelection }
+                    RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+                }
+            }
             panel.open(.history)
             try key(125, in: panel)
             try key(35, modifiers: .command, in: panel)
+            try waitForPanel { session.pinnedCount == 1 && panel.selection == 0 }
             try snapshot(panel.window, prefix + "-pinned", content: true)
             guard panel.selection == 0, session.pinnedCount == 1 else { throw Issue.noSelection }
             try key(37, modifiers: .command, in: panel)
@@ -241,14 +250,13 @@ enum Preview {
             guard panel.previewing else { throw Issue.noSelection }
             try key(53, in: panel)
             try key(36, modifiers: .option, in: panel)
-            RunLoop.main.run(until: Date().addingTimeInterval(0.15))
-            guard session.pasteQueue?.remaining.count == 2, !panel.visible else { throw Issue.noSelection }
+            try waitForPanel { session.pasteQueue?.remaining.count == 2 && !panel.visible }
             panel.open(.main)
             try snapshot(panel.window, prefix + "-queue", content: true)
             panel.hide()
             session.cancelQueue()
             if let pin = session.history.first(where: \.isPinned) { session.setPinned(false, captureID: pin.captureID) }
-            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            try waitForPanel { session.pinnedCount == 0 }
         }
         for mode in [Theme.light, Theme.dark] {
             app.prefs.theme = mode
