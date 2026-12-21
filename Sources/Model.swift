@@ -146,7 +146,7 @@ struct KeyChord: Hashable, Codable {
 struct Preferences: Codable, Equatable {
     var maxItems = 30
     var maxSize = 128
-    var itemSize = 16
+    var itemSize = 32
     var sort = Position.used
     var duplicates = DuplicateRule.update
     var clearOnQuit = false
@@ -157,6 +157,7 @@ struct Preferences: Codable, Equatable {
     var monoPreview: Bool?
     var syntaxColors: Bool?
     var quickActions: Bool?
+    var economicalPolling: Bool?
     var fontStep: Int { min(6, max(-2, panelScale ?? 0)) }
     var rememberSnippets = false
     var confirmClear = true
@@ -177,7 +178,7 @@ struct Preferences: Codable, Equatable {
     }
     private enum CodingKeys: String, CodingKey {
         case legacyLanguage = "language"
-        case interfaceLanguage, destinations, panelScale, monoPreview, syntaxColors, quickActions
+        case interfaceLanguage, destinations, panelScale, monoPreview, syntaxColors, quickActions, economicalPolling
         case maxItems, maxSize, itemSize, sort, duplicates, clearOnQuit, clearEvery, automatic, rememberSnippets,
             confirmClear, clearMenu, icon, theme, enabled, protect, excludeRemote, screenshots, ocr, excluded,
             inlineCount, folderSize, titleLength, tooltips, tipLength, icons, menuIconSize, numbers, startZero,
@@ -298,10 +299,13 @@ struct Payload: Codable, Equatable {
         addLength(remote ? 1 : 0)
         for group in items {
             addLength(group.count)
-            for f in group.sorted(by: { $0.type < $1.type }) {
-                let key = Data(f.type.utf8)
-                addLength(key.count)
-                hash.update(data: key)
+            let ordered = group.count > 1 ? group.sorted(by: { $0.type < $1.type }) : group
+            for f in ordered {
+                var type = f.type
+                type.withUTF8 { bytes in
+                    addLength(bytes.count)
+                    hash.update(bufferPointer: UnsafeRawBufferPointer(bytes))
+                }
                 addLength(f.bytes.count)
                 hash.update(data: f.bytes)
             }

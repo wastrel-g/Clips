@@ -73,7 +73,7 @@ final class Vault {
             schema = versions[0]
         } else {
             try exec(
-                "PRAGMA journal_mode=DELETE; PRAGMA auto_vacuum=FULL; CREATE TABLE vault(id TEXT PRIMARY KEY, data BLOB NOT NULL) WITHOUT ROWID;"
+                "PRAGMA journal_mode=DELETE; PRAGMA auto_vacuum=FULL; CREATE TABLE vault\(Self.columns);"
             )
             try put([1], at: "version")
         }
@@ -142,10 +142,47 @@ final class Vault {
         if let id, sqlite3_bind_text(stmt, 1, id, -1, transient) != SQLITE_OK { throw Issue.storage }
         return try body(stmt)
     }
-    // Keep individual snippets out of the WITHOUT ROWID b-tree. A typical
-    // 1 KiB snippet would otherwise allocate a separate 4 KiB overflow page.
+    // A WITHOUT ROWID index puts many common 1 KiB values on separate
+    // overflow pages. Keep only the opaque identifier in the primary index.
+    private static let columns = "(id TEXT NOT NULL PRIMARY KEY, data BLOB NOT NULL)"
+
+    func hasLegacyLayout() throws -> Bool {
+        try withStatement("SELECT sql FROM sqlite_master WHERE type='table' AND name='vault'") { stmt in
+            guard sqlite3_step(stmt) == SQLITE_ROW, let sql = sqlite3_column_text(stmt, 0) else { throw Issue.storage }
+            // Only rewrite the exact layout produced by older releases.
+            return String(cString: sql).replacingOccurrences(of: "\"", with: "")
+                == "CREATE TABLE vault(id TEXT PRIMARY KEY, data BLOB NOT NULL) WITHOUT ROWID"
+        }
+    }
+
+    /// Keep the logical schema, key, IDs and every encrypted byte. DDL and
+    /// verification share the same transaction, including the final swap.
+    fileprivate func repack(verify: () throws -> Void, beforeCommit: () throws -> Void) throws {
+        guard !readOnly, try hasLegacyLayout() else { return }
+        try transaction {
+            guard try hasLegacyLayout() else { return }
+            try withStatement("SELECT 1 FROM sqlite_master WHERE tbl_name='vault' AND type!='table' LIMIT 1") {
+                guard sqlite3_step($0) == SQLITE_DONE else { throw Issue.storage }
+            }
+            try verify()
+            try exec("CREATE TABLE vault_new\(Self.columns)")
+            try exec("INSERT INTO vault_new(id,data) SELECT id,data FROM vault")
+            try withStatement(
+                """
+                SELECT 1 WHERE (SELECT count(*) FROM vault) != (SELECT count(*) FROM vault_new)
+                    OR EXISTS (SELECT 1 FROM vault v LEFT JOIN vault_new n ON n.id=v.id
+                               WHERE n.data IS NULL OR n.data!=v.data)
+                """
+            ) {
+                guard sqlite3_step($0) == SQLITE_DONE else { throw Issue.storage }
+            }
+            try exec("DROP TABLE vault; ALTER TABLE vault_new RENAME TO vault")
+            try beforeCommit()
+        }
+    }
+
     func createSnippetTable() throws {
-        try exec("CREATE TABLE snippet_items(id TEXT NOT NULL PRIMARY KEY, data BLOB NOT NULL)")
+        try exec("CREATE TABLE snippet_items\(Self.columns)")
     }
 
     func hasSnippetTable() throws -> Bool {
@@ -192,10 +229,14 @@ final class Vault {
             "INSERT INTO \(table(for: id))(id,data) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data",
             id: id
         ) { stmt in
-            let code = data.withUnsafeBytes {
-                sqlite3_bind_blob64(stmt, 2, $0.baseAddress, UInt64($0.count), transient)
+            // SQLite borrows the bytes only through step. Release the binding
+            // before leaving the Data lifetime, including on an IO failure.
+            try data.withUnsafeBytes {
+                defer { sqlite3_clear_bindings(stmt) }
+                guard sqlite3_bind_blob64(stmt, 2, $0.baseAddress, UInt64($0.count), nil) == SQLITE_OK,
+                    sqlite3_step(stmt) == SQLITE_DONE
+                else { throw Issue.storage }
             }
-            guard code == SQLITE_OK, sqlite3_step(stmt) == SQLITE_DONE else { throw Issue.storage }
         }
     }
     func put<T: Encodable>(_ value: T, at id: String) throws { try write(seal(value, id: id), at: id) }
@@ -208,7 +249,10 @@ final class Vault {
             guard count > 0 && count <= Self.maximumRecordBytes, let bytes = sqlite3_column_blob(stmt, 0) else {
                 throw Issue.read
             }
-            do { return try unseal(Data(bytes: bytes, count: count), at: id, as: type) } catch { throw Issue.read }
+            // open returns independently owned plaintext. No borrowed SQLite
+            // bytes may escape this statement or be passed to async readers.
+            let sealed = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: bytes), count: count, deallocator: .none)
+            do { return try unseal(sealed, at: id, as: type) } catch { throw Issue.read }
         }
     }
     func unseal<T: Decodable>(_ data: Data, at id: String, as type: T.Type) throws -> T {
@@ -379,6 +423,7 @@ final class Library {
     private(set) var savedFilters = [SavedFilter]()
     private weak var undoUpdates: DeletedClip.Updates?
     private var snippets: SnippetStore
+    private var launchConfirmed = false
     private var serial: Int64 = 0
     private(set) var unreadable = 0
     private(set) var unreadableFolders = false
@@ -455,21 +500,23 @@ final class Library {
         unreadable += keys.filter { $0.hasPrefix("body/") && !available.contains("clip/" + $0.dropFirst(5)) }.count
     }
 
+    private func verifyContents(_ clip: Clip) throws {
+        guard let payload = try vault.get("body/" + clip.id.uuidString, as: Payload.self),
+            payload.fingerprint == clip.digest
+        else { throw Issue.read }
+        if clip.ocrBytes != nil {
+            guard let text = try vault.get("ocr/" + clip.id.uuidString, as: [String].self), text.count == 1
+            else { throw Issue.read }
+        }
+    }
+
     private func enterRecovery() throws {
         guard !recovering else { return }
         try vault.protectOriginal()
         var readable = [Clip]()
         for clip in records {
             do {
-                guard let payload = try vault.get("body/" + clip.id.uuidString, as: Payload.self),
-                    payload.fingerprint == clip.digest
-                else { throw Issue.read }
-                if clip.ocrBytes != nil {
-                    guard let text = try vault.get("ocr/" + clip.id.uuidString, as: [String].self), text.count == 1
-                    else {
-                        throw Issue.read
-                    }
-                }
+                try autoreleasepool { try verifyContents(clip) }
                 readable.append(clip)
             } catch Issue.read { unreadable += 1 }
         }
@@ -491,6 +538,22 @@ final class Library {
     func confirmLaunch() throws {
         guard !recovering, !unreadableFolders else { throw Issue.recovery }
         try snippets.activate()
+        launchConfirmed = true
+    }
+
+    // Only on the store queue after handover. The normal open keeps lazy
+    // loading. Authenticate bodies one by one only for the one-time rebuild.
+    func optimizeHistory(beforeCommit: () throws -> Void = {}) throws {
+        guard launchConfirmed, !memoryOnly, !recovering, !unreadableFolders else { return }
+        do {
+            try vault.repack(
+                verify: {
+                    for clip in records { try autoreleasepool { try verifyContents(clip) } }
+                }, beforeCommit: beforeCommit)
+        } catch Issue.read {
+            try enterRecovery()
+            throw Issue.read
+        }
     }
     func saveFolders(_ folders: [Folder]) throws {
         guard !recovering, !unreadableFolders else { throw Issue.recovery }
@@ -526,15 +589,17 @@ final class Library {
         _ body: Payload, prefs: Preferences, date: Date = Date(), thumbnail: Data? = nil, revision: Data? = nil,
         scannedImages: Int? = nil
     ) throws -> UUID? {
-        guard !body.items.isEmpty, !body.items.contains(where: \.isEmpty), body.byteCount > 0 else { return nil }
+        let byteCount = body.byteCount
+        guard !body.items.isEmpty, !body.items.contains(where: \.isEmpty), byteCount > 0 else { return nil }
         guard !body.concealed || !prefs.protect, !body.remote || !prefs.excludeRemote, !prefs.excludes(body.source)
         else { return nil }
-        guard body.byteCount <= prefs.itemSize * mebibyte else {
-            throw Issue.size(body.byteCount, prefs.itemSize * mebibyte)
+        guard byteCount <= prefs.itemSize * mebibyte else {
+            throw Issue.size(byteCount, prefs.itemSize * mebibyte)
         }
         let digest = body.fingerprint
         let previous =
-            prefs.duplicates == .keep ? nil : records.filter { $0.digest == digest }.max { $0.lastUse < $1.lastUse }
+            prefs.duplicates == .keep
+            ? nil : records.lazy.filter { $0.digest == digest }.max { $0.lastUse < $1.lastUse }
         if previous != nil && prefs.duplicates == .ignore { return nil }
         let order = next()
         var clip =
@@ -560,7 +625,7 @@ final class Library {
         clip.prepareSearch()
         // The digest omits the source and sorts flavors. Only reuse a verified, identical body.
         // Keep the extra decode bounded, even when the per-item limit is much higher.
-        if let prior = previous, prior.source == body.source, (mebibyte...16 * mebibyte).contains(body.byteCount),
+        if let prior = previous, prior.source == body.source, (mebibyte...32 * mebibyte).contains(byteCount),
             try payload(prior.id) == body
         {
             try commit(clip, prefs: prefs)

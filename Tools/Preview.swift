@@ -311,7 +311,7 @@ enum Preview {
                 ("check", AppUpdater.Status.checking), ("available", .available(example)), ("current", .current),
                 ("offline", .failed(.connection)),
             ] {
-                app.updater.preview(state)
+                app.updater.preview(state, scheduled: name == "current" || name == "offline")
                 try snapshot(settings.window, prefix + "update-" + name)
             }
             app.updater.preview(.idle)
@@ -432,6 +432,17 @@ enum Preview {
                     localizedSettings.show(pane)
                     try snapshot(localizedSettings.window, prefix + pane.rawValue)
                 }
+                let size = localizedSettings.window.contentView?.bounds.size ?? NSSize(width: 636, height: 548)
+                localizedSettings.window.setContentSize(NSSize(width: SettingsWindow.minimumWidth, height: 548))
+                english.prefs.economicalPolling = true
+                localizedSettings.show(.history)
+                try snapshot(localizedSettings.window, prefix + "history-economy")
+                english.prefs.economicalPolling = nil
+                english.updater.preview(.failed(.connection), scheduled: true)
+                localizedSettings.show(.about)
+                try snapshot(localizedSettings.window, prefix + "update-schedule")
+                english.updater.preview(.idle)
+                localizedSettings.window.setContentSize(size)
                 localizedSettings.window.orderOut(nil)
             }
         }

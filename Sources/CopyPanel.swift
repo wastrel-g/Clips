@@ -380,10 +380,12 @@ final class CopyPanel: NSObject, NSWindowDelegate {
                 (output, choices) = try run()
             }
             try Task.checkCancellation()
-            let preview = try output.image.map { value in
-                guard let image = Media.scaled(value.bytes, pixels: 720) else { throw Issue.read }
-                return image
-            }
+            let preview =
+                try output.preview
+                ?? output.image.map { value in
+                    guard let image = Media.scaled(value.bytes, pixels: 720) else { throw Issue.read }
+                    return image
+                }
             let spans = !operation.editing && prefs.syntaxColors != false ? try SyntaxPreview.tokens(output.text) : []
             return (output, choices, spans, preview)
         }
@@ -398,6 +400,8 @@ final class CopyPanel: NSObject, NSWindowDelegate {
                 let (output, strings, spans, preview) = try outcome.get()
                 guard output.stamp?.isCurrent != false else { throw Issue.fileChanged }
                 result = output
+                // A preview of one object needs no other group members.
+                if case .smart(.preview, _) = action { content = nil }
                 values = strings
                 if let preview {
                     picture.image = NSImage(cgImage: preview, size: .zero)
@@ -531,7 +535,12 @@ final class CopyPanel: NSObject, NSWindowDelegate {
         picture.image = nil
         previous.stringValue = ""
         previous.toolTip = nil
+        previous.setAccessibilityLabel(nil)
+        swatch.image = nil
+        swatch.setAccessibilityLabel(nil)
         result = nil
+        copy.isEnabled = false
+        paste.isEnabled = false
         content = nil
         accept = nil
         dismissed?(submitted)

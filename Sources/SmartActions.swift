@@ -41,6 +41,7 @@ enum SmartAction: Sendable {
         var text: String = ""
         var note: String?
         var image: EncodedImage?
+        var preview: CGImage?
         var source: String?
         var original: Payload?
         var stamp: Media.Input?
@@ -67,17 +68,19 @@ enum SmartAction: Sendable {
             guard stamp.isCurrent else { throw Issue.fileChanged }
             return Output(image: image, stamp: stamp)
         case .preview:
-            if let text = one.text {
-                return Output(text: text, original: one)
+            if let text = one.excerpt(160_000) {
+                return Output(text: text.value, note: text.more ? tr("action.excerpt") : nil, original: one)
             }
             if one.kind == .files { return Output(text: try one.file(at: 0).path, original: one) }
             guard prefs.enabled.contains(.image) else { throw Issue.privacy }
             var p = prefs
             p.thumbnails = true
             guard let stamp = Media.Input(one, prefs: p), let bytes = Media.image(one, prefs: p),
-                let bitmap = Media.scaled(bytes, pixels: 1200), stamp.isCurrent
+                let bitmap = Media.scaled(bytes, pixels: 720), stamp.isCurrent
             else { throw Issue.read }
-            return Output(image: try EncodedImage(image: bitmap, format: .png), original: one, stamp: stamp)
+            // The panel displays a bitmap and submits the untouched original.
+            // There is no exported file to encode and decode for this action.
+            return Output(preview: bitmap, original: one, stamp: stamp)
         case .cleanURL:
             guard let link = one.webLink, let (cleaned, count) = link.cleaned() else {
                 throw Issue.xml(tr("link.unsafe"))

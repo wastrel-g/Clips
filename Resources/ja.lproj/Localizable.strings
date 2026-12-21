@@ -111,7 +111,6 @@
 "clipboard.access.denied" = "クリップボードへのアクセスが拒否されました";
 "clipboard.access.settings" = "クリップボードのアクセス設定";
 "clips.checks.duplicates.limits.formats.and" = "\nClipsは重複、上限、形式、機密マークを確認します。";
-"clips.checks.github.daily.and.restarts" = "毎日GitHubを確認し、更新後に再起動します";
 "clips.checks.the.source.and.the" = "コピー元と使用中のアプリを確認します。\n既存の履歴は保持されます。";
 "clips.installer" = "Clipsインストーラ";
 "clips.is.already.installed" = "Clipsはインストール済みです";
@@ -261,6 +260,8 @@
 "history.and.snippets" = "履歴とスニペット";
 "history.and.snippets.are.encrypted.on" = "履歴とスニペットはこのMacで暗号化されます。\n鍵はキーチェーンに保存されます。";
 "history.cleanup.failed" = "履歴の消去に失敗しました";
+"history.economy" = "待機中の動作を減らす";
+"history.economy.detail" = "30 秒間コピーがないと、0.5 秒ごとに確認します。素早く 2 回コピーすると、最初の項目が記録されない場合があります。キューへの収集速度は変わりません。";
 "history.cleanup.schedule" = "履歴を消去";
 "history.filters" = "履歴フィルタ";
 "history.is.empty" = "履歴は空です";
@@ -366,7 +367,7 @@
 "menu.icon.size" = "メニューアイコンのサイズ";
 "menu.range" = "{0}〜{1}";
 "mib" = "MiB";
-"migration.retry" = "スニペットは以前の形式のままです。ディスクの空き容量を増やし、Clips を再起動すると再試行します。";
+"migration.retry" = "データは以前の形式のままです。ディスクの空き容量を増やし、Clips を再起動すると再試行します。";
 "minimize" = "しまう";
 "modifier.off" = "オフ";
 "monthly" = "毎月";
@@ -613,6 +614,8 @@
 "update.previous.item" = "前の項目を更新";
 "updated.to.version" = "更新後のバージョン ";
 "updates" = "アップデート";
+"updates.automatic.help" = "選択した間隔で GitHub の更新を確認し、インストール後に Clips を再起動します。";
+"updates.last.success" = "前回の確認成功日時　{0}";
 "updates.from.github" = "GitHubからのアップデート";
 "updating.results" = "結果を更新中";
 "use.or.with.another.key.press" = "⌘、⌥、⌃のいずれかと別のキーを押します。\nEscでキャンセル";

@@ -47,9 +47,26 @@ final class AppUpdater: ObservableObject {
         }
     }
 
+    enum Interval: Int, CaseIterable {
+        case daily = 86400
+        case weekly = 604800
+        case monthly = 2_592_000
+        var seconds: TimeInterval { TimeInterval(rawValue) }
+        var label: String {
+            switch self {
+            case .daily: return tr("daily")
+            case .weekly: return tr("weekly")
+            case .monthly: return tr("monthly")
+            }
+        }
+    }
+
     typealias Fetch = (URL, Int) async throws -> Data
     private static let preference = "updates.automatic"
     private static let nextCheck = "updates.nextCheck"
+    private static let frequency = "updates.interval"
+    private static let lastCheck = "updates.lastSuccess"
+    private static let retry = "updates.retry"
     private let defaults: UserDefaults?
     private let current: InstalledApp?
     private let fetch: Fetch
@@ -57,8 +74,16 @@ final class AppUpdater: ObservableObject {
     private var pending: StagedUpdate?
     private var background = false
     private var due: Date
-    @Published private(set) var automatic: Bool
-    @Published private(set) var status = Status.idle
+    @Published private(set) var automatic: Bool { didSet { scheduleChanged?() } }
+    @Published private(set) var interval: Interval
+    @Published private(set) var lastSuccessfulCheck: Date?
+    @Published private(set) var status = Status.idle { didSet { scheduleChanged?() } }
+    var scheduleChanged: (() -> Void)?
+    var nextMaintenance: Date? {
+        if pending != nil { return .distantPast }
+        guard automatic, !status.busy else { return nil }
+        return due.timeIntervalSinceNow > interval.seconds ? .distantPast : due
+    }
     var canRestart: ((Bool) -> Bool)?
     var install: ((StagedUpdate, Bool) async throws -> Void)?
 
@@ -70,6 +95,8 @@ final class AppUpdater: ObservableObject {
         self.current = current
         self.fetch = fetch
         automatic = defaults?.bool(forKey: Self.preference) ?? false
+        interval = Interval(rawValue: defaults?.integer(forKey: Self.frequency) ?? 0) ?? .daily
+        lastSuccessfulCheck = defaults?.object(forKey: Self.lastCheck) as? Date
         due = defaults?.object(forKey: Self.nextCheck) as? Date ?? .distantPast
     }
 
@@ -81,8 +108,21 @@ final class AppUpdater: ObservableObject {
         guard case .ready = status, let pending else { return }
         self.pending = nil
         status = .available(pending.release)
-        if automatic { schedule(after: 86400) }
+        if automatic { schedule() }
         background = false
+    }
+
+    func setInterval(_ value: Interval) {
+        guard !isInstalling, interval != value else { return }
+        // Keep the original anchor even when the user changes the setting
+        // repeatedly. A pending retry retains its shorter deadline.
+        let anchor = due.addingTimeInterval(-interval.seconds)
+        interval = value
+        defaults?.set(value.rawValue, forKey: Self.frequency)
+        if due != .distantPast && defaults?.bool(forKey: Self.retry) != true {
+            schedule(from: anchor)
+        }
+        if automatic { tick() }
     }
 
     func setAutomatic(_ enabled: Bool) {
@@ -128,7 +168,7 @@ final class AppUpdater: ObservableObject {
                 }
                 task = nil
             }
-        } else if automatic && pending == nil && (now >= due || due.timeIntervalSince(now) > 86400) {
+        } else if automatic && pending == nil && (now >= due || due.timeIntervalSince(now) > interval.seconds) {
             start(nil, background: true)
         }
     }
@@ -140,14 +180,16 @@ final class AppUpdater: ObservableObject {
         start(release, background: false)
     }
 
-    private func schedule(after seconds: TimeInterval) {
-        due = Date().addingTimeInterval(seconds)
+    private func schedule(from date: Date = Date(), retry: Bool = false) {
+        due = date.addingTimeInterval(retry ? 3600 : interval.seconds)
         defaults?.set(due, forKey: Self.nextCheck)
+        defaults?.set(retry, forKey: Self.retry)
+        scheduleChanged?()
     }
 
     private func fail(_ error: Error, fallback: UpdateError) {
         status = .failed(error as? UpdateError ?? fallback)
-        if automatic { schedule(after: 3600) }
+        if automatic { schedule(retry: true) }
     }
 
     private func start(_ item: AppRelease?, background: Bool) {
@@ -174,7 +216,10 @@ final class AppUpdater: ObservableObject {
                     update = try AppRelease.latest(
                         from: data, key: current.key, identifier: current.identifier, currentVersion: current.version,
                         currentBuild: current.build)
-                    schedule(after: 86400)
+                    let verified = Date()
+                    lastSuccessfulCheck = verified
+                    defaults?.set(verified, forKey: Self.lastCheck)
+                    schedule(from: verified)
                 }
                 guard let update else {
                     status = .current
@@ -204,10 +249,15 @@ final class AppUpdater: ObservableObject {
     func didRelaunch() {
         guard let current else { return }
         status = .installed(current.version)
-        schedule(after: 86400)
+        schedule()
     }
 
     #if PREVIEW
-        func preview(_ value: Status) { status = value }
+        func preview(_ value: Status, scheduled: Bool = false) {
+            status = value
+            automatic = scheduled
+            interval = scheduled ? .weekly : .daily
+            lastSuccessfulCheck = scheduled ? Date(timeIntervalSince1970: 1_798_000_000) : nil
+        }
     #endif
 }

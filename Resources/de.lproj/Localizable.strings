@@ -111,7 +111,6 @@
 "clipboard.access.denied" = "Zugriff auf Zwischenablage verweigert";
 "clipboard.access.settings" = "Zugriff auf Zwischenablage";
 "clips.checks.duplicates.limits.formats.and" = "\nClips prüft Duplikate, Limits, Formate und Datenschutzmarkierungen.";
-"clips.checks.github.daily.and.restarts" = "Clips prüft GitHub täglich und startet nach einem Update neu";
 "clips.checks.the.source.and.the" = "Clips prüft Quell-App und aktive App.\nVorhandene Einträge bleiben im Verlauf.";
 "clips.installer" = "Clips-Installation";
 "clips.is.already.installed" = "Clips ist bereits installiert";
@@ -261,6 +260,8 @@
 "history.and.snippets" = "Verlauf und Vorlagen";
 "history.and.snippets.are.encrypted.on" = "Verlauf und Vorlagen sind auf diesem Mac verschlüsselt.\nDer Schlüssel liegt im Schlüsselbund.";
 "history.cleanup.failed" = "Verlauf konnte nicht bereinigt werden";
+"history.economy" = "Im Leerlauf Energie sparen";
+"history.economy.detail" = "Nach 30 Sekunden ohne Kopiervorgang prüft Clips alle 0,5 Sekunden. Die erste von zwei schnellen Kopien kann fehlen. Die Warteschlange bleibt immer schnell.";
 "history.cleanup.schedule" = "Verlauf löschen";
 "history.filters" = "Verlaufsfilter";
 "history.is.empty" = "Verlauf ist leer";
@@ -366,7 +367,7 @@
 "menu.icon.size" = "Symbolgröße im Menü";
 "menu.range" = "Von {0} bis {1}";
 "mib" = "MiB";
-"migration.retry" = "Die Textbausteine haben noch das bisherige Format. Gib Speicherplatz frei und starte Clips für einen neuen Versuch erneut.";
+"migration.retry" = "Die Daten haben noch das bisherige Format. Gib Speicherplatz frei und starte Clips für einen neuen Versuch erneut.";
 "minimize" = "Im Dock ablegen";
 "modifier.off" = "Aus";
 "monthly" = "Monatlich";
@@ -613,6 +614,8 @@
 "update.previous.item" = "Vorigen Eintrag aktualisieren";
 "updated.to.version" = "Aktualisiert auf Version ";
 "updates" = "Updates";
+"updates.automatic.help" = "Clips sucht nach Zeitplan auf GitHub nach Updates und startet nach der Installation neu.";
+"updates.last.success" = "Letzte erfolgreiche Prüfung · {0}";
 "updates.from.github" = "Updates von GitHub";
 "updating.results" = "Ergebnisse aktualisieren";
 "use.or.with.another.key.press" = "⌘, ⌥ oder ⌃ mit einer anderen Taste drücken.\nMit Esc abbrechen.";

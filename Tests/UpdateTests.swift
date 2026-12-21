@@ -104,12 +104,16 @@ func checkReleaseUpdates(_ directory: URL) throws {
         }
         try expect(!updater.status.busy, "update operation finished")
     }
+    try expect(
+        updater.interval == .daily && updater.lastSuccessfulCheck == nil, "new schedule starts without invented success"
+    )
     updater.tick()
     try expect(!updater.automatic && requests.isEmpty && updater.status == .idle, "opt in before any network access")
     updater.check()
     updater.check()
     try settle()
     try expect(updater.status == .available(item) && requests == [AppRelease.feed], "one check, no automatic download")
+    let firstCheck = try unwrap(updater.lastSuccessfulCheck)
     updater.download()
     updater.download()
     try settle()
@@ -118,6 +122,12 @@ func checkReleaseUpdates(_ directory: URL) throws {
     updater.check()
     try settle()
     try expect(updater.status == .failed(.connection), "network errors cannot report up to date")
+    response = try item.signed(by: Curve25519.Signing.PrivateKey())
+    updater.check()
+    try settle()
+    try expect(
+        updater.status == .failed(.invalid) && updater.lastSuccessfulCheck == firstCheck,
+        "offline, bad archive and unsigned responses never advance the check date")
     response = try release("1.0.9", build: 10).signed(by: signer)
     updater.setAutomatic(true)
     try settle()
@@ -131,11 +141,60 @@ func checkReleaseUpdates(_ directory: URL) throws {
     updater.tick(now: Date().addingTimeInterval(86401))
     try settle()
     try expect(requests.count == count + 1, "check again when due")
+    let last = try unwrap(updater.lastSuccessfulCheck)
+    let beforeFrequency = requests.count
+    for value in [AppUpdater.Interval.weekly, .daily, .monthly, .weekly] { updater.setInterval(value) }
+    let reloaded = AppUpdater(defaults: defaults, current: installed) { _, _ in throw UpdateError.connection }
+    reloaded.tick(now: last.addingTimeInterval(604799))
+    try expect(
+        reloaded.automatic && reloaded.interval == .weekly && reloaded.lastSuccessfulCheck == last
+            && !reloaded.status.busy && requests.count == beforeFrequency,
+        "weekly interval, success date and anchor survive restart")
+    updater.tick(now: last.addingTimeInterval(604801))
+    updater.setInterval(.monthly)
+    updater.tick(now: .distantFuture)
+    try settle()
+    try expect(
+        requests.count == beforeFrequency + 1 && updater.interval == .monthly,
+        "change during a check does not duplicate the request")
+    let monthly = try unwrap(updater.lastSuccessfulCheck)
+    updater.tick(now: monthly.addingTimeInterval(2_591_999))
+    try expect(!updater.status.busy, "30 day interval after rescheduling")
+    response = Data()
+    updater.tick(now: monthly.addingTimeInterval(2_592_001))
+    try settle()
+    try expect(
+        updater.status == .failed(.connection) && updater.lastSuccessfulCheck == monthly, "failed check after wake")
+    updater.setInterval(.weekly)
+    updater.tick(now: Date().addingTimeInterval(3500))
+    try expect(!updater.status.busy, "keep hourly retry after a settings change")
+    response = try release("1.0.9", build: 10).signed(by: signer)
+    updater.tick(now: Date().addingTimeInterval(3601))
+    try settle()
+    try expect(updater.status == .current, "retry succeeds")
+    let previousSuccess = updater.lastSuccessfulCheck
+    updater.didRelaunch()
+    try expect(updater.lastSuccessfulCheck == previousSuccess, "relaunch is not a feed check")
     updater.setAutomatic(false)
     updater.setAutomatic(true)
     updater.setAutomatic(false)
     RunLoop.main.run(until: Date().addingTimeInterval(0.03))
     try expect(updater.status == .idle && !updater.automatic, "disable cancels a pending background check")
+    let beforeManual = requests.count
+    updater.setInterval(.daily)
+    updater.tick(now: .distantFuture)
+    try expect(!updater.status.busy && requests.count == beforeManual, "disabled means no network even when overdue")
+    updater.check()
+    try settle()
+    try expect(updater.status == .current && requests.count == beforeManual + 1, "manual check with automatic disabled")
+    defaults.set(-3, forKey: "updates.interval")
+    defaults.set(true, forKey: "updates.automatic")
+    defaults.set(Date.distantFuture, forKey: "updates.nextCheck")
+    let invalid = AppUpdater(defaults: defaults, current: installed) { _, _ in throw UpdateError.connection }
+    invalid.tick()
+    try expect(
+        invalid.interval == .daily && invalid.status == .checking, "recover from invalid frequency and future clock")
+    invalid.stop()
     try expect(
         UpdateRelaunch(arguments: ["Clips", "--clips-relaunch", "123", "auto"])?.background == true, "background mode")
 }

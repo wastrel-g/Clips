@@ -213,7 +213,50 @@ func checkActionInterface(_ dir: URL) throws {
     try expect(fixed.text.string == "місто" && board.string(forType: .string) == sample, "preview before copy")
     fixed.submit(copyOnly: true)
     try expect(board.string(forType: .string) == "місто" && s.history.first?.title == "vscnj", "keep original input")
+    try checkPreviewLifecycle(s, image: unwrap(s.history.first { $0.id == id }), text: unwrap(s.history.first))
     try s.finish()
+}
+
+@MainActor
+private func checkPreviewLifecycle(_ session: Session, image: Clip, text: Clip) throws {
+    let count = session.board.changeCount
+    let blocked = DispatchSemaphore(value: 0)
+    session.media.queue.async { _ = blocked.wait(timeout: .now() + 10) }
+    defer { blocked.signal() }
+    session.openCopy(image, action: .smart(.preview, 1), pid: nil)
+    try drain(session)
+    let delayed = try unwrap(session.copyPanel)
+    try expect(!delayed.ready && delayed.result == nil, "image preview waits for the image worker")
+    try expect(try delayed.window.route?(stroke(53)) == true && session.copyPanel == nil, "cancel before decoding")
+    session.openCopy(text, action: .smart(.preview, 0), pid: nil)
+    let next = try unwrap(session.copyPanel)
+    try spinUntil({ next.ready })
+    blocked.signal()
+    session.media.queue.sync {}
+    try drain(session)
+    try expect(
+        delayed.result == nil && next.text.string == text.title && session.copyPanel === next,
+        "late pixels cannot replace the next text selection")
+    session.suspend(Notification(name: NSWorkspace.willSleepNotification))
+    try expect(session.copyPanel == nil && next.result == nil && next.text.string.isEmpty, "sleep clears the preview")
+    session.resume(Notification(name: NSWorkspace.didWakeNotification))
+    session.openCopy(image, action: .smart(.preview, 1), pid: nil)
+    let loaded = try unwrap(session.copyPanel)
+    try spinUntil({ loaded.ready })
+    try expect(loaded.result?.preview != nil && loaded.result?.original?.items.count == 1, "one image ready")
+    try session.setMemoryOnly(true)
+    try expect(
+        session.copyPanel == nil && loaded.result == nil && session.history.isEmpty,
+        "a preview cannot cross into temporary history")
+    try session.setMemoryOnly(false)
+    session.openCopy(text, action: .smart(.preview, 0), pid: nil)
+    let closing = try unwrap(session.copyPanel)
+    session.clear()
+    try drain(session)
+    try expect(
+        session.copyPanel == nil && closing.result == nil && closing.text.string.isEmpty
+            && session.history.isEmpty && session.board.changeCount == count,
+        "cleanup prevents late previews and writes")
 }
 
 // Exercise lazy data provision across the pasteboard server, with an

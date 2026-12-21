@@ -43,6 +43,8 @@ extension BoardType {
 extension Preferences {
     func excludes(_ app: String?) -> Bool {
         guard let app, !app.isEmpty else { return false }
+        guard !excluded.isEmpty else { return false }
+        if excluded[app] != nil { return true }
         let name = app.lowercased()
         return excluded.keys.contains {
             let id = $0.lowercased()
@@ -74,11 +76,15 @@ extension Preferences {
 
 extension Payload {
     var kind: Kind {
-        let kinds = items.flatMap { $0.compactMap { BoardType($0.type).kind } }
-        if kinds.contains(.files) { return .files }
-        if kinds.contains(.url) { return .url }
-        if kinds.contains(.text) { return .text }
-        return kinds.first ?? .text
+        var first: Kind?
+        for group in items {
+            for flavor in group {
+                guard let kind = BoardType(flavor.type).kind else { continue }
+                if kind == .files { return .files }
+                if first == nil || kind == .url || (kind == .text && first != .url) { first = kind }
+            }
+        }
+        return first ?? .text
     }
     var fileURLs: [URL] {
         items.flatMap { group in
@@ -145,8 +151,33 @@ extension Payload {
         guard !parts.isEmpty, parts.count == items.count else { return nil }
         return parts.joined(separator: "\n")
     }
+    /// Avoid expanding a multi-megabyte string just to show its beginning.
+    /// Include a complete following grapheme before trusting the boundary.
+    /// Complex combining sequences fall back to the full decoder.
+    func excerpt(_ limit: Int) -> (value: String, more: Bool)? {
+        if items.count == 1, let bytes = items[0].first(where: { $0.type == BoardType.string.rawValue })?.bytes,
+            bytes.count > 4 * (limit + 1)
+        {
+            var end = bytes.index(bytes.startIndex, offsetBy: 4 * (limit + 1))
+            let earliest = end - 3
+            while end > earliest && bytes[end] & 0xC0 == 0x80 { end -= 1 }
+            if let sample = String(data: bytes[..<end], encoding: .utf8) {
+                let part = sample.shortened(limit)
+                if part.utf8.count < sample.utf8.count { return (part, true) }
+            }
+        }
+        guard let full = text else { return nil }
+        let part = full.shortened(limit)
+        return (part, part.utf8.count < full.utf8.count)
+    }
+
     var indexDetails: (title: String, other: String?, plain: Bool, address: String?, kinds: [Kind], more: Bool) {
         guard !concealed else { return ("", nil, false, nil, [], false) }
+        if items.count == 1, items[0].count == 1, items[0][0].type == BoardType.string.rawValue,
+            let cut = excerpt(10000)
+        {
+            return (cut.value, nil, true, nil, [.text], cut.more)
+        }
         var parts = [String]()
         var extra = [String]()
         var kinds = [Kind]()
@@ -224,6 +255,7 @@ extension Payload {
     /// Build every item before touching the destination. Never flatten representations across items.
     func objects() throws -> [NSPasteboardItem] {
         guard !items.isEmpty else { throw Issue.write }
+        let origin = Data((source ?? "").utf8)
         return try items.map { group in
             guard !group.isEmpty else { throw Issue.write }
             let item = NSPasteboardItem()
@@ -232,7 +264,7 @@ extension Payload {
             }
             if concealed && !item.setData(Data(), forType: .secret) { throw Issue.write }
             if remote && !item.setData(Data(), forType: .remote) { throw Issue.write }
-            if !item.setString(source ?? "", forType: .origin) { throw Issue.write }
+            if !item.setData(origin, forType: .origin) { throw Issue.write }
             return item
         }
     }
@@ -294,14 +326,25 @@ struct BoardMonitor {
         let entries = board.pasteboardItems ?? []
         guard !root.isEmpty || !entries.isEmpty else { throw Issue.changed }
         guard entries.count <= 1000 else { throw Issue.tooLarge }
-        let allTypes = Set(root + entries.flatMap(\.types))
+        let itemTypes = entries.map(\.types)
+        var allTypes = Set(root)
+        for types in itemTypes { allTypes.formUnion(types) }
         let remote = allTypes.contains(.remote)
         guard prefs.accepts(allTypes, active: active, previous: previous, sources: []) else { return nil }
-        var sources = entries.compactMap { $0.types.contains(.origin) ? $0.string(forType: .origin) : nil }
-        if root.contains(.origin), let value = board.string(forType: .origin) { sources.append(value) }
-        guard prefs.accepts(allTypes, active: active, previous: previous, sources: sources) else { return nil }
-        let primary = (entries.first?.types ?? root).first { $0.kind != nil }
-        if remote && primary?.kind == .files { return nil }
+        // Reject private types before asking any provider for bytes. Check
+        // origins on every item as well as root-only declarations.
+        var origin: String?
+        if allTypes.contains(.origin) {
+            for i in entries.indices where itemTypes[i].contains(.origin) {
+                guard let name = entries[i].string(forType: .origin), !prefs.excludes(name) else { return nil }
+                if origin == nil { origin = name }
+            }
+            if root.contains(.origin) {
+                guard let name = board.string(forType: .origin), !prefs.excludes(name) else { return nil }
+                if origin == nil { origin = name }
+            }
+        }
+        if remote, (itemTypes.first ?? root).first(where: { $0.kind != nil })?.kind == .files { return nil }
 
         let limit = prefs.itemSize * mebibyte
         var consumed = 0
@@ -333,9 +376,13 @@ struct BoardMonitor {
             return result
         }
         var groups = [[Flavor]]()
-        for item in entries {
-            let group = try collect(item.types) { type in
-                if type == .string || type.canonical == .string || type.canonical == .URL {
+        groups.reserveCapacity(entries.count)
+        for i in entries.indices {
+            let item = entries[i]
+            let group = try collect(itemTypes[i]) { type in
+                // The modern UTF-8 type already carries the canonical bytes.
+                // Only convert legacy text declarations and URL property lists.
+                if type != .string && (type.canonical == .string || type.canonical == .URL) {
                     if let s = item.string(forType: type) { return Data(s.utf8) }
                 }
                 return item.data(forType: type)
@@ -344,16 +391,19 @@ struct BoardMonitor {
         }
         // Root-only representations are safe to associate only with a single item.
         if entries.count <= 1 {
-            let present = Set(groups.flatMap { $0.map(\.type) })
+            let group = groups.first ?? []
+            func contains(_ type: BoardType) -> Bool { group.contains { $0.type == type.rawValue } }
             let extra = root.filter {
-                !present.contains($0.canonical.rawValue)
+                !contains($0.canonical)
                     // AppKit can expose a synthesized, much larger root TIFF for a JPEG.
                     // Keep the original and never request an extra conversion.
                     && !($0.canonical == .tiff
-                        && (present.contains(BoardType.png.rawValue) || present.contains(BoardType.jpeg.rawValue)))
+                        && (contains(.png) || contains(.jpeg)))
             }
             let fallback = try collect(extra) { type in
-                if type.canonical == .string || type.canonical == .URL, let text = board.string(forType: type) {
+                if type != .string, type.canonical == .string || type.canonical == .URL,
+                    let text = board.string(forType: type)
+                {
                     return Data(text.utf8)
                 }
                 return board.data(forType: type)
@@ -382,7 +432,7 @@ struct BoardMonitor {
         guard entries.count <= 1 || groups.count == entries.count else {
             throw Issue.incomplete(groups.count, entries.count)
         }
-        let origin = sources.first ?? active
+        if origin == nil { origin = active }
         let secret = allTypes.contains(.secret) || allTypes.contains(BoardType("com.agilebits.onepassword"))
         return Payload(groups, source: origin.map { String($0.prefix(255)) }, concealed: secret, remote: remote)
     }
@@ -395,7 +445,8 @@ struct BoardMonitor {
             (localOnly || value.concealed) ? board.prepareForNewContents(with: .currentHostOnly) : board.clearContents()
         count = own
         guard board.writeObjects(items) else { throw Issue.write }
-        count = board.changeCount
+        // Do not mistake another app's intervening change for our own.
+        guard board.changeCount == own else { throw Issue.changed }
         retries = 0
     }
 }

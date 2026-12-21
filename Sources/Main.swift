@@ -201,6 +201,7 @@ final class AppController: NSObject, NSApplicationDelegate {
     }
 
     private func start(_ session: Session) {
+        session.optimizeHistory()
         if let relaunch {
             session.updater.didRelaunch()
             if !relaunch.background { showSettings(.about) }

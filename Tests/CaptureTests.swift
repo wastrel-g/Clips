@@ -13,8 +13,48 @@ func checkCaptureModes() throws {
     }
     try cadence(nil)
     s.startTimers()
+    let idle = try unwrap(s.maintenanceDate)
+    try expect(idle.timeIntervalSinceNow > 365 * 86400, "no housekeeping heartbeat without scheduled work")
+    s.prefs.clearEvery = 3600
+    let cleanup = try unwrap(s.maintenanceDate)
+    try expect((3595...3601).contains(cleanup.timeIntervalSinceNow), "schedule at actual cleanup deadline")
+    NotificationCenter.default.post(name: .NSSystemClockDidChange, object: nil)
+    try expect(s.maintenanceDate == cleanup, "clock notification keeps the original deadline")
+    s.prefs.clearEvery = 0
+    try expect(s.maintenanceDate == idle, "removing a deadline parks the timer")
+    s.reducePollingIfIdle(at: .greatestFiniteMagnitude)
     try cadence(75, 12)
+    s.prefs.economicalPolling = true
+    s.reducePollingIfIdle(at: ProcessInfo.processInfo.systemUptime + 20)
+    try cadence(75, 12)
+    s.reducePollingIfIdle(at: .greatestFiniteMagnitude)
+    s.startTimers()
+    try cadence(500, 50)
+    s.poll(force: true)
+    try cadence(75, 12)
+    s.reducePollingIfIdle(at: .greatestFiniteMagnitude)
+    s.togglePause()
+    try cadence(nil)
+    s.reducePollingIfIdle(at: .greatestFiniteMagnitude)
+    try cadence(nil)
+    s.togglePause()
+    try cadence(75, 12)
+    s.reducePollingIfIdle(at: .greatestFiniteMagnitude)
+    s.prefs.economicalPolling = nil
+    try cadence(75, 12)
+    s.prefs.economicalPolling = true
+    s.reducePollingIfIdle(at: .greatestFiniteMagnitude)
+    try writer.write(Payload(text: "repeat"), to: board)
+    let deadline = Date().addingTimeInterval(2)
+    while s.pollInterval == 0.5 && Date() < deadline {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+    }
+    try cadence(75, 12)
+    try drain(s)
+    try expect(s.history.map(\.title) == ["repeat"], "first version after idle recorded just once")
+    s.reducePollingIfIdle(at: .greatestFiniteMagnitude)
     s.beginCollection()
+    s.reducePollingIfIdle(at: .greatestFiniteMagnitude)
     s.startTimers()
     try cadence(25, 4)
     for i in 0..<2 {
@@ -25,6 +65,8 @@ func checkCaptureModes() throws {
     }
     s.finishCollection()
     try cadence(75, 12)
+    s.reducePollingIfIdle(at: .greatestFiniteMagnitude)
+    try cadence(500, 50)
     s.cancelQueue()
     s.beginCollection()
     s.cancelQueue()
@@ -56,10 +98,12 @@ func checkCaptureModes() throws {
     try cadence(25, 4)
     try s.finish()
     try cadence(nil)
+    try expect(s.maintenanceDate == nil, "no maintenance timer after shutdown")
 }
 
 @MainActor
 func checkMixedObjects() throws {
+    try checkCaptureLimits()
     let board = NSPasteboard.withUniqueName()
     defer { board.releaseGlobally() }
     let bitmap = try unwrap(
@@ -118,4 +162,74 @@ func checkMixedObjects() throws {
         try writer.write(result, to: board)
         try expect(board.pasteboardItems?.count == groups.count, "round trip preserves every pasteboard item")
     }
+}
+
+@MainActor
+private func checkCaptureLimits() throws {
+    let board = NSPasteboard.withUniqueName()
+    defer { board.releaseGlobally() }
+    let defaults = Preferences()
+    var previous = defaults
+    previous.itemSize = 16
+    let restored = try JSONDecoder().decode(Preferences.self, from: JSONEncoder().encode(previous))
+    try expect(
+        defaults.itemSize == 32 && defaults.maxSize == 128 && restored.itemSize == 16,
+        "new per-item budget is independent of stored limits")
+    var writer = BoardMonitor(board)
+    for count in [16 * mebibyte, 17 * mebibyte, 32 * mebibyte, 32 * mebibyte + 1] {
+        try autoreleasepool {
+            let bytes = Data(repeating: 65, count: count)
+            let source = Payload([[Flavor(BoardType.string.rawValue, bytes)]], source: "example.synthetic")
+            try writer.write(source, to: board)
+            let version = board.changeCount
+            for settings in [restored, defaults] {
+                do {
+                    let copy = try unwrap(
+                        BoardMonitor.read(
+                            board, expected: version, active: nil, previous: nil,
+                            prefs: settings))
+                    try expect(
+                        copy == source && count <= settings.itemSize * mebibyte, "exact bytes at the configured limit")
+                } catch Issue.size(let size, let limit) {
+                    try expect(
+                        size == count && limit == settings.itemSize * mebibyte && size > limit,
+                        "every representation counts toward the byte budget")
+                }
+                try expect(board.changeCount == version, "no change on refusal")
+            }
+        }
+    }
+
+    let entries = (0..<10).map { [Flavor(BoardType.string.rawValue, Data("Поле \($0) 🎨".utf8))] }
+    let privateCopy = Payload(entries, source: "example.source", concealed: true, remote: true)
+    try writer.write(privateCopy, to: board)
+    let objects = try unwrap(board.pasteboardItems)
+    try expect(
+        objects.count == 10
+            && objects.allSatisfy {
+                $0.types.contains(.remote) && $0.types.contains(.secret)
+                    && $0.string(forType: .origin) == "example.source"
+            }, "source and privacy markers on every object")
+    let v = board.changeCount
+    try expect(
+        try BoardMonitor.read(board, expected: v, active: nil, previous: nil, prefs: defaults) == nil,
+        "reject concealed copy")
+    previous.protect = false
+    try expect(
+        try BoardMonitor.read(board, expected: v, active: nil, previous: nil, prefs: previous) == privateCopy,
+        "ten independent UTF-8 items with origin survive a round trip")
+    try mustFail("incomplete group rejected before clearing") {
+        try writer.write(Payload([entries[0], []]), to: board, expected: v)
+    }
+    try expect(board.changeCount == v, "failed preparation preserves prior contents")
+    var b = Payload(text: "visible")
+    b.source = "allowed.app"
+    var blocked = Payload(text: "restricted")
+    blocked.source = "com.apple.Passwords"
+    let combined = try b.objects() + blocked.objects()
+    board.clearContents()
+    try expect(board.writeObjects(combined), "two different source markers")
+    try expect(
+        try BoardMonitor.read(board, expected: board.changeCount, active: nil, previous: nil, prefs: defaults) == nil,
+        "exclude the entire group if a later item has a blocked source")
 }

@@ -75,9 +75,9 @@ enum Media {
             for (position, item) in entries.enumerated() {
                 guard isCurrent() else { return nil }
                 let recognized: String? = autoreleasepool {
-                    guard let image = Media.scaled(item.data, pixels: 2600), isCurrent() else { return nil }
+                    guard let image = Media.ocrBitmap(item.data), isCurrent() else { return nil }
                     if position == 0 { firstImage(image) }
-                    return isCurrent() ? Media.recognize(image) : nil
+                    return Media.recognize(image, isCurrent: isCurrent)
                 }
                 guard let value = recognized else {
                     complete = false
@@ -121,6 +121,16 @@ enum Media {
     }
 
     static func scaled(_ data: Data, pixels: Int) -> CGImage? {
+        decode(data) { _, _ in pixels }
+    }
+
+    private static func ocrBitmap(_ data: Data) -> CGImage? {
+        // Preserve small glyphs across very wide/tall screenshots. A strip
+        // at the higher limit still has fewer than 2.8 million pixels.
+        decode(data) { w, h in max(w, h) >= 6 * min(w, h) ? 4096 : 2560 }
+    }
+
+    private static func decode(_ data: Data, limit: (Int, Int) -> Int) -> CGImage? {
         #if METRICS
             Counts.tick(1)
         #endif
@@ -135,11 +145,39 @@ enum Media {
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: pixels,
+            kCGImageSourceThumbnailMaxPixelSize: limit(w, h),
             kCGImageSourceShouldCacheImmediately: true,
         ]
         return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
     }
+    // Only the small, internally generated JPEG is eligible for synchronous
+    // drawing. Unopened menu entries retain neither a decoder nor a bitmap.
+    private static func thumbnailSource(_ bytes: Data) -> CGImageSource? {
+        let options = [kCGImageSourceShouldCache: false] as CFDictionary
+        guard bytes.count <= 512 * 1024, let source = CGImageSourceCreateWithData(bytes as CFData, options),
+            CGImageSourceGetType(source) as String? == UTType.jpeg.identifier
+        else { return nil }
+        return source
+    }
+
+    static func thumbnailSize(_ bytes: Data) -> CGSize? {
+        autoreleasepool {
+            guard let source = thumbnailSource(bytes),
+                let info = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+                let w = info[kCGImagePropertyPixelWidth] as? Int, (1...192).contains(w),
+                let h = info[kCGImagePropertyPixelHeight] as? Int, (1...192).contains(h)
+            else { return nil }
+            return CGSize(width: w, height: h)
+        }
+    }
+
+    static func menuThumbnail(_ bytes: Data) -> CGImage? {
+        guard let source = thumbnailSource(bytes), let image = CGImageSourceCreateImageAtIndex(source, 0, nil),
+            (1...192).contains(image.width), (1...192).contains(image.height)
+        else { return nil }
+        return image
+    }
+
     static func preview(_ data: Data) -> Data? {
         scaled(data, pixels: 192).flatMap(preview)
     }
@@ -157,10 +195,118 @@ enum Media {
                 as CFDictionary)
         return CGImageDestinationFinalize(dest) ? buffer as Data : nil
     }
-    static func recognize(_ data: Data) -> String? {
-        scaled(data, pixels: 2600).flatMap(recognize)
+    static func recognize(_ data: Data, isCurrent: () -> Bool = { true }) -> String? {
+        guard isCurrent(), let image = ocrBitmap(data) else { return nil }
+        return recognize(image, isCurrent: isCurrent)
     }
-    private static func recognize(_ image: CGImage) -> String? {
+
+    private static func recognize(_ image: CGImage, isCurrent: () -> Bool) -> String? {
+        guard isCurrent() else { return nil }
+        var result = ""
+        for region in textRegions(image) {
+            guard isCurrent(), let part = autoreleasepool(invoking: { readText(region) }), isCurrent() else {
+                return nil
+            }
+            if !part.isEmpty {
+                if !result.isEmpty { result += "\n" }
+                result += part
+                guard result.utf8.count <= 2 * mebibyte else { return nil }
+            }
+        }
+        return result
+    }
+
+    // Only trim pixels identical to the corner, including alpha. No luminance
+    // threshold that could erase a faint character. Never crop the preview.
+    private static func textRegions(_ image: CGImage) -> [CGImage] {
+        let w = image.width
+        let h = image.height
+        let stride = image.bytesPerRow
+        guard image.bitsPerPixel == 32, stride >= w * 4, let data = image.dataProvider?.data,
+            CFDataGetLength(data) >= h * stride, let base = CFDataGetBytePtr(data)
+        else { return [image] }
+        let bytes = UnsafeRawPointer(base)
+        let background = bytes.loadUnaligned(as: UInt32.self)
+        let blank = [UInt32](repeating: background, count: w)
+        let strip = max(w, h) >= 6 * min(w, h) && max(w, h) > 960
+        var occupied = [Bool](repeating: false, count: strip ? max(w, h) : 0)
+        var left = w
+        var right = 0
+        var top = h
+        var bottom = 0
+        blank.withUnsafeBytes { sample in
+            for y in 0..<h {
+                let row = bytes.advanced(by: y * stride)
+                if memcmp(sample.baseAddress!, row, w * 4) == 0 { continue }
+                if strip {
+                    if w > h {
+                        for x in 0..<w where row.loadUnaligned(fromByteOffset: x * 4, as: UInt32.self) != background {
+                            occupied[x] = true
+                        }
+                    } else {
+                        occupied[y] = true
+                    }
+                }
+                top = min(top, y)
+                bottom = y + 1
+                var x = 0
+                while x < left && row.loadUnaligned(fromByteOffset: x * 4, as: UInt32.self) == background { x += 1 }
+                left = x
+                x = w
+                while x > right && row.loadUnaligned(fromByteOffset: (x - 1) * 4, as: UInt32.self) == background {
+                    x -= 1
+                }
+                right = x
+            }
+        }
+        guard top < bottom && left < right else { return [] }
+        let bounds = CGRect(x: 0, y: 0, width: w, height: h)
+        let padding: CGFloat = strip || max(w, h) < 1200 ? 32 : 64
+        let sections = splitStrip(occupied, within: w > h ? left..<right : top..<bottom)
+        var regions = [CGImage]()
+        for section in sections {
+            let x = w > h ? section : left..<right
+            let y = w > h ? top..<bottom : section
+            let box = CGRect(x: x.lowerBound, y: y.lowerBound, width: x.count, height: y.count)
+                .insetBy(dx: -padding, dy: -padding).intersection(bounds)
+            guard let crop = box == bounds ? image : image.cropping(to: box) else { return [image] }
+            regions.append(crop)
+        }
+        return regions
+    }
+
+    // A long strip can contain several distant labels. Split only inside
+    // completely blank gutters, in reading order, with bounded Vision work.
+    private static func splitStrip(_ occupied: [Bool], within range: Range<Int>) -> [Range<Int>] {
+        guard !occupied.isEmpty, range.count > 960 else { return [range] }
+        var sections = [Range<Int>]()
+        var start = range.lowerBound
+        var previous = start
+        for offset in range where occupied[offset] {
+            if offset - previous > 64 && sections.count < 7 {
+                sections.append(start..<(previous + 1))
+                start = offset
+            }
+            previous = offset
+        }
+        sections.append(start..<range.upperBound)
+        return sections
+    }
+
+    private static func readText(_ image: CGImage) -> String? {
+        // Small type benefits from interpolation before recognition. Bound
+        // this extra allocation to tiny regions and release it per request.
+        var input = image
+        if image.height <= 64 && image.width <= 640,
+            let context = CGContext(
+                data: nil, width: image.width * 2, height: image.height * 2,
+                bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        {
+            context.interpolationQuality = .high
+            context.draw(image, in: CGRect(x: 0, y: 0, width: context.width, height: context.height))
+            input = context.makeImage() ?? image
+        }
         let request = VNRecognizeTextRequest()
         #if METRICS
             Counts.tick(2)
@@ -169,7 +315,7 @@ enum Media {
         request.automaticallyDetectsLanguage = true
         request.usesLanguageCorrection = true
         do {
-            try VNImageRequestHandler(cgImage: image).perform([request])
+            try VNImageRequestHandler(cgImage: input).perform([request])
             let text = (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }.joined(separator: "\n")
             return text.utf8.count <= 2 * mebibyte ? text : nil
         } catch { return nil }

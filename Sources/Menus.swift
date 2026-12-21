@@ -16,19 +16,23 @@ extension NSMenuItem {
 
 extension Clip {
     func art(_ p: Preferences, popup: Bool) -> NSImage? {
-        if let thumb = thumbnail, p.thumbnails, !hidden, let image = NSImage(data: thumb), image.size.height > 0,
-            image.size.width > 0
-        {
+        if let thumb = thumbnail, p.thumbnails, !hidden, let dimensions = Media.thumbnailSize(thumb) {
+            let width = dimensions.width
+            let height = dimensions.height
             let frame = NSSize(
                 width: popup ? min(36, CGFloat(p.thumbWidth)) : CGFloat(p.thumbWidth),
                 height: popup ? min(24, CGFloat(p.thumbHeight)) : CGFloat(p.thumbHeight))
-            let ratio = min(frame.width / image.size.width, frame.height / image.size.height)
-            let size = NSSize(
-                width: max(1, floor(image.size.width * ratio)), height: max(1, floor(image.size.height * ratio)))
+            let ratio = min(frame.width / width, frame.height / height)
+            let size = NSSize(width: max(1, floor(width * ratio)), height: max(1, floor(height * ratio)))
             return NSImage(size: size, flipped: false) { rect in
-                NSBezierPath(roundedRect: rect, xRadius: 3, yRadius: 3).addClip()
-                image.draw(in: rect)
-                return true
+                autoreleasepool {
+                    guard let context = NSGraphicsContext.current?.cgContext,
+                        let image = Media.menuThumbnail(thumb)
+                    else { return false }
+                    NSBezierPath(roundedRect: rect, xRadius: 3, yRadius: 3).addClip()
+                    context.draw(image, in: rect)
+                    return true
+                }
             }
         }
         if !hidden, let color = Swatch.parse(title, prefs: p) {

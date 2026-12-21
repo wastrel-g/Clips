@@ -120,9 +120,14 @@ final class Session: NSObject, ObservableObject {
     let extendedSearch = ExtendedSearch()
     private var timer: Timer?
     private var housekeeping: Timer?
+    private var slowAfter: TimeInterval?
+    private var economical = false
     var pollerActive: Bool { timer?.isValid == true }
     var pollInterval: TimeInterval? { timer?.timeInterval }
     var pollTolerance: TimeInterval? { timer?.tolerance }
+    #if CLIPS_TESTS
+        var maintenanceDate: Date? { housekeeping?.fireDate }
+    #endif
     private var lastPause = false
     private var polling = false
     private var waitingBytes = 0
@@ -247,6 +252,7 @@ final class Session: NSObject, ObservableObject {
         store = WorkQueue(library)
         monitor = BoardMonitor(board)
         super.init()
+        self.updater.scheduleChanged = { [weak self] in self?.scheduleMaintenance() }
         if migrationDeferred { message = tr("migration.retry") }
         reindexSnippets(previous: [])
         library.didEnterRecovery = { [weak self] records, count in
@@ -373,10 +379,20 @@ final class Session: NSObject, ObservableObject {
         policyFailed = false
         savedFilters = filters
         receive(restored)
+        if !enabled { optimizeHistory() }
         // Give the restored history a full interval even if it was hidden for days.
         if !readOnly { scheduleClear() }
         refreshScreenshots()
         refreshUI?()
+    }
+
+    func optimizeHistory() {
+        guard !memoryOnly, !readOnly else { return }
+        store.perform({ try $0.optimizeHistory() }) { [weak self] result in
+            if case .failure(let error) = result, let self, !self.readOnly, !self.finishing {
+                if case Issue.storage = error { self.notify(tr("migration.retry")) } else { self.report(error) }
+            }
+        }
     }
 
     func updateReady() {
@@ -437,23 +453,58 @@ final class Session: NSObject, ObservableObject {
     func startTimers() {
         guard housekeeping == nil, !finishing else { return }
         scheduleResume()
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(clockChanged), name: .NSSystemClockDidChange, object: nil)
         let maintenance = Timer(timeInterval: 2, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.maintain() }
         }
         maintenance.tolerance = 0.4
         RunLoop.main.add(maintenance, forMode: .common)
         housekeeping = maintenance
+        scheduleMaintenance()
         refreshPoller()
     }
 
-    private func refreshPoller() {
+    @objc private func clockChanged() {
+        // Absolute deadlines follow changes to the wall clock. Polling still
+        // uses uptime and cannot enter idle early when the date changes.
+        guard !finishing else { return }
+        scheduleResume()
+        scheduleMaintenance()
+    }
+
+    // Avoid a two-second heartbeat when there is no work. Keep the existing
+    // short retry period for pending restarts and asynchronous cleanup.
+    private func scheduleMaintenance() {
+        guard let housekeeping, !finishing else { return }
+        var next = clearDeadline.flatMap { clearFailed ? nil : $0 } ?? .distantFuture
+        if !protectedSession, !readOnly, let due = updater.nextMaintenance { next = min(next, due) }
+        if !readOnly, prefs.checkEvery > 0, prefs.updateDirectory != nil {
+            next = min(next, (prefs.lastChecked ?? .distantPast).addingTimeInterval(Double(prefs.checkEvery)))
+        }
+        let date = max(next, Date().addingTimeInterval(2))
+        if abs(housekeeping.fireDate.timeIntervalSince(date)) > 0.1 { housekeeping.fireDate = date }
+    }
+
+    func reducePollingIfIdle(at uptime: TimeInterval) {
+        guard let slowAfter, uptime >= slowAfter, !blocked, pasteQueue?.collecting != true else { return }
+        refreshPoller(idle: true)
+    }
+
+    private func refreshPoller(idle: Bool = false) {
+        economical = false
+        slowAfter = nil
         guard housekeeping != nil, !blocked else {
             timer?.invalidate()
             timer = nil
             return
         }
         let collecting = pasteQueue?.collecting == true
-        let interval = collecting ? 0.025 : 0.075
+        if !collecting, prefs.economicalPolling == true {
+            economical = idle
+            if !idle { slowAfter = ProcessInfo.processInfo.systemUptime + 30 }
+        }
+        let interval = collecting ? 0.025 : (economical ? 0.5 : 0.075)
         guard timer?.timeInterval != interval else { return }
         timer?.invalidate()
         let poller = Timer(timeInterval: interval, repeats: true) { [weak self] timer in
@@ -462,10 +513,16 @@ final class Session: NSObject, ObservableObject {
                 #if METRICS
                     Counts.tick(0)
                 #endif
+                // No SwiftUI reads on the hot path for an unchanged board.
+                if self.retryWrite == nil && !self.lastPause && self.monitor.count == self.board.changeCount {
+                    if self.slowAfter != nil { self.reducePollingIfIdle(at: ProcessInfo.processInfo.systemUptime) }
+                    return
+                }
                 self.poll()
             }
         }
-        poller.tolerance = collecting ? 0.004 : 0.012
+        if economical { poller.fireDate = Date().addingTimeInterval(interval) }
+        poller.tolerance = collecting ? 0.004 : (economical ? 0.05 : 0.012)
         RunLoop.main.add(poller, forMode: .common)
         timer = poller
     }
@@ -566,6 +623,12 @@ final class Session: NSObject, ObservableObject {
             scheduleClear()
         }
         if old.automatic != p.automatic { updatePermissions() }
+        if old.economicalPolling != p.economicalPolling { refreshPoller() }
+        if old.checkEvery != p.checkEvery || old.lastChecked != p.lastChecked
+            || old.updateDirectory != p.updateDirectory
+        {
+            scheduleMaintenance()
+        }
         refreshUI?()
     }
 
@@ -714,10 +777,11 @@ final class Session: NSObject, ObservableObject {
             tr("in.system.settings.open.privacy.security", pastePermissionPane))
     }
     func maintain() {
+        defer { scheduleMaintenance() }
         if let time = clearDeadline, time <= Date(), !clearing, !clearFailed { clear(scheduled: true) }
         if lastPause && !prefs.paused { prefs.pausedUntil = nil }
         if !protectedSession && !readOnly { updater.tick() }
-        if prefs.checkEvery > 0, prefs.updateDirectory != nil, !checkingUpdate,
+        if !readOnly, prefs.checkEvery > 0, prefs.updateDirectory != nil, !checkingUpdate,
             Date().timeIntervalSince(prefs.lastChecked ?? .distantPast) >= Double(prefs.checkEvery)
         {
             command?("checkUpdates")
@@ -726,6 +790,7 @@ final class Session: NSObject, ObservableObject {
     private func scheduleClear() {
         clearDeadline = prefs.clearEvery > 0 ? Date().addingTimeInterval(Double(prefs.clearEvery)) : nil
         historyDefaults?.set(clearDeadline, forKey: "clearDeadline")
+        scheduleMaintenance()
     }
     private func scheduleResume() {
         pauseTimer?.invalidate()
@@ -760,6 +825,7 @@ final class Session: NSObject, ObservableObject {
         suspensionReasons.insert(reason(notification))
         pasteEpoch &+= 1
         protectedSession = true
+        scheduleMaintenance()
         resetMonitor()
         refreshScreenshots()
         refreshUI?()
@@ -795,6 +861,13 @@ final class Session: NSObject, ObservableObject {
     }
     func poll(force: Bool = false) {
         guard !polling else { return }
+        // A version change, app activation or an explicit panel request ends
+        // the idle phase immediately. No observation of keys or mouse events.
+        if economical {
+            refreshPoller()
+        } else if slowAfter != nil {
+            slowAfter = ProcessInfo.processInfo.systemUptime + 30
+        }
         if lastPause && !prefs.paused {
             prefs.pausedUntil = nil
             return
@@ -1068,7 +1141,8 @@ final class Session: NSObject, ObservableObject {
                 }
                 guard ticket.valid, let image, let input = Media.Input(image, prefs: settings),
                     let bytes = Media.image(image, prefs: settings), input.isCurrent, ticket.valid,
-                    let text = Media.recognize(bytes), input.isCurrent, ticket.valid
+                    let text = Media.recognize(bytes, isCurrent: { ticket.valid && input.isCurrent }), input.isCurrent,
+                    ticket.valid
                 else { return nil }
                 return (text, input)
             }

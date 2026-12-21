@@ -111,7 +111,6 @@
 "clipboard.access.denied" = "Нет доступа к буферу обмена";
 "clipboard.access.settings" = "Настроить чтение буфера";
 "clips.checks.duplicates.limits.formats.and" = "\nClips проверяет повторы, лимиты, форматы и метки приватности";
-"clips.checks.github.daily.and.restarts" = "Clips проверяет GitHub раз в сутки и перезапускается после установки";
 "clips.checks.the.source.and.the" = "Clips проверяет источник и активное приложение\nУже сохранённые записи остаются в истории";
 "clips.installer" = "Установка Clips";
 "clips.is.already.installed" = "Clips уже есть в папке";
@@ -261,6 +260,8 @@
 "history.and.snippets" = "История и шаблоны";
 "history.and.snippets.are.encrypted.on" = "История и шаблоны зашифрованы на этом Mac\nКлюч хранится в Связке ключей";
 "history.cleanup.failed" = "Не удалось очистить историю";
+"history.economy" = "Экономить энергию в простое";
+"history.economy.detail" = "Через 30 секунд без копирования Clips проверяет буфер раз в полсекунды. Первая из двух быстрых копий может пропасть. Сбор в очередь всегда работает на полной скорости.";
 "history.cleanup.schedule" = "Очистка истории";
 "history.filters" = "Фильтры истории";
 "history.is.empty" = "История пуста";
@@ -366,7 +367,7 @@
 "menu.icon.size" = "Размер значков в меню";
 "menu.range" = "С {0} по {1}";
 "mib" = "МиБ";
-"migration.retry" = "Шаблоны остались в прежнем формате. Освободите место на диске и перезапустите Clips, чтобы повторить перенос.";
+"migration.retry" = "Данные остались в прежнем формате. Освободите место на диске и перезапустите Clips, чтобы повторить перенос.";
 "minimize" = "Свернуть";
 "modifier.off" = "Отключено";
 "monthly" = "Ежемесячно";
@@ -613,6 +614,8 @@
 "update.previous.item" = "Обновить запись";
 "updated.to.version" = "Установлена версия ";
 "updates" = "Обновления";
+"updates.automatic.help" = "Clips проверяет обновления на GitHub по расписанию и перезапускается после установки.";
+"updates.last.success" = "Успешная проверка · {0}";
 "updates.from.github" = "Обновления с GitHub";
 "updating.results" = "Обновление списка";
 "use.or.with.another.key.press" = "Нажмите ⌘, ⌥ или ⌃ вместе с другой клавишей\nДля отмены нажмите Esc";

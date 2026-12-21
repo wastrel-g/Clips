@@ -111,7 +111,6 @@
 "clipboard.access.denied" = "剪贴板访问被拒绝";
 "clipboard.access.settings" = "剪贴板访问设置";
 "clips.checks.duplicates.limits.formats.and" = "\nClips 会检查重复项、限制、格式和隐私标记。";
-"clips.checks.github.daily.and.restarts" = "Clips 每天检查 GitHub 并在安装更新后重新启动";
 "clips.checks.the.source.and.the" = "Clips 会检查来源应用和当前应用。\n已有记录将保留。";
 "clips.installer" = "Clips 安装器";
 "clips.is.already.installed" = "Clips 已安装";
@@ -261,6 +260,8 @@
 "history.and.snippets" = "历史记录和片段";
 "history.and.snippets.are.encrypted.on" = "历史记录和片段在此 Mac 上加密。\n密钥保存在钥匙串中。";
 "history.cleanup.failed" = "清理历史记录失败";
+"history.economy" = "减少空闲时的活动";
+"history.economy.detail" = "30 秒内没有复制时，Clips 每半秒检查一次。快速连续复制两次时，可能会漏掉第一项。收集到队列时始终保持全速。";
 "history.cleanup.schedule" = "清除历史记录";
 "history.filters" = "筛选历史记录";
 "history.is.empty" = "历史记录为空";
@@ -366,7 +367,7 @@
 "menu.icon.size" = "菜单图标大小";
 "menu.range" = "第 {0} 至 {1} 项";
 "mib" = "MiB";
-"migration.retry" = "片段仍使用旧格式。请释放磁盘空间并重新启动 Clips 以重试。";
+"migration.retry" = "数据仍使用旧格式。请释放磁盘空间并重新启动 Clips 以重试。";
 "minimize" = "最小化";
 "modifier.off" = "关闭";
 "monthly" = "每月";
@@ -613,6 +614,8 @@
 "update.previous.item" = "更新原有项";
 "updated.to.version" = "已更新至版本 ";
 "updates" = "更新";
+"updates.automatic.help" = "Clips 会按所选频率检查 GitHub 上的更新，并在安装后重新启动。";
+"updates.last.success" = "上次成功检查时间　{0}";
 "updates.from.github" = "来自 GitHub 的更新";
 "updating.results" = "正在更新结果";
 "use.or.with.another.key.press" = "请将 ⌘、⌥ 或 ⌃ 与其他键组合使用。\n按 Esc 取消";

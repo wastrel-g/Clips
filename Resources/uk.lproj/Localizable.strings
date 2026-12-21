@@ -111,7 +111,6 @@
 "clipboard.access.denied" = "Немає доступу до буфера";
 "clipboard.access.settings" = "Доступ до буфера";
 "clips.checks.duplicates.limits.formats.and" = "\nClips перевіряє повтори, ліміти, формати й позначки приватності";
-"clips.checks.github.daily.and.restarts" = "Clips щодня перевіряє GitHub і перезапускається після оновлення";
 "clips.checks.the.source.and.the" = "Clips перевіряє джерело й активну програму.\nНаявні записи залишаться в історії.";
 "clips.installer" = "Встановлення Clips";
 "clips.is.already.installed" = "Clips уже встановлено";
@@ -261,6 +260,8 @@
 "history.and.snippets" = "Історія та шаблони";
 "history.and.snippets.are.encrypted.on" = "Історія та шаблони зашифровані на цьому Mac.\nКлюч зберігається у В’язці ключів.";
 "history.cleanup.failed" = "Не вдалося очистити історію";
+"history.economy" = "Заощаджувати енергію в простої";
+"history.economy.detail" = "Через 30 секунд без копіювання Clips перевіряє буфер раз на пів секунди. Перша з двох швидких копій може зникнути. Збирання в чергу завжди працює на повній швидкості.";
 "history.cleanup.schedule" = "Очистити історію";
 "history.filters" = "Фільтри історії";
 "history.is.empty" = "Історія порожня";
@@ -366,7 +367,7 @@
 "menu.icon.size" = "Розмір іконок меню";
 "menu.range" = "Від {0} до {1}";
 "mib" = "МіБ";
-"migration.retry" = "Шаблони лишилися у попередньому форматі. Звільніть місце на диску й перезапустіть Clips, щоб повторити перенесення.";
+"migration.retry" = "Дані лишилися у попередньому форматі. Звільніть місце на диску й перезапустіть Clips, щоб повторити перенесення.";
 "minimize" = "Згорнути";
 "modifier.off" = "Вимкнено";
 "monthly" = "Щомісяця";
@@ -613,6 +614,8 @@
 "update.previous.item" = "Оновити попередній запис";
 "updated.to.version" = "Оновлено до версії ";
 "updates" = "Оновлення";
+"updates.automatic.help" = "Clips перевіряє оновлення на GitHub за розкладом і перезапускається після встановлення.";
+"updates.last.success" = "Успішна перевірка · {0}";
 "updates.from.github" = "Оновлення з GitHub";
 "updating.results" = "Оновлення результатів";
 "use.or.with.another.key.press" = "Натисніть ⌘, ⌥ або ⌃ з іншою клавішею.\nEsc для скасування";

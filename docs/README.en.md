@@ -1,6 +1,6 @@
 # Using Clips on macOS
 
-[Download Clips](https://github.com/wastrel-g/Clips/releases/download/v1.1.2/Clips-Installer.zip) &nbsp; [Back to the README](../README.md) &nbsp; [Руководство на русском](guide.md)
+[Download Clips](https://github.com/wastrel-g/Clips/releases/latest/download/Clips-Installer.zip) &nbsp; [Back to the README](../README.md) &nbsp; [Руководство на русском](guide.md)
 
 ## First launch
 
@@ -10,7 +10,7 @@ Unzip the download, open **Clips Installer** and drag Clips onto the blue folder
   <img src="installer.png" width="496" alt="The Clips installer. Drag the app on the left onto the folder on the right.">
 </p>
 
-To install with Finder, open [Clips.dmg](https://github.com/wastrel-g/Clips/releases/download/v1.1.2/Clips.dmg), drag Clips to Applications and eject the disk image. You can also unzip [Clips.zip](https://github.com/wastrel-g/Clips/releases/download/v1.1.2/Clips.zip) directly into Applications.
+To install with Finder, open [Clips.dmg](https://github.com/wastrel-g/Clips/releases/latest/download/Clips.dmg), drag Clips to Applications and eject the disk image. You can also unzip [Clips.zip](https://github.com/wastrel-g/Clips/releases/latest/download/Clips.zip) directly into Applications.
 
 Open Clips from Applications and copy a few sample lines. Clips starts recording with the next copy. If macOS denies clipboard reading, recording pauses. In **General**, open **Clipboard access settings** and allow Clips under **Paste from Other Apps**. Selecting an item replaces the contents of the clipboard.
 
@@ -26,7 +26,7 @@ In an app without permission, select a result in Clips and press <kbd>⌘V</kbd>
 
 ## Updating Clips
 
-**Clips 1.1.2 is available through the signed in-app update.** The standalone installer leaves existing copies untouched. For manual replacement, use the DMG instructions below.
+This guide describes version 1.1.3. Download links and in-app checks point to the latest published release. The standalone installer leaves existing copies untouched. For manual replacement, use the DMG instructions below.
 
 **Why macOS might ask for a password.** In a writable folder, Clips can replace its app without administrator privileges. After restarting, it asks Keychain for the key that decrypts your history and snippets. macOS checks the password. Clips never receives it.
 
@@ -36,11 +36,11 @@ Starting with 1.1.2, releases use a stable local signing certificate. When upgra
 
 **In Clips 1.0.2 or later**, open **About** and click **Check for Updates**. Choose **Download Update** in 1.0.2 or **Install and Restart** in newer versions. Clips downloads and verifies the archive, installs it and reopens About with the new version. Click **Copy version** to include the build number in a support request. If you have the latest release, Clips says **You’re up to date**.
 
-**Install updates automatically** checks immediately and then daily while Clips runs. A background update waits for the current paste, import, edit or search to finish. Choose **Later** to defer a staged update. Restarting through the updater keeps your history even when **Clear on quit** is enabled.
+Automatic updates are off by default. Enable **Install updates automatically** in **About** to check immediately, then every day, week or 30 days while Clips runs. The default is daily. Clips shows the date and time of the last successfully verified release check. When a check fails, automatic mode retries after an hour. Manual checks remain available on any schedule. A background update waits for the current paste, import, edit or search to finish. Choose **Later** to defer a staged update. Restarting through the updater keeps your history even when **Clear on quit** is enabled.
 
 Starting with updates initiated by 1.0.3, the previous copy stays available until the new process opens the library and confirms that it is ready. If startup fails or times out, Clips attempts to restore the previous version.
 
-**Manual replacement, including 1.0.1**. To keep your history, first turn off **Clear on quit** in **History**. Then choose **Quit Clips** in the menu bar. Open the latest [Clips.dmg](https://github.com/wastrel-g/Clips/releases/download/v1.1.2/Clips.dmg), drag Clips to the same Applications folder and choose **Replace**. Eject the disk image and reopen Clips. If you chose **Install for Me**, use the Applications folder in your home directory.
+**Manual replacement, including 1.0.1**. To keep your history, first turn off **Clear on quit** in **History**. Then choose **Quit Clips** in the menu bar. Open the latest [Clips.dmg](https://github.com/wastrel-g/Clips/releases/latest/download/Clips.dmg), drag Clips to the same Applications folder and choose **Replace**. Eject the disk image and reopen Clips. If you chose **Install for Me**, use the Applications folder in your home directory.
 
 Clips requests a signed release file from GitHub and checks the archive against it before unpacking. The request sends no clipboard entries, snippets or account credentials. Automatic updates are off by default.
 
@@ -212,9 +212,13 @@ Screenshot recording is optional. Spotlight may report a file after you switch a
 
 Clips encrypts history and snippets with AES-GCM before writing them to `~/Library/Application Support/dev.wstrl.Clips/library.sqlite`. Restoring this database requires the original Keychain key. XML exports are separate from the encrypted database.
 
-The default limits are 30 items, 16 MiB per copy and 128 MiB of history. The copy limit adds up the bytes of all accepted representations. History size includes encrypted payloads and an estimate for metadata and thumbnails. A group is skipped if an entire object is unavailable or filtered out. Search checks the first 10,000 characters of text and recognition results immediately and loads the rest on demand. Clips stores references to files, so moving a file may affect later pastes.
+After a successful launch, 1.1.3 reorganizes encrypted history once. This can temporarily require extra disk space. If storage runs out, Clips rolls back the transaction and retries on a later launch. The layout remains readable by 1.1.2. Memory-only mode defers this operation.
 
-Clips checks for clipboard changes every 75 ms, or every 25 ms while collecting into the queue. Actual timing depends on system load. Only the last of several rapid changes may be available. Polling stops during a pause, sleep or screen lock. Some apps omit source or privacy markers. Pause recording before copying secrets. Clearing history leaves snippets and the current clipboard intact.
+New installations start with 30 items, 32 MiB per copy and 128 MiB of history. Updates preserve existing limits. The copy limit adds up the bytes of all accepted representations. History size includes encrypted payloads and an estimate for metadata and thumbnails. A group is skipped if an entire object is unavailable or filtered out. Search checks the first 10,000 characters of text and recognition results immediately and loads the rest on demand. Clips stores references to files, so moving a file may affect later pastes.
+
+In **History**, turn on **Reduce idle activity** to check every half second after 30 seconds without copying. A detected change, app switch or opening history restores the fast interval. Two quick copies after inactivity may leave only the second one in history. Keep the default setting or start queue collection before copying a batch.
+
+By default, Clips checks for clipboard changes every 75 ms, or every 25 ms while collecting into the queue. Actual timing depends on system load. Only the last of several rapid changes may be available. Polling stops during a pause, sleep or screen lock. Some apps omit source or privacy markers. Pause recording before copying secrets. Clearing history leaves snippets and the current clipboard intact.
 
 If a write fails, retry while the original copy is still current. History settings show any pending cleanup. If Clips detects a damaged entry, it can open the library read-only. Choose **Save encrypted copy** in **Recovery** and keep the original Keychain key. When preferences cannot be decoded, Clips sets them aside. Resetting preferences leaves recording paused so you can review storage and privacy settings before resuming.
 
@@ -229,9 +233,10 @@ Use Command Line Tools with the macOS 27.3 SDK or later to build Clips. Building
 | `make test-release` | Repeat the suite with production compiler optimizations |
 | `make measure` | Measure startup, opening the panel and libraries, search, typing, saves, paste, XML and images. TSV files go in `build/measure` |
 | `make measure-long` | Run capture trials and a 30-minute alternating idle and active test. Avoid concurrent builds |
-| `make update-check` | Exercise updates from the v1.0.2, v1.1.0 and v1.1.1 tags, restart and recovery after failed launches |
+| `make update-check` | Exercise updates from the v1.0.2, v1.1.0, v1.1.1 and v1.1.2 tags, restart and recovery after failed launches |
 | `make rollback-check` | Read a sample library before migration and preferences with v1.0.4 |
-| `make ventura-check` | Probe Intel macOS 13 compilation and linking in a temporary directory |
+| `make ventura-check` | Build and verify both universal products for macOS 13 in a temporary directory |
+| `make ventura-candidate` | Save both archives for [Intel Ventura validation](releases.md#intel-ventura-test-build) separately from distribution artifacts |
 | `make verify` | Build Clips and check both architectures and the code signature |
 | `make preview` | Run interface checks with sample data and save screenshots |
 | `make installer` | Build the standalone installer |

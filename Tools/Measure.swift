@@ -145,38 +145,79 @@ struct Measure {
         if gap >= 120 { precondition(saved == data) }
         return saved.count
     }
-    static func economy() {
-        // Once idle, no input observation is allowed. Simulate returning to 75 ms on the first observed change.
-        for interval in [75, 150, 225] {
-            let board = NSPasteboard.withUniqueName()
-            defer { board.releaseGlobally() }
-            var successes = 0
-            for phase in [15, 91, 179, 313] {
-                var count = board.changeCount
-                let t = now
-                var next = Double(interval)
-                var sent = 0
-                while now - t < Double(phase + 500) {
-                    if sent < 2 && now - t >= Double(phase + sent * 120) {
-                        board.clearContents()
-                        precondition(board.setString("test-\(sent)", forType: .string))
-                        sent += 1
-                    }
-                    if now - t >= next {
-                        if board.changeCount != count {
-                            count = board.changeCount
-                            if board.string(forType: .string) == "test-0" { successes += 1 }
-                            next += 75
-                        } else {
-                            next += Double(interval)
+    // Exercise both real timers and the real store. Advance only the
+    // inactivity threshold so every phase starts at the same timer boundary.
+    static func economy() throws {
+        for saving in [false, true] {
+            for pair in [false, true] {
+                let phases = [15, 91, 179, 313, 362, 406, 433, 467]
+                var success = 0
+                var observed = [Double]()
+                for phase in phases {
+                    let s = try session()
+                    defer { try? s.finish() }
+                    s.prefs.economicalPolling = saving
+                    s.startTimers()
+                    run(12)
+                    s.reducePollingIfIdle(at: .greatestFiniteMagnitude)
+                    precondition(s.pollInterval == (saving ? 0.5 : 0.075))
+                    let start = now
+                    var sent = 0
+                    var count = s.board.changeCount
+                    var first = 0.0
+                    while now - start < Double(phase + 740) {
+                        if sent < (pair ? 2 : 1) && now - start >= Double(phase + sent * 120) {
+                            s.board.clearContents()
+                            precondition(s.board.setString("test-\(sent)", forType: .string))
+                            if sent == 0 { first = now }
+                            sent += 1
                         }
+                        if s.monitor.count != count {
+                            count = s.monitor.count
+                            if sent == 1 { observed.append(now - first) }
+                        }
+                        run(1)
                     }
-                    run(1)
+                    try wait { s.capturePending == 0 }
+                    let data = s.history.reversed().map(\.title)
+                    if pair {
+                        precondition(data == ["test-0", "test-1"] || data == ["test-1"])
+                    } else {
+                        precondition(data == ["test-0"])
+                    }
+                    if data.first == "test-0" { success += 1 }
+                    precondition(s.pollInterval == 0.075)
                 }
+                let name = "idle.\(saving ? 500 : 75).\(pair ? "pair" : "one")"
+                counter(name + ".first_of_eight", success)
+                if !pair || !saving { precondition(success == phases.count) }
+                if !pair { emit(name + ".detection", observed) }
             }
-            counter("idle.\(interval).first_of_four", successes)
         }
     }
+
+    static func longIdle() throws {
+        let s = try session()
+        defer { try? s.finish() }
+        s.prefs.economicalPolling = true
+        s.startTimers()
+        let start = Usage()
+        run(29_000)
+        precondition(s.pollInterval == 0.075)
+        usage("adaptive.active", start)
+        run(2_000)
+        precondition(s.pollInterval == 0.5)
+        let slow = Usage()
+        let checks = Counts.values[0]
+        run(60_000)
+        usage("adaptive.idle", slow)
+        counter("adaptive.idle.checks", Counts.values[0] - checks)
+        s.board.clearContents()
+        precondition(s.board.setString("first after 90s", forType: .string))
+        try wait { s.history.first?.title == "first after 90s" }
+        precondition(s.pollInterval == 0.075)
+    }
+
     static func writes(_ dir: URL, count: Int, group: Int) throws {
         let key = SymmetricKey(size: .bits256)
         let url = dir.appendingPathComponent("write-\(count)-\(group).sqlite")
@@ -500,6 +541,7 @@ struct Measure {
         case "--soak": try soak(1800)
         case "--short": try soak(30)
         case "--paced": try paced()
+        case "--idle": try longIdle()
         case "--capture":
             for (name, collecting, before) in [
                 ("history", false, false), ("queue.running", true, false), ("queue.initial", true, true),
@@ -513,7 +555,7 @@ struct Measure {
                 }
             }
             try timers()
-            economy()
+            try economy()
         case "--images": try images()
         case "--writes":
             for count in [100, 1000, 8000] { try writes(dir, count: count, group: 100) }

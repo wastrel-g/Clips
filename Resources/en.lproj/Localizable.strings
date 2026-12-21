@@ -111,7 +111,6 @@
 "clipboard.access.denied" = "Clipboard access denied";
 "clipboard.access.settings" = "Clipboard access settings";
 "clips.checks.duplicates.limits.formats.and" = "\nClips checks duplicates, limits, formats and privacy markers";
-"clips.checks.github.daily.and.restarts" = "Clips checks GitHub daily and restarts after installing an update";
 "clips.checks.the.source.and.the" = "Clips checks the source and the active app\nExisting items stay in history";
 "clips.installer" = "Clips Installer";
 "clips.is.already.installed" = "Clips is already installed";
@@ -261,6 +260,8 @@
 "history.and.snippets" = "History and snippets";
 "history.and.snippets.are.encrypted.on" = "History and snippets are encrypted on this Mac\nThe key is stored in Keychain";
 "history.cleanup.failed" = "History cleanup failed";
+"history.economy" = "Reduce idle activity";
+"history.economy.detail" = "After 30 seconds without copying, Clips checks every half second. It may miss the first of two quick copies. Queue collection always runs at full speed.";
 "history.cleanup.schedule" = "Clear history";
 "history.filters" = "History filters";
 "history.is.empty" = "History is empty";
@@ -366,7 +367,7 @@
 "menu.icon.size" = "Menu icon size";
 "menu.range" = "From {0} to {1}";
 "mib" = "MiB";
-"migration.retry" = "Your snippets are still in the previous format. Free some disk space and restart Clips to try again.";
+"migration.retry" = "Your data is still in the previous format. Free some disk space and restart Clips to try again.";
 "minimize" = "Minimize";
 "modifier.off" = "Off";
 "monthly" = "Monthly";
@@ -613,6 +614,8 @@
 "update.previous.item" = "Update previous item";
 "updated.to.version" = "Updated to version ";
 "updates" = "Updates";
+"updates.automatic.help" = "Clips checks GitHub on the selected schedule and restarts after installation.";
+"updates.last.success" = "Last successful check · {0}";
 "updates.from.github" = "Updates from GitHub";
 "updating.results" = "Updating results";
 "use.or.with.another.key.press" = "Use ⌘, ⌥ or ⌃ with another key\nPress Esc to cancel";

@@ -3,6 +3,7 @@ import CryptoKit
 
 @MainActor
 func checkMigration(_ directory: URL) throws {
+    try checkHistoryLayout(directory)
     let path = directory.appendingPathComponent("migration.sqlite")
     let key = SymmetricKey(size: .bits256)
     let shortcut = KeyChord(code: 15, flags: KeyChord.ctrl | KeyChord.opt)
@@ -302,4 +303,102 @@ func checkFolderTree() throws {
     editor.changeItem(UUID(), delay: true) { $0.text = "ignored" }
     editor.sortFolders()
     try FolderTree.validate(s.folders)
+}
+
+@MainActor
+private func checkHistoryLayout(_ directory: URL) throws {
+    let path = directory.appendingPathComponent("history-layout.sqlite")
+    let key = SymmetricKey(size: .bits256)
+    let prefs = Preferences()
+    let value = Payload(text: String(repeating: "Transferred", count: 100))
+    let text = String(repeating: "строка ", count: 2200)
+    let folders = [Folder(name: "Other", snippets: [Snippet(name: "Hello", text: "World")])]
+    let id: UUID
+    do {
+        let v = try Vault(url: path, key: key)
+        try expect(try !v.hasLegacyLayout(), "fresh history uses a rowid table")
+        let lib = try Library(v)
+        try lib.confirmLaunch()
+        try lib.saveFolders(folders)
+        id = try unwrap(lib.insert(value, prefs: prefs))
+        let capture = try unwrap(lib.records.first?.captureID)
+        try lib.setPinned(true, captureID: capture, prefs: prefs)
+        try lib.organize(.toggle(capture, .tag, "Archive"), prefs: prefs)
+        try lib.recognize(id, text: text, prefs: prefs)
+        for i in 0..<20 {
+            try lib.insert(Payload(text: String(i) + String(repeating: "x", count: 1024)), prefs: prefs)
+        }
+    }
+
+    // Keep an independent byte-for-byte reference inside each throwaway fixture.
+    try withFixture(
+        path,
+        sql: """
+            ALTER TABLE vault RENAME TO original;
+            CREATE TABLE vault(id TEXT PRIMARY KEY, data BLOB NOT NULL) WITHOUT ROWID;
+            INSERT INTO vault SELECT * FROM original;
+            """)
+    let snapshot = try Data(contentsOf: path)
+    let damaged = directory.appendingPathComponent("layout-corrupt.sqlite")
+    try snapshot.write(to: damaged)
+    do {
+        let v = try Vault(url: path, key: key)
+        let lib = try Library(v)
+        try lib.optimizeHistory()
+        try expect(try v.hasLegacyLayout() && Data(contentsOf: path) == snapshot, "no rebuild before handover")
+        try lib.confirmLaunch()
+        try lib.switchHistory(memory: true)
+        try lib.optimizeHistory()
+        try expect(try v.hasLegacyLayout() && Data(contentsOf: path) == snapshot, "volatile mode skips disk history")
+        try lib.switchHistory(memory: false)
+        var reachedSwap = false
+        try mustFail("failure after table swap rolls DDL back") {
+            try lib.optimizeHistory {
+                reachedSwap = true
+                throw Issue.storage
+            }
+        }
+        try expect(
+            try reachedSwap && v.hasLegacyLayout() && Data(contentsOf: path) == snapshot, "rollback preserves all bytes"
+        )
+        try v.preventGrowthForTest()
+        try mustFail("history rebuild cannot extend disk") { try lib.optimizeHistory() }
+        try expect(try lib.payload(id) == value && Data(contentsOf: path) == snapshot, "full disk preserves original")
+    }
+    do {
+        let v = try Vault(url: path, key: key)
+        let lib = try Library(v)
+        try lib.confirmLaunch()
+        try lib.optimizeHistory()
+        try expect(try !v.hasLegacyLayout() && v.schema == 2, "one compatible upgrade after freeing space")
+        try withFixture(
+            path,
+            sql: """
+                CREATE TEMP TABLE check_data(ok INT CHECK(ok=1));
+                INSERT INTO check_data SELECT NOT EXISTS(SELECT * FROM vault EXCEPT SELECT * FROM original)
+                  AND NOT EXISTS(SELECT * FROM original EXCEPT SELECT * FROM vault);
+                """)
+        let upgraded = try Data(contentsOf: path)
+        try lib.optimizeHistory { throw Issue.read }
+        try expect(try Data(contentsOf: path) == upgraded, "no repeated migration")
+        let reopened = try Library(Vault(url: path, key: key))
+        let row = try unwrap(reopened.records.first { $0.id == id })
+        try expect(
+            try reopened.records.count == 21 && reopened.payload(id) == value && row.isPinned
+                && row.tags == ["Archive"] && reopened.fullRecognition(row) == text && reopened.folders() == folders,
+            "reopen with pins, tags, OCR and independently stored snippets")
+    }
+    for prefix in ["body/", "ocr/"] {
+        try snapshot.write(to: damaged)
+        let v = try Vault(url: damaged, key: key)
+        try v.write(Data([0]), at: prefix + id.uuidString)
+        let corrupted = try Data(contentsOf: damaged)
+        let lib = try Library(v)
+        try lib.confirmLaunch()
+        try mustFail("failed authentication blocks table migration") { try lib.optimizeHistory() }
+        try lib.optimizeHistory()
+        try expect(
+            try lib.recovering && lib.unreadable == 1 && lib.records.count == 20
+                && v.hasLegacyLayout() && Data(contentsOf: damaged) == corrupted, "original protected during recovery")
+    }
 }

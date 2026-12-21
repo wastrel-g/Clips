@@ -111,7 +111,6 @@
 "clipboard.access.denied" = "Acesso à área de transferência negado";
 "clipboard.access.settings" = "Acesso à área de transferência";
 "clips.checks.duplicates.limits.formats.and" = "\nO Clips verifica duplicatas, limites, formatos e marcas de privacidade.";
-"clips.checks.github.daily.and.restarts" = "O Clips verifica o GitHub diariamente e reinicia após a atualização";
 "clips.checks.the.source.and.the" = "O Clips verifica a origem e o app ativo.\nItens existentes continuam no histórico.";
 "clips.installer" = "Instalador do Clips";
 "clips.is.already.installed" = "O Clips já está instalado";
@@ -261,6 +260,8 @@
 "history.and.snippets" = "Histórico e modelos";
 "history.and.snippets.are.encrypted.on" = "Histórico e modelos são criptografados neste Mac.\nA chave fica nas Chaves.";
 "history.cleanup.failed" = "Falha ao limpar histórico";
+"history.economy" = "Economizar energia em repouso";
+"history.economy.detail" = "Após 30 segundos sem cópias, o Clips verifica a cada meio segundo. Pode perder a primeira de duas cópias rápidas. A fila mantém a velocidade máxima.";
 "history.cleanup.schedule" = "Limpar histórico";
 "history.filters" = "Filtros do histórico";
 "history.is.empty" = "Histórico vazio";
@@ -366,7 +367,7 @@
 "menu.icon.size" = "Tamanho dos ícones no menu";
 "menu.range" = "De {0} a {1}";
 "mib" = "MiB";
-"migration.retry" = "Os trechos ainda estão no formato anterior. Libere espaço em disco e reinicie o Clips para tentar de novo.";
+"migration.retry" = "Os dados ainda estão no formato anterior. Libere espaço em disco e reinicie o Clips para tentar de novo.";
 "minimize" = "Minimizar";
 "modifier.off" = "Desativado";
 "monthly" = "Mensalmente";
@@ -613,6 +614,8 @@
 "update.previous.item" = "Atualizar item anterior";
 "updated.to.version" = "Atualizado para a versão ";
 "updates" = "Atualizações";
+"updates.automatic.help" = "O Clips busca atualizações no GitHub na frequência escolhida e reinicia após a instalação.";
+"updates.last.success" = "Última verificação bem-sucedida · {0}";
 "updates.from.github" = "Atualizações do GitHub";
 "updating.results" = "Atualizando resultados";
 "use.or.with.another.key.press" = "Use ⌘, ⌥ ou ⌃ com outra tecla.\nPressione Esc para cancelar";

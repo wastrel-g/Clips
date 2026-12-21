@@ -1,5 +1,6 @@
 import AppKit
 import CryptoKit
+import UniformTypeIdentifiers
 
 @MainActor
 func checkMedia(_ directory: URL) throws {
@@ -28,10 +29,18 @@ func checkMedia(_ directory: URL) throws {
     let preview = try unwrap(Media.preview(image))
     let mini = try unwrap(NSBitmapImageRep(data: preview))
     try expect(max(mini.pixelsWide, mini.pixelsHigh) <= 192, "preview bound")
+    try expect(Media.thumbnailSize(preview) == CGSize(width: 192, height: 48), "metadata without decoding pixels")
+    let tile = try unwrap(Media.menuThumbnail(preview))
+    try expect(tile.width == 192 && tile.height == 48, "original thumbnail proportions")
+    try expect(
+        Media.menuThumbnail(image) == nil && Media.menuThumbnail(Data(repeating: 0, count: mebibyte)) == nil,
+        "oversized image cannot enter synchronous menu drawing")
     try expect(Media.preview(Data([1, 2, 3])) == nil, "invalid image")
     let text = try unwrap(Media.recognize(image))
     try expect(text.uppercased().contains("SAMPLE"), "local Vision recognition")
+    try checkOrientedOCR(unwrap(bitmap.cgImage))
     try checkEmptyOCR()
+    try checkNarrowOCR()
     var p = Preferences()
     var body = Payload([[Flavor(BoardType.png.rawValue, image)]])
     try expect(Media.image(body, prefs: p) == image, "image detection")
@@ -162,6 +171,34 @@ private func checkDelayedScreenshot(_ directory: URL, _ image: Data) throws {
     try expect(captured == 2 && attempts == 4, "stopping the watcher cancels delayed retries")
 }
 
+private func checkOrientedOCR(_ source: CGImage) throws {
+    // Store a sideways image with an EXIF orientation. Both the recognition
+    // and the preview should see the upright text, after a single transform.
+    let rotated = try unwrap(
+        CGContext(
+            data: nil, width: source.height, height: source.width,
+            bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+    rotated.translateBy(x: CGFloat(source.height), y: 0)
+    rotated.rotate(by: .pi / 2)
+    rotated.draw(source, in: CGRect(x: 0, y: 0, width: source.width, height: source.height))
+    let buffer = NSMutableData()
+    let destination = try unwrap(CGImageDestinationCreateWithData(buffer, UTType.jpeg.identifier as CFString, 1, nil))
+    CGImageDestinationAddImage(
+        destination, try unwrap(rotated.makeImage()),
+        [kCGImagePropertyOrientation: CGImagePropertyOrientation.right.rawValue] as CFDictionary)
+    try expect(CGImageDestinationFinalize(destination), "EXIF fixture")
+    let images = Media.Images(entries: [(0, buffer as Data)], objectCount: 1)
+    var shapes = [CGSize]()
+    let text = try unwrap(
+        images.recognizeAll(firstImage: { image in
+            shapes.append(CGSize(width: image.width, height: image.height))
+        }))
+    try expect(
+        shapes == [CGSize(width: source.width, height: source.height)] && text.uppercased().contains("SAMPLE"),
+        "orientation matches in preview and OCR")
+}
+
 private func checkEmptyOCR() throws {
     let bitmap = try unwrap(
         NSBitmapImageRep(
@@ -193,4 +230,52 @@ private func checkEmptyOCR() throws {
     try expect(restored.records.first?.recognized == "", "successful second scan is cached")
     try restored.insert(source, prefs: p, revision: Data([1]))
     try expect(restored.records.first?.recognized == nil, "revision change re-enables lookup")
+}
+
+@MainActor
+private func checkNarrowOCR() throws {
+    func strip(vertical: Bool) throws -> Data {
+        let w = vertical ? 192 : 3840
+        let h = vertical ? 3840 : 110
+        let bitmap = try unwrap(
+            NSBitmapImageRep(
+                bitmapDataPlanes: nil, pixelsWide: w, pixelsHigh: h,
+                bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+                bytesPerRow: 0, bitsPerPixel: 0))
+        let ctx = try unwrap(NSGraphicsContext(bitmapImageRep: bitmap))
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = ctx
+        NSColor.white.setFill()
+        NSRect(x: 0, y: 0, width: w, height: h).fill()
+        let style: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 24), .foregroundColor: NSColor(white: 0.30, alpha: 1),
+        ]
+        for (i, label) in ["TEST 123", "TEST 456", "TEST 789"].enumerated() {
+            let at = vertical ? NSPoint(x: 16, y: 3770 - 1870 * i) : NSPoint(x: 14 + 1840 * i, y: 35)
+            (label as NSString).draw(at: at, withAttributes: style)
+        }
+        ctx.flushGraphics()
+        NSGraphicsContext.restoreGraphicsState()
+        return try unwrap(bitmap.representation(using: .png, properties: [:]))
+    }
+
+    for vertical in [false, true] {
+        let bytes = try strip(vertical: vertical)
+        let images = Media.Images(entries: [(0, bytes)], objectCount: 1)
+        var shapes = [CGSize]()
+        let result = try unwrap(
+            images.recognizeAll(firstImage: { image in
+                shapes.append(CGSize(width: image.width, height: image.height))
+            }))
+        try expect(result.filter(\.isNumber) == "123456789", "distant labels appear once, in reading order")
+        try expect(
+            shapes == [vertical ? CGSize(width: 192, height: 3840) : CGSize(width: 3840, height: 110)],
+            "the preview sees the entire oriented strip once")
+        var checks = 0
+        let cancelled = Media.recognize(bytes) {
+            checks += 1
+            return checks < 5
+        }
+        try expect(cancelled == nil, "interrupting a strip must not publish a partial result")
+    }
 }

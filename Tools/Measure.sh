@@ -41,6 +41,7 @@ measure() {
             ;;
         long)
             run capture
+            run idle
             run paced
             run soak
             ;;

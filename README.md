@@ -7,7 +7,7 @@
 <p align="center">Clipboard history and text snippets for macOS</p>
 
 <p align="center">
-  <strong><a href="https://github.com/wastrel-g/Clips/releases/download/v1.1.2/Clips-Installer.zip">Download Clips for Mac</a></strong>
+  <strong><a href="https://github.com/wastrel-g/Clips/releases/latest/download/Clips-Installer.zip">Download Clips for Mac</a></strong>
   <br>
   <sub>macOS 13 or later on Apple silicon, macOS 14 or later on Intel</sub>
 </p>
@@ -23,21 +23,25 @@ To find a link you copied earlier, press <kbd>⇧⌘V</kbd> and type part of the
 
 ## Installation
 
-1. Unzip [Clips-Installer.zip](https://github.com/wastrel-g/Clips/releases/download/v1.1.2/Clips-Installer.zip) and open **Clips Installer**.
+1. Unzip [Clips-Installer.zip](https://github.com/wastrel-g/Clips/releases/latest/download/Clips-Installer.zip) and open **Clips Installer**.
 2. Drag Clips onto the Applications folder on the right, or press <kbd>Return</kbd>.
 3. Open Clips from Applications. A clipboard icon will appear in the menu bar.
 
 The installer follows your Mac’s language and keeps any existing copy in place. Clips 1.1 supports English, Russian, German, Italian, Japanese, Ukrainian, Brazilian Portuguese and Simplified Chinese. Choose a language in General or follow macOS.
 
-**Updating to 1.1.2?** In Clips 1.0.2 or later, open **About → Check for Updates**. Choose **Install and Restart** (**Download Update** in 1.0.2). Clips checks the signature and archive before installing. [Update instructions and manual installation](docs/README.en.md#updating-clips) cover older copies and the DMG.
+**Updating Clips** In Clips 1.0.2 or later, open **About → Check for Updates**. Choose **Install and Restart** (**Download Update** in 1.0.2). Clips checks the signature and archive before installing. [Update instructions and manual installation](docs/README.en.md#updating-clips) cover older copies and the DMG.
 
-Clips 1.1.2 uses a stable local signing certificate. When upgrading from 1.1.1 or earlier, macOS may ask once to let Clips use the encryption key for your history and snippets. [Learn about Keychain access](docs/README.en.md#updating-clips).
+Starting with 1.1.2, release builds use a stable local signing certificate. When upgrading from 1.1.1 or earlier, macOS may ask once to let Clips use the encryption key for your history and snippets. [Learn about Keychain access](docs/README.en.md#updating-clips).
 
 If you’re running 1.1.0 or earlier and may need to roll back, back up your closed library and keep its Keychain key before updating. Those versions cannot open the migrated snippet store. For manual replacement, turn off **Clear on quit** in **History** before quitting to keep your entries.
 
 Allow clipboard reading if macOS asks. To set up [automatic paste](docs/README.en.md#automatic-paste), go to **General** in Clips, turn on **Paste automatically after selection** and click **Set up automatic paste**. You can always paste manually with <kbd>⌘V</kbd>.
 
-The app and installer are signed locally without a Developer ID certificate or Apple notarization. See [Apple’s guidance on unverified apps](https://support.apple.com/guide/mac-help/mh40616/mac) if macOS displays a warning. The [release page](https://github.com/wastrel-g/Clips/releases/tag/v1.1.2) includes SHA-256 checksums and a standalone app archive.
+The app and installer are signed locally without a Developer ID certificate or Apple notarization. See [Apple’s guidance on unverified apps](https://support.apple.com/guide/mac-help/mh40616/mac) if macOS displays a warning. The [release page](https://github.com/wastrel-g/Clips/releases/tag/v1.1.3) includes SHA-256 checksums and a standalone app archive.
+
+## Changes in 1.1.3
+
+Clips 1.1.3 adds an optional power-saving mode, a choice of daily, weekly or monthly update checks, and more compact storage for encrypted history. It also improves text recognition on narrow screenshots and reduces memory use in previews. See [the guide](docs/README.en.md#local-storage) for details on how power-saving mode affects rapid copies.
 
 ## Search and snippets
 

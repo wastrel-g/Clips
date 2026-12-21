@@ -139,6 +139,11 @@ func checkBuild(at app: URL, dir: URL) throws {
     try expect(
         !InstalledApp.supports("13.6.1", architecture: "x86_64", info: values)
             && InstalledApp.supports("14.0", architecture: "x86_64", info: values), "Intel update gate")
+    var candidateInfo = values
+    candidateInfo["LSMinimumSystemVersionByArchitecture"] = ["x86_64": "13.0"]
+    try expect(
+        InstalledApp.supports("13.0", architecture: "x86_64", info: candidateInfo)
+            && !InstalledApp.supports("12.6.1", architecture: "x86_64", info: candidateInfo), "Ventura candidate gate")
     try expect(
         InstalledApp.supports("13.0", architecture: "arm64", info: values)
             && !InstalledApp.supports("12.6", architecture: "arm64", info: values), "Apple silicon update gate")

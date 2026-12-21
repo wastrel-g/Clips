@@ -4,6 +4,7 @@ import CryptoKit
 @MainActor
 func checkOptimizations(_ directory: URL) throws {
     try checkBodyReuse(directory)
+    try checkBoundedPreviews()
     try checkSearchIndexes()
     try checkDeferredMenu()
     try checkDefaultHistoryPages()
@@ -198,4 +199,26 @@ private func checkDefaultHistoryPages() throws {
         try expect(actual == session.rows(.history).map(\.pick), "pinned and ordinary groups load in order")
         try expect(keys.joined() == (startZero ? "0123456789" : "1234567890"), "exactly ten ordered keys")
     }
+}
+
+private func checkBoundedPreviews() throws {
+    let source = String(repeating: "A🐝бe\u{301}", count: 100_000)
+    let bytes = Data([42, 43]) + Data(source.utf8)
+    let payload = Payload([[Flavor(BoardType.string.rawValue, bytes.dropFirst(2))]])
+    let cut = try unwrap(payload.excerpt(160_000))
+    try expect(cut.value == source.prefix(160_000) && cut.more, "sliced UTF-8 respects grapheme boundaries")
+    let info = payload.indexDetails
+    try expect(info.more && info.title == source.prefix(10000) && info.plain, "bounded display index")
+    let txt = try SmartAction.preview.apply(payload, index: 0, prefs: Preferences())
+    try expect(
+        txt.text == cut.value && txt.note == tr("action.excerpt") && txt.original?.text == source,
+        "display only a prefix, paste the complete string")
+    let combining = String(repeating: "a" + String(repeating: "\u{301}", count: 20), count: 30)
+    try expect(Payload(text: combining).excerpt(20)?.value == String(combining.prefix(20)), "long combining sequence")
+    let picture = try ImageFormat.png.encode(fixtureImage(w: 1800, h: 900, alpha: true))
+    let body = Payload([[Flavor(BoardType.png.rawValue, picture)]])
+    let output = try SmartAction.preview.apply(body, index: 0, prefs: Preferences())
+    try expect(
+        output.image == nil && output.preview?.width == 720 && output.preview?.height == 360
+            && output.original == body, "preview uses one bounded bitmap and pastes original bytes")
 }

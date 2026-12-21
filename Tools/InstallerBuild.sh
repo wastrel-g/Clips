@@ -74,6 +74,9 @@ if [[ "$mode" == release ]]; then
     armMin="$(plutil -extract LSMinimumSystemVersion raw "$info")"
     intelMin="$(plutil -extract LSMinimumSystemVersionByArchitecture.x86_64 raw "$info")"
     compile -target "arm64-apple-macosx$armMin" -o "$staging/arm"
+    if [[ "$intelMin" == 13.0 && -n "${CLIPS_VENTURA_RESOURCES:-}" ]]; then
+        flags+=(-resource-dir "$CLIPS_VENTURA_RESOURCES")
+    fi
     compile -target "x86_64-apple-macosx$intelMin" -o "$staging/intel"
     xcrun lipo -create "$staging/arm" "$staging/intel" -output "$content/MacOS/ClipsInstaller"
 else

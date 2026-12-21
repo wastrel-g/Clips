@@ -111,7 +111,6 @@
 "clipboard.access.denied" = "Accesso agli appunti negato";
 "clipboard.access.settings" = "Accesso agli appunti";
 "clips.checks.duplicates.limits.formats.and" = "\nClips controlla duplicati, limiti, formati e contrassegni di privacy.";
-"clips.checks.github.daily.and.restarts" = "Clips controlla GitHub ogni giorno e si riavvia dopo l’aggiornamento";
 "clips.checks.the.source.and.the" = "Clips controlla l’origine e l’app attiva.\nLe voci esistenti restano nella cronologia.";
 "clips.installer" = "Installazione Clips";
 "clips.is.already.installed" = "Clips è già installato";
@@ -261,6 +260,8 @@
 "history.and.snippets" = "Cronologia e modelli";
 "history.and.snippets.are.encrypted.on" = "Cronologia e modelli sono cifrati su questo Mac.\nLa chiave è nel portachiavi.";
 "history.cleanup.failed" = "Pulizia cronologia fallita";
+"history.economy" = "Riduci l’attività quando inattivo";
+"history.economy.detail" = "Dopo 30 secondi senza copie, Clips controlla ogni mezzo secondo. La prima di due copie rapide potrebbe sfuggire. La coda resta sempre alla massima velocità.";
 "history.cleanup.schedule" = "Cancella cronologia";
 "history.filters" = "Filtri cronologia";
 "history.is.empty" = "Cronologia vuota";
@@ -366,7 +367,7 @@
 "menu.icon.size" = "Dimensione icone menu";
 "menu.range" = "Da {0} a {1}";
 "mib" = "MiB";
-"migration.retry" = "I frammenti sono ancora nel formato precedente. Libera spazio su disco e riavvia Clips per riprovare.";
+"migration.retry" = "I dati sono ancora nel formato precedente. Libera spazio su disco e riavvia Clips per riprovare.";
 "minimize" = "Contrai";
 "modifier.off" = "Disattivo";
 "monthly" = "Ogni mese";
@@ -613,6 +614,8 @@
 "update.previous.item" = "Aggiorna voce precedente";
 "updated.to.version" = "Aggiornato alla versione ";
 "updates" = "Aggiornamenti";
+"updates.automatic.help" = "Clips cerca aggiornamenti su GitHub con la frequenza scelta e si riavvia dopo l’installazione.";
+"updates.last.success" = "Ultimo controllo riuscito · {0}";
 "updates.from.github" = "Aggiornamenti da GitHub";
 "updating.results" = "Aggiorno i risultati";
 "use.or.with.another.key.press" = "Usa ⌘, ⌥ o ⌃ con un altro tasto.\nPremi Esc per annullare.";

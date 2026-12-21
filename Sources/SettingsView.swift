@@ -279,6 +279,14 @@ struct SettingsView: View {
             Toggle(
                 tr("add.selected.snippets.to.history"),
                 isOn: $session.prefs.rememberSnippets)
+            Toggle(
+                tr("history.economy"),
+                isOn: Binding(
+                    get: { session.prefs.economicalPolling == true },
+                    set: { session.prefs.economicalPolling = $0 ? true : nil })
+            )
+            .help(tr("history.economy.detail"))
+            if session.prefs.economicalPolling == true { note(tr("history.economy.detail")) }
         }
         Section {
             Toggle(tr("clear.on.quit"), isOn: $session.prefs.clearOnQuit)
@@ -705,9 +713,7 @@ extension SettingsView {
             }
             Picker(tr("check.for.updates"), selection: $session.prefs.checkEvery) {
                 Text(tr("manually")).tag(0)
-                Text(tr("daily")).tag(86400)
-                Text(tr("weekly")).tag(604800)
-                Text(tr("monthly")).tag(2_592_000)
+                ForEach(AppUpdater.Interval.allCases, id: \.self) { Text($0.label).tag($0.rawValue) }
             }.disabled(session.prefs.updateDirectory == nil)
             HStack {
                 if session.checkingUpdate { ProgressView().controlSize(.small) }
@@ -736,13 +742,26 @@ private struct UpdateControls: View {
         )
         .toggleStyle(.checkbox)
         .disabled(updater.isInstalling || (updater.status.busy && !updater.automatic))
-        .help(
-            tr("clips.checks.github.daily.and.restarts"))
+        .help(tr("updates.automatic.help"))
+        if updater.automatic {
+            Picker(
+                tr("check.for.updates"), selection: Binding(get: { updater.interval }, set: { updater.setInterval($0) })
+            ) {
+                ForEach(AppUpdater.Interval.allCases, id: \.self) { Text($0.label).tag($0) }
+            }
+            .disabled(updater.isInstalling)
+        }
         HStack(spacing: 8) {
             if updater.status.busy { ProgressView().controlSize(.small) }
-            Text(updater.status.detail)
-                .font(.callout).foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(updater.status.detail).font(.callout)
+                if let date = updater.lastSuccessfulCheck {
+                    let style = Date.FormatStyle(date: .numeric, time: .shortened, locale: Language.locale)
+                    Text(tr("updates.last.success", date.formatted(style))).font(.caption)
+                }
+            }
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 4)
             Button(tr("update.check.now")) { updater.check() }
                 .disabled(updater.status.busy)
