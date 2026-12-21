@@ -67,6 +67,40 @@ final class PickerPanel: NSPanel {
 }
 
 private final class ResultsTable: NSTableView {
+    var dragRow: ((Int, NSEvent) -> Void)?
+    var clickRow: ((Int, NSEvent) -> Void)?
+    private var press: (row: Int, origin: NSPoint)?
+    func cancelPress() { press = nil }
+
+    // Leave the run loop to AppKit. A press can become either one click on
+    // release or a drag, never both. Reloading results invalidates its row.
+    override func mouseDown(with event: NSEvent) {
+        cancelPress()
+        let origin = event.locationInWindow
+        let row = self.row(at: convert(origin, from: nil))
+        guard row >= 0, isEnabled, !event.modifierFlags.contains(.control) else {
+            super.mouseDown(with: event)
+            return
+        }
+        press = (row, origin)
+        selectRowIndexes([row], byExtendingSelection: false)
+    }
+    override func mouseDragged(with event: NSEvent) {
+        guard let press else { return }
+        let point = event.locationInWindow
+        guard hypot(point.x - press.origin.x, point.y - press.origin.y) >= 4 else { return }
+        cancelPress()
+        if isEnabled { dragRow?(press.row, event) }
+    }
+    override func mouseUp(with event: NSEvent) {
+        guard let press else { return }
+        cancelPress()
+        let point = event.locationInWindow
+        guard isEnabled, hypot(point.x - press.origin.x, point.y - press.origin.y) < 4,
+            self.row(at: convert(point, from: nil)) == press.row
+        else { return }
+        clickRow?(press.row, event)
+    }
     var context: ((Int) -> NSMenu?)?
     override func menu(for event: NSEvent) -> NSMenu? {
         let i = row(at: convert(event.locationInWindow, from: nil))
@@ -155,8 +189,9 @@ private final class ResultCell: NSTableCellView {
         super.draw(dirtyRect)
         guard marking else { return }
         let picked = backgroundStyle == .emphasized
-        let width: CGFloat = number.stringValue.count > 2 ? 30 : 18
-        let rect = NSRect(x: number.frame.midX - width / 2, y: bounds.midY - 9, width: width, height: 18)
+        let width: CGFloat = max(number.intrinsicContentSize.width + 5, number.stringValue.count > 2 ? 30 : 18)
+        let height = max(18, number.intrinsicContentSize.height + 2)
+        let rect = NSRect(x: number.frame.midX - width / 2, y: bounds.midY - height / 2, width: width, height: height)
         let badge = NSBezierPath(roundedRect: rect, xRadius: 9, yRadius: 9)
         if marked {
             (picked ? NSColor.alternateSelectedControlTextColor : NSColor.controlAccentColor).setFill()
@@ -168,17 +203,22 @@ private final class ResultCell: NSTableCellView {
         }
     }
     func configure(_ row: Row, _ settings: Preferences, selecting: Bool, rank: Int?) {
+        let step = CGFloat(settings.fontStep)
+        title.font = .systemFont(ofSize: 13 + step)
+        number.font = .monospacedDigitSystemFont(ofSize: 11 + step * 0.75, weight: .regular)
+        detail.font = .systemFont(ofSize: 11 + step * 0.75)
         let display = row.image(settings, popup: true)
         art.image = display
         artWidth.constant = display == nil && !settings.icons ? 0 : 26
         let displayTitle = row.excerpt ?? row.title
-        let rich = NSMutableAttributedString(string: displayTitle, attributes: [.font: NSFont.systemFont(ofSize: 13)])
+        let rich = NSMutableAttributedString(
+            string: displayTitle, attributes: [.font: NSFont.systemFont(ofSize: 13 + step)])
         for word in row.words.parts {
             if let range = displayTitle.range(
                 of: word.text, options: [.diacriticInsensitive, .caseInsensitive, .widthInsensitive])
             {
                 rich.addAttribute(
-                    .font, value: NSFont.boldSystemFont(ofSize: 13), range: NSRange(range, in: displayTitle))
+                    .font, value: NSFont.boldSystemFont(ofSize: 13 + step), range: NSRange(range, in: displayTitle))
             }
         }
         title.attributedStringValue = rich
@@ -191,7 +231,9 @@ private final class ResultCell: NSTableCellView {
         let value = selecting ? rank : (settings.numbers ? row.number : nil)
         number.alignment = selecting ? .center : .right
         number.stringValue = value.map(String.init) ?? ""
-        numberWidth.constant = selecting || value != nil ? ((value ?? 0) > 99 ? 30 : 19) : 0
+        let digits = number.stringValue.count
+        numberWidth.constant =
+            selecting || value != nil ? (digits >= 4 ? 40 : digits == 3 ? 30 : 19) + max(step, 0) * 2 : 0
         recolor()
         toolTip = row.tip
         let type = row.clip?.typeLabel ?? tr("snippet")
@@ -248,9 +290,15 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
     private var results = [Row]()
     private var target: pid_t?
     private var userMoved = false
+    private var dragging: DragOffer?
+    private var gesture: CycleGesture?
+    private var cycleTimer: Timer?
+    var cycling: Bool { gesture != nil }
     private var activeMods = Set<KeyMod>()
     private var listVersion = -1
     private var queryTask: Task<SearchResult, Never>?
+    private var extendedTask: Task<Void, Never>?
+    var searchingTail: Bool { extendedTask != nil }
     private var filter = HistoryFilter()
     private let conditions = NSButton()
     private var headerHeight: NSLayoutConstraint!
@@ -267,7 +315,8 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
     var selectedItem: Pick? { results.indices.contains(selection) ? results[selection].pick : nil }
 
     private var canPaste: Bool {
-        session.prefs.automatic && (session.demo ? !session.needsAccessibility : PasteTarget.canPaste(to: target))
+        !session.pastePlan(target).manual && session.prefs.automatic
+            && (session.demo ? !session.needsAccessibility : PasteTarget.canPaste(to: target))
     }
     private var held: NSEvent.ModifierFlags = []
     private var observation: AnyCancellable?
@@ -389,6 +438,11 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
         table.target = self
         table.action = #selector(clicked(_:))
         table.context = { [weak self] row in self?.contextual(row) }
+        table.dragRow = { [weak self] row, event in self?.startDrag(row, event: event) }
+        table.clickRow = { [weak self] row, event in
+            guard let self else { return }
+            activate(row, keys: event.modifierFlags.subtracting(held).keyMods)
+        }
         table.setAccessibilityLabel(tr("results"))
         scroll.drawsBackground = false
         scroll.hasVerticalScroller = true
@@ -448,7 +502,9 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
         ])
         observation = session.objectWillChange.receive(on: DispatchQueue.main).sink { [weak self] in
             guard let self, self.visible else { return }
-            if self.session.protectedSession {
+            if self.cycling {
+                if !self.validCycle { self.hide() }
+            } else if self.session.protectedSession {
                 self.hide()
             } else if !self.menuOpen {
                 if self.session.listVersion != self.listVersion
@@ -464,7 +520,11 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
         panel.setAccessibilityTitle("Clips")
         connect()
     }
-    func open(_ scope: Scope, shortcut: KeyChord? = nil, at point: NSPoint? = nil, selecting: Bool = false) {
+    func open(
+        _ scope: Scope, shortcut: KeyChord? = nil, at point: NSPoint? = nil, selecting: Bool = false,
+        visibleFrame: NSRect? = nil
+    ) {
+        if cycling { hide() }
         if visible && self.scope == scope {
             hide()
             return
@@ -488,9 +548,10 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
         joinSeparator.addItems(withTitles: JoinSeparator.allCases.map(\.title))
         updatePlaceholder()
         let anchor = point ?? NSEvent.mouseLocation
-        let safe =
-            (NSScreen.screens.first(where: { $0.frame.contains(anchor) }) ?? NSScreen.main)?.visibleFrame.insetBy(
-                dx: 8, dy: 8) ?? NSRect(x: 0, y: 0, width: 960, height: 680)
+        let display =
+            visibleFrame
+            ?? (NSScreen.screens.first(where: { $0.frame.contains(anchor) }) ?? NSScreen.main)?.visibleFrame
+        let safe = display?.insetBy(dx: 8, dy: 8) ?? NSRect(x: 0, y: 0, width: 960, height: 680)
         let width = min(458, safe.width)
         let height = min(405, safe.height)
         maximumHeight = height
@@ -513,7 +574,22 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
     func hide() {
         guard !hiding else { return }
         hiding = true
+        table.cancelPress()
+        session.extendedSearch.endQuery()
+        dragging?.cancel()
+        dragging = nil
+        if cycling {
+            cycleTimer?.invalidate()
+            cycleTimer = nil
+            gesture = nil
+            search.isEnabled = true
+            more.isEnabled = true
+            table.isEnabled = true
+            updatePlaceholder()
+        }
         queryTask?.cancel()
+        extendedTask?.cancel()
+        extendedTask = nil
         queryTask = nil
         awaitingCapture = false
         deferredKeys = nil
@@ -536,7 +612,7 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
         table.reloadData()
     }
     func windowDidResignKey(_ notification: Notification) {
-        if !menuOpen && !session.demo && visible { hide() }
+        if !menuOpen && dragging == nil && !session.demo && visible { hide() }
     }
     func controlTextDidChange(_ obj: Notification) {
         userMoved = false
@@ -574,8 +650,28 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
     }
 
     func tableViewSelectionDidChange(_ notification: Notification) { updateFooter() }
+    var lineHeight: CGFloat { table.rowHeight }
+    private var scale: (CGFloat, Bool)?
+    private func applyScale() {
+        let step = CGFloat(session.prefs.fontStep)
+        let mono = session.prefs.monoPreview == true
+        if let scale, scale == (step, mono) { return }
+        scale = (step, mono)
+        table.rowHeight = 32 + 3 * step
+        search.font = .systemFont(ofSize: 17 + min(4, step))
+        let secondary = 11 + min(step, 3)
+        empty.font = .systemFont(ofSize: 13 + step)
+        footer.font = .systemFont(ofSize: secondary)
+        footerAction.font = .systemFont(ofSize: secondary, weight: .medium)
+        conditions.font = .systemFont(ofSize: secondary, weight: .medium)
+        previewText.font =
+            session.prefs.monoPreview == true
+            ? .monospacedSystemFont(ofSize: 13 + step, weight: .regular) : .systemFont(ofSize: 13 + step)
+    }
+
     private func refresh(keep: Bool) {
         closePreview()
+        applyScale()
         if panelLanguage != Language.current {
             panelLanguage = Language.current
             let currentSeparator = separator
@@ -594,6 +690,8 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
         searchRevision += 1
         let revision = searchRevision
         queryTask?.cancel()
+        extendedTask?.cancel()
+        extendedTask = nil
         queryTask = nil
         awaitingCapture = session.capturePending > 0
         if awaitingCapture {
@@ -624,13 +722,65 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
                 else { return }
                 self.queryTask = nil
                 self.present(rows, keep: keep)
+                self.searchTail(snapshot, rows, revision: revision, query: term, composing: composing)
             }
         } else {
-            present(find(), keep: keep)
+            let first = find()
+            present(first, keep: keep)
+            searchTail(snapshot, first, revision: revision, query: term, composing: composing)
         }
     }
 
+    private func searchTail(
+        _ snapshot: SearchSnapshot, _ first: SearchResult, revision: Int, query: String, composing: Bool
+    ) {
+        guard !composing, revision == searchRevision, !query.isEmpty, !session.protectedSession,
+            scope == .history || scope == .main, snapshot.history.contains(where: \.needsFullSearch)
+        else { return }
+        let search = session.extendedSearch
+        let store = session.store
+        let scope = self.scope
+        let filter = self.filter
+        let selecting = self.selecting
+        extendedTask = Task { [weak self] in
+            do {
+                try Task.checkCancellation()
+                if !search.ready(snapshot.history) { try await Task.sleep(nanoseconds: 80_000_000) }
+                let worker = Task.detached(priority: .utility) {
+                    try search.search(
+                        snapshot, scope: scope, query: query, filter: filter, selecting: selecting, store: store,
+                        initial: first)
+                }
+                let response = try await withTaskCancellationHandler(
+                    operation: { try await worker.value }, onCancel: { worker.cancel() })
+                guard let self, self.searchRevision == revision, !Task.isCancelled else { return }
+                self.extendedTask = nil
+                guard self.visible, !self.menuOpen, !self.previewing, self.session.listVersion == self.listVersion,
+                    (self.search.currentEditor() as? NSTextView)?.hasMarkedText() != true
+                else { return }
+                if let response {
+                    if self.userMoved, let picked = self.selectedItem,
+                        !response.rows.contains(where: { $0.pick == picked })
+                    {
+                        return
+                    }
+                    self.deferredKeys = nil
+                    self.present(response, keep: true)
+                } else {
+                    self.updateFooter()
+                }
+            } catch {
+                guard let self, self.searchRevision == revision else { return }
+                self.extendedTask = nil
+                if !(error is CancellationError) { self.session.report(error) }
+                self.updateFooter()
+            }
+        }
+        if first.rows.isEmpty { updateFooter() }
+    }
+
     private func present(_ response: SearchResult, keep: Bool) {
+        table.cancelPress()
         let rows = response.rows
         suggestion = response.suggestion
         let summary = [filter.active ? filter.title : nil, suggestion.map { value in tr("other.layout", value) }]
@@ -639,7 +789,9 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
         conditions.title = summary
         conditions.toolTip = summary
         conditions.isEnabled = scope == .main || scope == .history
-        headerHeight.constant = summary.isEmpty ? 50 : 74
+        let header: CGFloat = summary.isEmpty ? 50 : 74
+        let headerChanged = headerHeight.constant != header
+        headerHeight.constant = header
         let current = keep && userMoved ? selectedItem : nil
         let index = selection
         if selecting {
@@ -658,9 +810,10 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
             maximumHeight,
             max(
                 controls ? 246 : 0,
-                (blank ? 190 : CGFloat(117 + min(results.count, 9) * 32)) + (controls ? 36 : 0)
+                (blank ? 190 : 117 + CGFloat(min(results.count, 9)) * table.rowHeight) + (controls ? 36 : 0)
                     + (summary.isEmpty ? 0 : 24)))
-        if abs(height - panel.frame.height) > 0.1 {
+        let resized = abs(height - panel.frame.height) > 0.1
+        if resized {
             var frame = panel.frame
             frame.origin.y = frame.maxY - height
             frame.size.height = height
@@ -702,6 +855,9 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
         }
         empty.isHidden = !blank
         scroll.isHidden = blank
+        // AppKit would otherwise scroll using the old clip view until the
+        // next run loop, hiding the selected row under the filter or footer.
+        if headerChanged || resized { panel.contentView?.layoutSubtreeIfNeeded() }
         table.reloadData()
         if let current, !blank {
             move(to: results.firstIndex(where: { $0.pick == current }) ?? min(index, results.count - 1))
@@ -719,12 +875,18 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
         }
     }
     private func updateFooter() {
+        if cycling {
+            footer.stringValue = tr("cycle.release")
+            footer.toolTip = footer.stringValue
+            footerAction.isHidden = true
+            return
+        }
         updateBatchBar()
         let isSelected = results.indices.contains(selection)
         footerAction.isEnabled = isSelected
         footerAction.isHidden = false
         footerAction.contentTintColor = .secondaryLabelColor
-        if loading || session.pendingPaste {
+        if loading || session.pendingPaste || (searchingTail && results.isEmpty) {
             footer.stringValue =
                 session.pendingPaste
                 ? tr("finishing.previous.selection")
@@ -758,7 +920,11 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
         }
         if isSelected {
             do {
-                let verb = try session.resolve(results[selection].pick, keys: activeMods)
+                var verb = try session.resolve(results[selection].pick, keys: activeMods)
+                if verb == nil, let clip = results[selection].clip, session.pastePlan(target).plain {
+                    if !clip.supportsPlain { throw Issue.noText }
+                    verb = .plain
+                }
                 let label: String
                 switch verb {
                 case .remove: label = tr("delete")
@@ -834,6 +1000,7 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
         table.scrollRowToVisible(pos)
     }
     private func activate(_ index: Int, keys: Set<KeyMod> = [], copy: Bool = false) {
+        guard !cycling else { return }
         guard results.indices.contains(index) else { return }
         guard !loading else { return }
         if selecting {
@@ -861,7 +1028,7 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
     @objc private func choose() {
         if selecting {
             merge(copyOnly: false)
-        } else if results.isEmpty, let emptyAction {
+        } else if results.isEmpty, !searchingTail, let emptyAction {
             if emptyAction == "resetFilters" {
                 setFilter(HistoryFilter())
             } else if emptyAction == "resetSearch" {
@@ -875,6 +1042,15 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
         }
     }
     func route(_ event: NSEvent) -> Bool {
+        if let gesture {
+            if event.type == .flagsChanged {
+                cycleFlags(event.modifierFlags)
+            } else if event.keyCode != gesture.chord.code || !event.isARepeat {
+                // Carbon handles the registered key. Esc and unrelated keys cancel.
+                if event.keyCode != gesture.chord.code { hide() }
+            }
+            return true
+        }
         if !menuOpen && ((session.capturePending > 0 && !awaitingCapture) || session.listVersion != listVersion) {
             refresh(keep: true)
         }
@@ -895,6 +1071,18 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
         if let field = panel.fieldEditor(false, for: search) as? NSTextView, field.hasMarkedText() { return false }
         let mods = event.modifierFlags.subtracting(held).keyMods
         activeMods = mods
+        if searchingTail && results.isEmpty && [36, 76].contains(event.keyCode) { return true }
+        if mods == [.command] || mods == [.command, .shift] {
+            let code = event.keyCode
+            if [24, 69, 27, 78, 29, 82].contains(code) {
+                let current = session.prefs.fontStep
+                let value = [29, 82].contains(code) ? 0 : current + ([24, 69].contains(code) ? 1 : -1)
+                userMoved = true
+                session.prefs.panelScale = max(-2, min(6, value))
+                refresh(keep: true)
+                return true
+            }
+        }
         if loading && [36, 76].contains(event.keyCode) {
             if !selecting && !event.isARepeat && deferredKeys == nil { deferredKeys = mods }
             return true
@@ -944,6 +1132,10 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
                 hide()
             }
         case 3 where mods == [.command] && (scope == .main || scope == .history): if !event.isARepeat { showFilters() }
+        case 109 where mods.contains(.shift):
+            if !event.isARepeat, let menu = contextual(selection) {
+                menu.popUp(positioning: nil, at: NSPoint(x: 20, y: table.rect(ofRow: selection).midY), in: table)
+            }
         case 37 where mods == [.command]:
             if !event.isARepeat { toggleSelectionMode() }
         case 35 where mods == [.command]:
@@ -994,6 +1186,12 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
     private func previewSelection() {
         guard results.indices.contains(selection), results[selection].clip?.hidden != true else { return }
         let selected = results[selection]
+        if let clip = selected.clip, (clip.objectCount ?? 1) == 1, !session.blocked,
+            clip.canGroup(session.prefs), clip.supportsPlain || [.image, .files].contains(clip.kind)
+        {
+            openAction(clip, .smart(.preview, 0))
+            return
+        }
         let preview = NSAlert()
         preview.messageText = selected.clip?.typeLabel ?? selected.title
         let full = [selected.content, selected.clip?.address, selected.clip?.indexedText, selected.clip?.recognized]
@@ -1065,7 +1263,7 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
         }
     }
     func contextual(_ index: Int) -> NSMenu? {
-        guard !loading, results.indices.contains(index) else { return nil }
+        guard !cycling, !loading, results.indices.contains(index) else { return nil }
         let menu = NSMenu()
         menu.delegate = self
         func add(_ id: String, _ title: String, _ icon: String) {
@@ -1096,6 +1294,7 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
                 }
                 add("mark", tr("select.multiple"), "checklist")
             }
+            if !session.readOnly && clip.canGroup(session.prefs) { addMarks(to: menu, clip: clip) }
             if !menu.items.isEmpty { menu.addItem(.separator()) }
         }
         let canPaste = self.canPaste
@@ -1105,13 +1304,20 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
         add("copy", tr("copy"), "doc.on.doc")
         if let clip = results[index].clip {
             if !session.blocked, clip.canGroup(session.prefs) {
+                if session.pastePlan(target).configured != .standard {
+                    add("original", tr("rule.original"), "doc.on.clipboard")
+                }
                 if clip.supportsPlain { add("editCopy", CopyAction.edit.title, "pencil") }
+                if clip.supportsPlain || clip.kind == .image || clip.kind == .files || (clip.objectCount ?? 1) > 1 {
+                    attachActions(to: menu, clip: clip)
+                }
                 if session.prefs.enabled.contains(.image) {
                     let images =
                         clip.imageItems
                         ?? (clip.kind == .image || clip.formats?.contains(.image) == true
                             || (clip.kind == .files && Media.isImageName(clip.title)) ? [0] : [])
                     if !images.isEmpty {
+                        if session.prefs.ocr { add("rescan", tr("media.rescan"), "text.viewfinder") }
                         let title = CopyAction.qr(0).title
                         let parent = images.count > 1 ? NSMenu(title: title) : menu
                         for index in images {
@@ -1173,8 +1379,7 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
     @objc private func readCode(_ item: NSMenuItem) {
         guard let id = item.representedObject as? UUID, let clip = session.history.first(where: { $0.captureID == id })
         else { return }
-        hide()
-        session.openCopy(clip, action: .qr(item.tag), pid: target)
+        openAction(clip, .qr(item.tag))
     }
     @objc private func copyImage(_ item: NSMenuItem) {
         guard let id = item.representedObject as? UUID else { return }
@@ -1185,10 +1390,12 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
     @objc private func performAction(_ item: NSMenuItem) {
         guard let action = item.representedObject as? String else { return }
         switch action {
+        case "rescan":
+            guard results.indices.contains(selection), let clip = results[selection].clip else { return }
+            session.rescan(clip.captureID)
         case "editCopy":
             guard results.indices.contains(selection), let clip = results[selection].clip else { return }
-            hide()
-            session.openCopy(clip, action: .edit, pid: target)
+            openAction(clip, .edit)
         case "pin": togglePin()
         case "mark":
             if !selecting {
@@ -1211,6 +1418,10 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
             guard results.indices.contains(selection), let id = results[selection].clip?.id else { return }
             hide()
             session.select(action == "address" ? .address(id) : .paths(id), pid: target, copyOnly: true)
+        case "original":
+            guard results.indices.contains(selection), let id = results[selection].clip?.id else { return }
+            hide()
+            session.select(.history(id), pid: target, original: true)
         case "choose", "copy": activate(selection, copy: action == "copy")
         case "plain", "label":
             guard results.indices.contains(selection), let id = results[selection].clip?.id else { return }
@@ -1308,7 +1519,15 @@ extension SearchPanel {
         let busy = session.pendingPaste || loading
         let expanded = selecting || queue != nil
         batchBar.isHidden = !expanded
-        footerHeight.constant = expanded ? -72 : -36
+        let bottom: CGFloat = expanded ? -72 : -36
+        let changed = footerHeight.constant != bottom
+        footerHeight.constant = bottom
+        defer {
+            if changed {
+                panel.contentView?.layoutSubtreeIfNeeded()
+                if results.indices.contains(selection) { table.scrollRowToVisible(selection) }
+            }
+        }
         guard expanded else {
             // Hidden stack views can still impose the combined intrinsic width
             // of selection controls and queue controls on the panel.
@@ -1515,7 +1734,7 @@ extension SearchPanel {
         menu.delegate = self
         menu.popUp(positioning: nil, at: .init(x: 0, y: more.bounds.height), in: more)
     }
-    private func filterMenu() -> NSMenu {
+    func filterMenu() -> NSMenu {
         let root = NSMenu()
         func submenu(_ title: String) -> NSMenu {
             let item = root.addItem(withTitle: title, action: nil, keyEquivalent: "")
@@ -1566,8 +1785,21 @@ extension SearchPanel {
         state.pinnedOnly.toggle()
         option(root, tr("pinned.only"), state)
         root.items.last?.state = filter.pinnedOnly ? .on : .off
+        for mark in MarkKind.allCases {
+            let values = mark.all(in: session.history)
+            if values.isEmpty && filter[mark] == nil { continue }
+            let menu = submenu(mark.title)
+            state = filter
+            state[mark] = nil
+            option(menu, reset, state)
+            for name in values {
+                state[mark] = name
+                option(menu, name, state)
+            }
+        }
         root.addItem(.separator())
-        option(root, tr("reset.all"), HistoryFilter())
+        addSavedFilters(to: root)
+        organizationItem(root, tr("reset.all"), .reset)
         return root
     }
     @objc private func applyCondition(_ item: NSMenuItem) {
@@ -1604,5 +1836,533 @@ extension SearchPanel {
             filter.period = .custom(first.dateValue, last.dateValue)
             setFilter(filter)
         }
+    }
+}
+
+private struct CycleGesture {
+    let chord: KeyChord
+    let count: Int
+    let focus: UInt64
+    let element: AXUIElement?
+    let bundle: String?
+    var presses = 1
+    var released = false
+    var selection: UUID?
+}
+
+extension SearchPanel {
+    private var validCycle: Bool {
+        guard let gesture, !session.blocked, session.pasteQueue == nil, !session.pendingPaste,
+            session.hotKeys?.duringRecording == nil, session.copyPanel == nil,
+            gesture.count == session.board.changeCount, gesture.focus == session.focusGeneration,
+            gesture.bundle == session.destination(target), session.demo || target == session.target
+        else { return false }
+        guard let selection = gesture.selection else { return true }
+        return session.history.contains { $0.captureID == selection && $0.canGroup(session.prefs) }
+    }
+
+    func cyclePress(_ chord: KeyChord, repeatKey: Bool = false) {
+        guard !repeatKey else { return }
+        if let gesture {
+            guard validCycle, !gesture.released, gesture.chord == chord else {
+                hide()
+                return
+            }
+            self.gesture?.presses += 1
+            if !awaitingCapture { advanceCycle() }
+            return
+        }
+        guard !visible, !session.blocked, session.pasteQueue == nil, !session.pendingPaste,
+            session.hotKeys?.duringRecording == nil, session.copyPanel == nil
+        else { return }
+        let origin = session.demo ? nil : session.target
+        guard session.demo || origin != nil else { return }
+        let focus = session.prefs.automatic && !session.demo ? PasteTarget.focusedElement(origin) : nil
+        if !session.demo { session.poll() }
+        open(.history, shortcut: chord)
+        guard origin == target else {
+            hide()
+            return
+        }
+        gesture = CycleGesture(
+            chord: chord, count: session.board.changeCount, focus: session.focusGeneration,
+            element: focus, bundle: session.destination(origin))
+        search.isEnabled = false
+        search.placeholderString = tr("cycle.title")
+        more.isEnabled = false
+        table.isEnabled = false
+        panel.makeFirstResponder(panel)
+        if !session.demo {
+            // Non-activating panels may miss the last flagsChanged. Sample modifier
+            // state only during the gesture; never monitor global keystrokes.
+            let check = Timer(
+                timeInterval: 0.035, target: self, selector: #selector(checkCycle), userInfo: nil, repeats: true)
+            cycleTimer = check
+            RunLoop.main.add(check, forMode: .common)
+        }
+        session.afterCapture { [weak self] in self?.prepareCycle() }
+    }
+
+    private func prepareCycle() {
+        guard cycling else { return }
+        guard validCycle, session.writeProblem == nil else {
+            hide()
+            return
+        }
+        awaitingCapture = false
+        listVersion = session.listVersion
+        let recent = session.history.filter { $0.canGroup(session.prefs) }.sorted {
+            let a = $0.copiedAt ?? $0.date
+            let b = $1.copiedAt ?? $1.date
+            return a == b ? $0.lastUse > $1.lastUse : a > b
+        }
+        guard !recent.isEmpty else {
+            hide()
+            return
+        }
+        let snapshot = SearchSnapshot(history: recent, folders: [], snippetIndex: [:], prefs: session.prefs)
+        present(SearchResult(rows: snapshot.rows(.history, pinsFirst: false)), keep: false)
+        advanceCycle()
+        if gesture?.released == true { cycleFlags([]) }
+    }
+
+    private func advanceCycle() {
+        guard let gesture, !results.isEmpty else {
+            hide()
+            return
+        }
+        let row = (gesture.presses - 1) % results.count
+        self.gesture?.selection = results[row].clip?.captureID
+        guard validCycle else {
+            hide()
+            return
+        }
+        move(to: row)
+    }
+
+    @objc private func checkCycle() { cycleFlags(NSEvent.modifierFlags) }
+    func cycleFlags(_ flags: NSEvent.ModifierFlags) {
+        guard let gesture else { return }
+        guard validCycle else {
+            hide()
+            return
+        }
+        guard flags.intersection(gesture.chord.modifiers).isEmpty else { return }
+        if awaitingCapture {
+            self.gesture?.released = true
+            return
+        }
+        guard let capture = gesture.selection, let clip = session.history.first(where: { $0.captureID == capture }),
+            selectedItem == .history(clip.id)
+        else {
+            hide()
+            return
+        }
+        let destination = target
+        hide()
+        if let previous = gesture.element {
+            guard let current = PasteTarget.focusedElement(destination), CFEqual(previous, current) else { return }
+        }
+        guard gesture.count == session.board.changeCount else { return }
+        session.select(.history(clip.id), pid: destination, requireFocus: true)
+    }
+}
+
+private enum OrganizationAction {
+    case assign(UUID, MarkKind, String?)
+    case rename(MarkKind, String)
+    case remove(MarkKind, String)
+    case save
+    case open(SavedFilter)
+    case edit(SavedFilter)
+    case delete(SavedFilter)
+    case reset
+}
+
+extension SearchPanel {
+    @discardableResult private func organizationItem(
+        _ menu: NSMenu, _ title: String, _ action: OrganizationAction
+    ) -> NSMenuItem {
+        let item = menu.addItem(withTitle: title, action: #selector(organizationAction(_:)), keyEquivalent: "")
+        item.target = self
+        item.representedObject = action
+        return item
+    }
+    private func addMarks(to root: NSMenu, clip: Clip) {
+        for kind in MarkKind.allCases {
+            let group = root.addItem(withTitle: kind.title, action: nil, keyEquivalent: "")
+            group.show(symbol(kind == .tag ? "tag" : "rectangle.stack"))
+            let menu = NSMenu()
+            group.submenu = menu
+            organizationItem(menu, kind.create, .assign(clip.captureID, kind, nil))
+            let names = kind.all(in: session.history)
+            if names.isEmpty { continue }
+            menu.addItem(.separator())
+            for name in names {
+                let item = organizationItem(menu, name, .assign(clip.captureID, kind, name))
+                if clip.marks(kind).contains(name) { item.state = .on }
+            }
+            menu.addItem(.separator())
+            for change in [true, false] {
+                let options = NSMenu()
+                menu.addItem(
+                    withTitle: change ? tr("labels.rename") : tr("labels.delete"), action: nil, keyEquivalent: ""
+                ).submenu = options
+                for name in names {
+                    organizationItem(options, name, change ? .rename(kind, name) : .remove(kind, name))
+                }
+            }
+        }
+    }
+    private func addSavedFilters(to root: NSMenu) {
+        let filters = session.savedFilters
+        if !filters.isEmpty {
+            let items = NSMenu()
+            root.addItem(withTitle: tr("filter.saved"), action: nil, keyEquivalent: "").submenu = items
+            for filter in filters { organizationItem(items, filter.name, .open(filter)) }
+            if !session.readOnly {
+                items.addItem(.separator())
+                for edit in [true, false] {
+                    let sub = NSMenu()
+                    items.addItem(withTitle: edit ? tr("labels.rename") : tr("delete"), action: nil, keyEquivalent: "")
+                        .submenu = sub
+                    for filter in filters { organizationItem(sub, filter.name, edit ? .edit(filter) : .delete(filter)) }
+                }
+            }
+        }
+        if !session.readOnly && (filter.active || !search.stringValue.isEmpty) {
+            organizationItem(root, session.memoryOnly ? tr("filter.temporary") : tr("filter.save"), .save)
+        }
+    }
+
+    private func promptName(
+        _ title: String, initial: String = "", deleting: Bool = false, file: Bool = false
+    ) -> String? {
+        let alert = NSAlert()
+        alert.messageText = title
+        let input = NSTextField(string: initial)
+        if deleting {
+            alert.informativeText = tr("labels.confirm", initial)
+        } else {
+            input.frame.size = NSSize(width: 268, height: 24)
+            input.setAccessibilityLabel(title)
+            alert.accessoryView = input
+            alert.window.initialFirstResponder = input
+        }
+        alert.addButton(withTitle: deleting ? tr("delete") : tr("apply")).hasDestructiveAction = deleting
+        alert.addButton(withTitle: tr("cancel")).keyEquivalent = "\u{1B}"
+        menuOpen = true
+        defer { menuOpen = false }
+        let result = alert.runModal()
+        guard visible, !session.protectedSession else { return nil }
+        panel.makeKeyAndOrderFront(nil)
+        guard result == .alertFirstButtonReturn else { return nil }
+        if file { return input.stringValue }
+        do { return try Names.checked(input.stringValue) } catch {
+            session.report(error)
+            return nil
+        }
+    }
+
+    @objc private func organizationAction(_ item: NSMenuItem) {
+        guard visible, !session.protectedSession, let action = item.representedObject as? OrganizationAction else {
+            return
+        }
+        switch action {
+        case .assign(let capture, let kind, let name):
+            guard let value = name ?? promptName(kind.create) else { return }
+            if name == nil,
+                session.history.first(where: { $0.captureID == capture })?.marks(kind).contains(value) == true
+            {
+                return
+            }
+            session.organize(.toggle(capture, kind, value))
+        case .rename(let kind, let old):
+            guard let value = promptName(kind.title, initial: old) else { return }
+            session.organize(.rename(kind, old, value)) { [weak self] in self?.updateMark(kind, old: old, new: value) }
+        case .remove(let kind, let old):
+            guard promptName(kind.title, initial: old, deleting: true) != nil else { return }
+            session.organize(.rename(kind, old, nil)) { [weak self] in self?.updateMark(kind, old: old, new: nil) }
+        case .save:
+            guard let name = promptName(item.title) else { return }
+            session.organize(.save(SavedFilter(name: name, query: search.stringValue, criteria: filter)))
+        case .edit(var saved):
+            guard let name = promptName(tr("labels.rename"), initial: saved.name) else { return }
+            saved.name = name
+            session.organize(.save(saved))
+        case .delete(let saved): session.organize(.remove(saved.id))
+        case .open(let saved):
+            filter = saved.criteria
+            scope = .history
+            updatePlaceholder()
+            searchFor(saved.query)
+        case .reset:
+            filter = HistoryFilter()
+            searchFor("")
+        }
+    }
+    private func updateMark(_ kind: MarkKind, old: String, new: String?) {
+        guard visible, filter[kind] == old else { return }
+        filter[kind] = new
+        setFilter(filter)
+    }
+}
+
+private struct SelectedAction {
+    let capture: UUID
+    let index: Int
+    let action: SmartAction
+}
+
+/// Build representation-specific submenus only for the item being acted on.
+/// A history of 1,000 objects must not build 1,000 sets of action menus.
+@MainActor
+private final class ObjectMenu: NSMenu, NSMenuDelegate {
+    var populate: ((NSMenu) -> Void)?
+    override init(title: String) {
+        super.init(title: title)
+        delegate = self
+    }
+    required init(coder: NSCoder) { super.init(coder: coder) }
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        populate?(menu)
+        populate = nil
+    }
+}
+
+extension SearchPanel {
+    private func openAction(_ clip: Clip, _ action: CopyAction) {
+        guard session.copyPanel == nil, !session.blocked, !session.pendingPaste, clip.canGroup(session.prefs) else {
+            return
+        }
+        // Suspend the existing picker and its selection, including a full-tail
+        // match and scroll position. Cancellation restores it without a new query.
+        userMoved = true
+        deferredKeys = nil
+        menuOpen = true
+        panel.orderOut(nil)
+        let origin = target
+        session.openCopy(clip, action: action, pid: origin) { [weak self] accepted in
+            guard let self else { return }
+            menuOpen = false
+            guard !accepted, !session.blocked, !results.isEmpty, session.demo || origin == session.target,
+                session.history.contains(where: { $0.captureID == clip.captureID })
+            else {
+                hide()
+                return
+            }
+            panel.makeKeyAndOrderFront(nil)
+            panel.makeFirstResponder(search)
+            if listVersion != session.listVersion { refresh(keep: true) }
+        }
+        if session.copyPanel == nil { hide() }
+    }
+
+    private func attachActions(to menu: NSMenu, clip: Clip) {
+        let header = menu.addItem(withTitle: tr("action.smart"), action: nil, keyEquivalent: "")
+        header.show(symbol("wand.and.stars"))
+        let actions = NSMenu()
+        header.submenu = actions
+        actions.addItem(withTitle: tr("updating.results"), action: nil, keyEquivalent: "").isEnabled = false
+        let p = session.prefs
+        let id = clip.captureID
+        let group = (clip.objectCount ?? 1) > 1
+        session.store.perform(
+            { lib in
+                guard let index = lib.records.firstIndex(where: { $0.captureID == id && $0.canGroup(p) }) else {
+                    throw Issue.changed
+                }
+                return try lib.payload(at: index)
+            },
+            completion: { [weak self, weak actions, weak header] result in
+                guard let self, let actions, !session.blocked else { return }
+                Task { [weak self, weak actions, weak header] in
+                    let objects = await Task.detached(priority: .userInitiated) {
+                        try ActionObject.describe(result.get(), prefs: p)
+                    }.result
+                    guard let self, let actions, !session.blocked,
+                        session.history.contains(where: { $0.captureID == id })
+                    else { return }
+                    actions.removeAllItems()
+                    do {
+                        let values = try objects.get()
+                        for value in values {
+                            if group {
+                                let name = tr("action.object", value.index + 1, value.kind.name)
+                                let nested = ObjectMenu(title: name)
+                                nested.populate = { [weak self] menu in self?.populate(menu, value, capture: id) }
+                                actions.addItem(withTitle: name, action: nil, keyEquivalent: "").submenu = nested
+                            } else {
+                                populate(actions, value, capture: id)
+                            }
+                        }
+                        header?.isHidden = values.isEmpty
+                    } catch {
+                        actions.addItem(withTitle: Issue.read.localizedDescription, action: nil, keyEquivalent: "")
+                            .isEnabled = false
+                    }
+                }
+            })
+    }
+
+    private func populate(_ menu: NSMenu, _ object: ActionObject, capture: UUID) {
+        for section in object.sections {
+            let group: NSMenu
+            if let name = section.title {
+                group = NSMenu(title: name)
+                menu.addItem(withTitle: name, action: nil, keyEquivalent: "").submenu = group
+            } else {
+                group = menu
+            }
+            for command in section.items {
+                let item = group.addItem(withTitle: command.title, action: #selector(runAction(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = SelectedAction(capture: capture, index: object.index, action: command)
+            }
+        }
+    }
+
+    @objc private func runAction(_ item: NSMenuItem) {
+        guard let command = item.representedObject as? SelectedAction,
+            let clip = session.history.first(where: { $0.captureID == command.capture && $0.canGroup(session.prefs) }),
+            !session.blocked, !session.pendingPaste
+        else { return }
+        switch command.action {
+        case .readQR: openAction(clip, .qr(command.index))
+        case .ocr:
+            hide()
+            session.copyImageText(clip.id, index: command.index)
+        case .openURL, .reveal, .rename: runExternal(command)
+        default: openAction(clip, .smart(command.action, command.index))
+        }
+    }
+
+    private func runExternal(_ command: SelectedAction) {
+        session.store.perform(
+            { lib -> (URL, RenameRequest?) in
+                guard let row = lib.records.firstIndex(where: { $0.captureID == command.capture }) else {
+                    throw Issue.changed
+                }
+                let body = try lib.payload(at: row)
+                guard !body.concealed, body.items.indices.contains(command.index) else { throw Issue.privacy }
+                if case .openURL = command.action {
+                    guard let link = Payload([body.items[command.index]]).webLink else { throw Issue.processing }
+                    return (link.url, nil)
+                }
+                let file = try body.file(at: command.index)
+                if case .rename = command.action { return (file, try RenameRequest(file)) }
+                guard FileManager.default.fileExists(atPath: file.path) else { throw Issue.unavailableFile }
+                return (file, nil)
+            },
+            completion: { [weak self] result in
+                guard let self, visible, !session.blocked,
+                    session.history.contains(where: {
+                        $0.captureID == command.capture && $0.canGroup(self.session.prefs)
+                    })
+                else { return }
+                do {
+                    let (url, rename) = try result.get()
+                    if let rename {
+                        confirmRename(rename, command: command)
+                        return
+                    }
+                    guard !session.demo else { return }
+                    hide()
+                    if case .openURL = command.action {
+                        if !NSWorkspace.shared.open(url) { session.report(Issue.read) }
+                    } else {
+                        NSWorkspace.shared.activateFileViewerSelecting([url])
+                    }
+                } catch { session.report(error) }
+            })
+    }
+
+    private func confirmRename(_ request: RenameRequest, command: SelectedAction) {
+        let title = request.source.lastPathComponent
+        guard let name = promptName(tr("file.rename"), initial: title, file: true), name != title else { return }
+        do { _ = try request.destination(name) } catch {
+            session.report(error)
+            return
+        }
+        let alert = NSAlert()
+        alert.messageText = tr("file.rename")
+        alert.informativeText = tr("file.confirm", title, name, request.parent.path)
+        alert.addButton(withTitle: tr("file.commit"))
+        alert.addButton(withTitle: tr("cancel")).keyEquivalent = "\u{1B}"
+        menuOpen = true
+        defer { menuOpen = false }
+        let confirmed = alert.runModal() == .alertFirstButtonReturn
+        guard visible, !session.blocked else { return }
+        panel.makeKeyAndOrderFront(nil)
+        guard confirmed else { return }
+        let prefs = session.prefs
+        session.modify { library in
+            try library.renameFile(request, name: name, capture: command.capture, index: command.index, prefs: prefs)
+        }
+    }
+}
+
+extension SearchPanel: NSDraggingSource {
+    func prepareDrag(_ row: Int) throws -> DragOffer {
+        guard !loading, !session.blocked, !session.pendingPaste, !cycling, !previewing,
+            results.indices.contains(row), let clip = results[row].clip, clip.canGroup(session.prefs)
+        else { throw Issue.privacy }
+        let captures = selecting && marked.contains(clip.captureID) ? marked : [clip.captureID]
+        let prefs = session.prefs
+        var offer: DragOffer?
+        try session.store.finish { offer = try $0.drag(captures, prefs: prefs) }
+        guard let offer else { throw Issue.read }
+        return offer
+    }
+    private func startDrag(_ row: Int, event: NSEvent) {
+        do {
+            let offer = try prepareDrag(row)
+            let items = try offer.objects()
+            let origin = table.convert(event.locationInWindow, from: nil)
+            let title = results[row].title.clipped(48)
+            let image = NSImage(size: NSSize(width: 222, height: 32), flipped: false) { rect in
+                NSColor.selectedContentBackgroundColor.setFill()
+                NSBezierPath(roundedRect: rect, xRadius: 8, yRadius: 8).fill()
+                let paragraph = NSMutableParagraphStyle()
+                paragraph.lineBreakMode = .byTruncatingTail
+                (title as NSString).draw(
+                    in: rect.insetBy(dx: 8, dy: 7),
+                    withAttributes: [
+                        .font: NSFont.systemFont(ofSize: 13),
+                        .foregroundColor: NSColor.alternateSelectedControlTextColor,
+                        .paragraphStyle: paragraph,
+                    ])
+                return true
+            }
+            let stack = items.enumerated().map { index, writer in
+                let item = NSDraggingItem(pasteboardWriter: writer)
+                let offset = CGFloat(min(index, 3)) * 3
+                item.setDraggingFrame(
+                    NSRect(x: origin.x - 18 + offset, y: origin.y - 12 - offset, width: 222, height: 32),
+                    contents: image)
+                return item
+            }
+            guard !stack.isEmpty else { throw Issue.noSelection }
+            dragging = offer
+            session.dragOffer = offer
+            let drag = table.beginDraggingSession(with: stack, event: event, source: self)
+            drag.animatesToStartingPositionsOnCancelOrFail = true
+            drag.draggingFormation = .stack
+        } catch { session.report(error) }
+    }
+    func draggingSession(
+        _ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext
+    ) -> NSDragOperation {
+        context == .outsideApplication ? .copy : []
+    }
+    func ignoreModifierKeys(for session: NSDraggingSession) -> Bool { true }
+    func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
+        finishDrag(operation)
+    }
+    func finishDrag(_ operation: NSDragOperation) {
+        dragging?.cancel()
+        dragging = nil
+        session.dragOffer = nil
+        if operation.contains(.copy) { hide() } else if visible && !session.blocked { panel.makeKeyAndOrderFront(nil) }
     }
 }

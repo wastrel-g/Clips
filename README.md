@@ -7,7 +7,7 @@
 <p align="center">Clipboard history and text snippets for macOS</p>
 
 <p align="center">
-  <strong><a href="https://github.com/wastrel-g/Clips/releases/latest/download/Clips-Installer.zip">Download Clips for Mac</a></strong>
+  <strong><a href="https://github.com/wastrel-g/Clips/releases/download/v1.1.1/Clips-Installer.zip">Download Clips for Mac</a></strong>
   <br>
   <sub>macOS 13 or later on Apple silicon, macOS 14 or later on Intel</sub>
 </p>
@@ -23,23 +23,25 @@ To find a link you copied earlier, press <kbd>⇧⌘V</kbd> and type part of the
 
 ## Installation
 
-1. Unzip [Clips-Installer.zip](https://github.com/wastrel-g/Clips/releases/latest/download/Clips-Installer.zip) and open **Clips Installer**.
+1. Unzip [Clips-Installer.zip](https://github.com/wastrel-g/Clips/releases/download/v1.1.1/Clips-Installer.zip) and open **Clips Installer**.
 2. Drag Clips onto the Applications folder on the right, or press <kbd>Return</kbd>.
 3. Open Clips from Applications. A clipboard icon will appear in the menu bar.
 
 The installer follows your Mac’s language and keeps any existing copy in place. Clips 1.1 supports English, Russian, German, Italian, Japanese, Ukrainian, Brazilian Portuguese and Simplified Chinese. Choose a language in General or follow macOS.
 
-**In-app updates** are available from version 1.0.2. Open **About** and click **Check for Updates**. In 1.0.2 click **Download Update**. From 1.0.3 click **Install and Restart**. Both buttons install the update and reopen Clips. You can also enable [daily background updates](docs/README.en.md#updating-clips).
+**Already using Clips?** For 1.1.1, turn off **Clear on quit** in **History** before quitting. [Replace the app in Finder](docs/README.en.md#updating-clips) using the [1.1.1 disk image](https://github.com/wastrel-g/Clips/releases/download/v1.1.1/Clips.dmg). The installer keeps any existing app in place. If you might need to go back, back up your closed library and keep its Keychain key. Older versions cannot open the migrated snippet store.
 
-**Replacing Clips manually?** To keep your history, first turn off **Clear on quit** in **History**. Quit Clips and [replace the app in Finder](docs/README.en.md#updating-clips). Use this method for version 1.0.1.
+This build is for manual installation. In-app checks still follow the separate signed [update channel](docs/README.en.md#updating-clips).
 
 Allow clipboard reading if macOS asks. To set up [automatic paste](docs/README.en.md#automatic-paste), go to **General** in Clips, turn on **Paste automatically after selection** and click **Set up automatic paste**. You can always paste manually with <kbd>⌘V</kbd>.
 
-The app and installer are signed locally without a Developer ID certificate or Apple notarization. See [Apple’s guidance on unverified apps](https://support.apple.com/guide/mac-help/mh40616/mac) if macOS displays a warning. The [release page](https://github.com/wastrel-g/Clips/releases/latest) includes SHA-256 checksums and a standalone app archive.
+The app and installer are signed locally without a Developer ID certificate or Apple notarization. See [Apple’s guidance on unverified apps](https://support.apple.com/guide/mac-help/mh40616/mac) if macOS displays a warning. The [release page](https://github.com/wastrel-g/Clips/releases/tag/v1.1.1) includes SHA-256 checksums and a standalone app archive.
 
 ## Search and snippets
 
-In Clips 1.1, press <kbd>⌘F</kbd> in search to filter history by app, type or date. Right-click a result to edit a copy or read a QR code. You can also [collect consecutive copies into a queue](docs/README.en.md#working-with-several-items) and assign a shortcut to an individual snippet.
+Right-click a result or press <kbd>⇧F10</kbd> and choose **Item Actions**. Clean a link, create a QR code, resize an image, format JSON or fix a keyboard layout. Check the preview and copy the result. The original stays in history. Drag a result directly into another app to leave your clipboard untouched.
+
+Use <kbd>⌘F</kbd> to filter history by app, type, date, pin, tag or collection. Save a search only when you want to reuse it. Press <kbd>⌘+</kbd> or <kbd>⌘−</kbd> to resize the text and <kbd>⌘0</kbd> to reset it.
 
 | Shortcut | Action |
 | --- | --- |
@@ -53,7 +55,7 @@ Search works across text, links and filenames. You can also find a copied screen
 
 Press <kbd>⌘P</kbd> in the search panel to pin a history item. Press <kbd>⌘L</kbd> to [select several items](docs/README.en.md#working-with-several-items), join their text or paste them one at a time.
 
-Save email replies, signatures and addresses as snippets. Turn on **Substitutions** to insert the current date, the contents of the clipboard or several recent entries at once.
+Organize replies, signatures and addresses in nested snippet folders. Turn on **Substitutions** to insert the current date, the contents of the clipboard or several recent entries at once.
 
 <p align="center">
   <picture>
@@ -64,9 +66,13 @@ Save email replies, signatures and addresses as snippets. Turn on **Substitution
 
 Moving from Clipy? Quit Clipy, open **General** in Clips and click **Choose database** under **Import from Clipy**. You can [bring over snippets alone or include clipboard history](docs/README.en.md#import-from-clipy).
 
+**Optional controls**. In Shortcuts, assign **Cycle Through Copies**. Hold its modifiers, press the key to step through recent copies, then release to use the selection. In **General → Advanced**, set **Paste Rules by App** for destinations that need plain text or manual paste.
+
 ## Privacy
 
 Clips encrypts history and snippets on your Mac and stores the key in Keychain. By default, Clips keeps 30 entries, skips items marked as confidential and excludes several password managers. Some apps leave sensitive text unmarked. Pause recording before copying secrets.
+
+Enable **Keep History in Memory Only** in Privacy to hide the disk history temporarily. New entries disappear when you leave this mode, quit or update. Snippets still save to disk. To move selected data with a password, open [Transfer to Another Mac](docs/README.en.md#transfer-to-another-mac) in **General → Advanced**.
 
 The library stays on this Mac. Apple’s [Universal Clipboard](https://support.apple.com/102430) can share the current copy with nearby devices. In **Privacy**, choose **Keep copies from Clips on this Mac** to limit what Clips writes to the system clipboard.
 
@@ -79,6 +85,7 @@ With Command Line Tools and the macOS 27.3 SDK or later, run these commands from
 ```sh
 make test
 make verify
+make measure
 ```
 
 The app is built at `build/Clips.app`. Run `make installer` to create `build/Clips-Installer.zip`.

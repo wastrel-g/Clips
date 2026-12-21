@@ -26,7 +26,11 @@ extension KeyChord {
         guard code < 128, flags & (Self.cmd | Self.ctrl | Self.opt) != 0,
             flags & ~(Self.cmd | Self.ctrl | Self.opt | Self.shift) == 0
         else { return false }
-        if flags == Self.cmd && (code == PasteTarget.pasteKeyCode() || [12, 48, 49].contains(code)) { return false }
+        if flags == Self.cmd
+            && (code == PasteTarget.pasteKeyCode() || [8, 9, 12, 48, 49].contains(code) || commandSymbol() == "C")
+        {
+            return false
+        }
         return !(flags == (Self.cmd | Self.opt) && code == 53)
     }
 
@@ -106,7 +110,7 @@ final class HotKeys {
     private var handler: EventHandlerRef?
     private var registered = [String: (id: UInt32, ref: EventHotKeyRef, chord: KeyChord)]()
     private var sequence: UInt32 = 0
-    private var heldQueueKey: UInt32?
+    private var heldKeys = Set<UInt32>()
     var callback: ((String) -> Void)?
     var duringRecording: ((KeyChord) -> Void)?
     init() {
@@ -133,18 +137,23 @@ final class HotKeys {
     }
     private func handle(_ id: UInt32, released: Bool) {
         if released {
-            if heldQueueKey == id { heldQueueKey = nil }
+            heldKeys.remove(id)
             return
         }
         guard let entry = registered.first(where: { $0.value.id == id }) else { return }
         // A held global shortcut must not pour the entire queue into one field.
-        if entry.key == "nextPaste" || entry.key.hasPrefix("snippet.") {
-            guard heldQueueKey != id else { return }
-            heldQueueKey = id
+        if entry.key == "nextPaste" || entry.key == "cycle" || entry.key.hasPrefix("snippet.") {
+            guard heldKeys.insert(id).inserted else { return }
         }
         if let duringRecording { duringRecording(entry.value.chord) } else { callback?(entry.key) }
     }
     func isActive(_ action: String) -> Bool { registered[action] != nil }
+    func retain(_ wanted: [String: KeyChord]) {
+        let stale = registered.compactMap { action, value in
+            wanted[action] == value.chord && value.chord.validForRegistration ? nil : action
+        }
+        for action in stale { try? assign(action, nil) }
+    }
     func assign(_ action: String, _ chord: KeyChord?) throws {
         if registered[action]?.chord == chord { return }
         if let chord {
@@ -159,16 +168,20 @@ final class HotKeys {
                 RegisterEventHotKey(chord.code, chord.flags, id, GetApplicationEventTarget(), 0, &ref) == noErr,
                 let ref
             else { throw Issue.shortcut }
-            if let old = registered[action] { UnregisterEventHotKey(old.ref) }
+            if let old = registered[action] {
+                heldKeys.remove(old.id)
+                UnregisterEventHotKey(old.ref)
+            }
             registered[action] = (sequence, ref, chord)
         } else if let old = registered.removeValue(forKey: action) {
+            heldKeys.remove(old.id)
             UnregisterEventHotKey(old.ref)
         }
     }
     func invalidate() {
         for entry in registered.values { UnregisterEventHotKey(entry.ref) }
         registered.removeAll()
-        heldQueueKey = nil
+        heldKeys.removeAll()
         duringRecording = nil
         if let handler { RemoveEventHandler(handler) }
         handler = nil
@@ -279,6 +292,17 @@ enum PasteTarget {
         }
         return true
     }
+    @MainActor static func focusedElement(_ pid: pid_t?) -> AXUIElement? {
+        guard let pid, pid != getpid(), canPaste(to: pid) else { return nil }
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.06)
+        var object: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute as CFString, &object) == .success,
+            let object, CFGetTypeID(object) == AXUIElementGetTypeID()
+        else { return nil }
+        return object as! AXUIElement?
+    }
+
     private static func selection(_ pid: pid_t) -> (AXUIElement, CFRange)? {
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 0.12)

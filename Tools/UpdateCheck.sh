@@ -5,9 +5,16 @@ cd "$(dirname "$0")/.."
 # Keep test databases outside user folders that require a Documents permission prompt.
 staging="$(mktemp -d "${TMPDIR:-/tmp}/Clips-test-update.XXXXXXXX")"
 trap 'rm -rf "$staging"' EXIT
-for mode in legacy automatic manual delayed later crash database late hang; do
+for mode in legacy automatic manual delayed later crash database late hang from110 rollback110; do
     base="$staging/$mode"
     old=build/update-old
+    prior=1.0.2
+    next=1.0.3
+    if [[ "$mode" == *110 ]]; then
+        old=build/update-110
+        prior=1.1.0
+        next=1.1.1
+    fi
     if [[ "$mode" == legacy ]]; then old=build/update-legacy; fi
     build/update-fixture "$base" "$old" build/update-new
     installed="$base/Applications/Clips.app"
@@ -22,13 +29,13 @@ for mode in legacy automatic manual delayed later crash database late hang; do
     [[ "$(<"$base/result")" == PASS* ]]
     codesign --verify --strict --all-architectures "$installed"
     case "$mode" in
-        later|crash|database|late|hang)
-            test "$(plutil -extract CFBundleShortVersionString raw "$installed/Contents/Info.plist")" = 1.0.2
+        later|crash|database|late|hang|rollback110)
+            test "$(plutil -extract CFBundleShortVersionString raw "$installed/Contents/Info.plist")" = "$prior"
             cmp "$installed/Contents/MacOS/Clips" "$base/old-signed"
             ;;
         *)
             cmp "$installed/Contents/MacOS/Clips" "$base/release/Clips.app/Contents/MacOS/Clips"
-            test "$(plutil -extract CFBundleShortVersionString raw "$installed/Contents/Info.plist")" = 1.0.3
+            test "$(plutil -extract CFBundleShortVersionString raw "$installed/Contents/Info.plist")" = "$next"
             ;;
     esac
     if [[ "$mode" == manual ]]; then

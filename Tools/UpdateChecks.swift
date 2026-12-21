@@ -12,7 +12,8 @@ private final class FixtureProtocol: URLProtocol {
                 request.value(forHTTPHeaderField: "Cookie") == nil,
                 request.value(forHTTPHeaderField: "Authorization") == nil,
                 url == AppRelease.feed
-                    || url.absoluteString == "https://github.com/wastrel-g/Clips/releases/download/v1.0.3/Clips.zip"
+                    || url.absoluteString
+                        == "https://github.com/wastrel-g/Clips/releases/download/v\(UpdateChecks.next)/Clips.zip"
             else { throw UpdateError.invalid }
             let file = UpdateChecks.root.appendingPathComponent("release").appendingPathComponent(url.lastPathComponent)
             let data = try Data(contentsOf: file)
@@ -30,15 +31,27 @@ private final class FixtureProtocol: URLProtocol {
 
 enum UpdateChecks {
     static let root = Bundle.main.bundleURL.deletingLastPathComponent().deletingLastPathComponent()
-    static let fault = ["crash", "database", "hang", "late"].contains(root.lastPathComponent)
+    static let transition = root.lastPathComponent.hasSuffix("110")
+    static let prior = transition ? "1.1.0" : "1.0.2"
+    static let next = transition ? "1.1.1" : "1.0.3"
+    static let fault = ["crash", "database", "hang", "late", "rollback110"].contains(root.lastPathComponent)
     static let automatic = !["manual", "interactive"].contains(root.lastPathComponent)
     static let interactive = root.lastPathComponent == "interactive"
     static let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
 
+    private static func storageKey() throws -> SymmetricKey {
+        let bytes = try Data(contentsOf: root.appendingPathComponent("test.key"))
+        guard bytes.count == 32 else { throw Issue.read }
+        return SymmetricKey(data: bytes)
+    }
+
     @MainActor static func session() throws -> Session {
         guard Bundle.main.bundleIdentifier?.hasPrefix("dev.wstrl.Clips.updatecheck.") == true,
-            ["automatic", "manual", "interactive", "legacy", "crash", "database", "hang", "late", "delayed", "later"]
-                .contains(root.lastPathComponent)
+            [
+                "automatic", "manual", "interactive", "legacy", "crash", "database", "hang", "late", "delayed", "later",
+                "from110", "rollback110",
+            ]
+            .contains(root.lastPathComponent)
         else { throw UpdateError.location }
         let defaults = UserDefaults.standard
         #if UPDATED_FIXTURE
@@ -50,13 +63,21 @@ enum UpdateChecks {
             }
         #endif
         let file = root.appendingPathComponent("test.sqlite")
-        let vault = try Vault(url: file, key: SymmetricKey(data: Data(repeating: 3, count: 32)))
+        let vault = try Vault(url: file, key: storageKey())
         let library = try Library(vault)
         #if !UPDATED_FIXTURE
-            guard version == "1.0.2" else { throw UpdateError.invalid }
+            guard version == prior else { throw UpdateError.invalid }
             defaults.set(automatic, forKey: "updates.automatic")
             try library.insert(Payload(text: "example"), prefs: Preferences())
-            try library.saveFolders([Folder(name: "Saved", snippets: [Snippet(name: "Greeting", text: "hello")])])
+            #if PREVIOUS_110
+                var greeting = Snippet(name: "Greeting", text: "hello")
+                greeting.shortcut = KeyChord(code: 16, flags: KeyChord.ctrl | KeyChord.opt)
+                guard let first = library.records.first else { throw Issue.read }
+                try library.setPinned(true, captureID: first.captureID, prefs: Preferences())
+            #else
+                let greeting = Snippet(name: "Greeting", text: "hello")
+            #endif
+            try library.saveFolders([Folder(name: "Saved", snippets: [greeting])])
         #endif
         let updater = AppUpdater(defaults: defaults) { url, limit in
             let configuration = URLSessionConfiguration.ephemeral
@@ -87,7 +108,7 @@ enum UpdateChecks {
 
     @MainActor static func beforeAcknowledgement() throws {
         #if UPDATED_FIXTURE
-            if root.lastPathComponent == "late" { throw UpdateError.restart }
+            if ["late", "rollback110"].contains(root.lastPathComponent) { throw UpdateError.restart }
         #endif
     }
 
@@ -97,7 +118,7 @@ enum UpdateChecks {
             guard try Data(contentsOf: file) == Data(contentsOf: root.appendingPathComponent("original.sqlite")),
                 !session.blocked
             else { return false }
-            let library = try Library(Vault(url: file, key: SymmetricKey(data: Data(repeating: 3, count: 32))))
+            let library = try Library(Vault(url: file, key: storageKey()))
             guard let first = library.records.first, try library.payload(first.id).text == "example",
                 try library.folders().first?.snippets.first?.text == "hello"
             else { return false }
@@ -129,8 +150,8 @@ enum UpdateChecks {
         #endif
         Task {
             #if UPDATED_FIXTURE
-                guard let relaunched, relaunched.background == automatic, version == "1.0.3",
-                    updater.status == .installed("1.0.3"), updater.automatic == automatic,
+                guard let relaunched, relaunched.background == automatic, version == next,
+                    updater.status == .installed(next), updater.automatic == automatic,
                     session.history.first?.title == "example", session.folders.first?.snippets.first?.text == "hello",
                     session.prefs.clearOnQuit, session.prefs.maxItems == 41,
                     (try? String(contentsOf: root.appendingPathComponent("previous"), encoding: .utf8))
@@ -139,6 +160,21 @@ enum UpdateChecks {
                 else {
                     finish("FAIL relaunch or stored data")
                     return
+                }
+                if transition {
+                    do {
+                        let file = root.appendingPathComponent("test.sqlite")
+                        let key = try storageKey()
+                        let vault = try Vault(url: file, key: key)
+                        let reopened = try Library(vault)
+                        guard vault.schema == 2, !reopened.recovering, reopened.records.first?.isPinned == true,
+                            let snippet = session.folders.first?.snippets.first, snippet.shortcut?.code == 16,
+                            try reopened.folders() == session.folders, try !vault.keys().contains("folders")
+                        else { throw Issue.read }
+                    } catch {
+                        finish("FAIL migrated library")
+                        return
+                    }
                 }
                 if let aboutWindow {
                     try? await Task.sleep(nanoseconds: 350_000_000)
@@ -180,7 +216,7 @@ enum UpdateChecks {
             for _ in 0..<(interactive ? 3000 : 350) {
                 try? await Task.sleep(nanoseconds: 100_000_000)
                 if case .failed(let reason) = updater.status {
-                    if fault, reason == .restart, (try? InstalledApp(at: Bundle.main.bundleURL).version) == "1.0.2",
+                    if fault, reason == .restart, (try? InstalledApp(at: Bundle.main.bundleURL).version) == prior,
                         session.history.first?.title == "example", session.folders.first?.name == "Saved",
                         diskIsIntact(session)
                     {
@@ -193,7 +229,8 @@ enum UpdateChecks {
                 #if UPDATED_FIXTURE
                     if case .current = updater.status {
                         finish(
-                            "PASS \(root.lastPathComponent) 1.0.2 to 1.0.3, new process, data retained, up to date\n")
+                            "PASS \(root.lastPathComponent) \(prior) to \(next), new process, data retained, up to date\n"
+                        )
                         return
                     }
                 #else

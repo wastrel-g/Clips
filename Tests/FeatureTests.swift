@@ -24,6 +24,21 @@ private func checkLanguages() throws {
         [1, 2, 5, 11, 21, 24, 112].map(Language.uk.plural) == ["one", "few", "many", "many", "one", "few", "many"],
         "Ukrainian plurals")
     let base = try unwrap(Language.catalogs[.en])
+    if let flag = CommandLine.arguments.firstIndex(of: "--sources") {
+        let path = URL(fileURLWithPath: CommandLine.arguments[flag + 1])
+        let files = try FileManager.default.contentsOfDirectory(at: path, includingPropertiesForKeys: nil)
+            .filter { $0.pathExtension == "swift" }
+        let literal = try NSRegularExpression(pattern: #"\btr\(\s*"([^"\\]+)"\s*[,)]"#)
+        var references = Set<String>()
+        for file in files {
+            let code = try String(contentsOf: file, encoding: .utf8)
+            for match in literal.matches(in: code, range: NSRange(code.startIndex..., in: code)) {
+                references.insert((code as NSString).substring(with: match.range(at: 1)))
+            }
+        }
+        let missing = references.subtracting(base.keys)
+        try expect(!references.isEmpty && missing.isEmpty, "catalog lacks " + missing.sorted().joined(separator: ", "))
+    }
     let token = try NSRegularExpression(pattern: "\\{[0-9]+\\}")
     func parameters(_ value: String) -> [String] {
         token.matches(in: value, range: NSRange(value.startIndex..., in: value)).map {

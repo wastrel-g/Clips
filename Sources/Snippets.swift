@@ -187,7 +187,7 @@ struct Template {
         return df.string(from: date)
     }
 
-    private func transform(_ input: String, with name: String) throws -> String {
+    func transform(_ input: String, with name: String) throws -> String {
         switch name.lowercased() {
         case "uppercase": return input.uppercased()
         case "lowercase": return input.lowercased()

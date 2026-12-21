@@ -84,10 +84,12 @@ extension Library {
             throw Issue.noSelection
         }
         var positions = [UUID: Int](minimumCapacity: copies.count)
+        var estimatedBytes = 0
         for i in records.indices {
             let capture = records[i].captureID
             guard wanted.contains(capture) else { continue }
             positions[capture] = i
+            if separator != nil { estimatedBytes += records[i].title.utf8.count }
             if positions.count == wanted.count { break }
         }
         guard positions.count == wanted.count else { throw Issue.missing }
@@ -107,13 +109,16 @@ extension Library {
             return body
         }
         let limit = prefs.itemSize * mebibyte
+        // Titles are just a sizing hint. Validate and append only full originals.
+        let between = separator.value
         var joined = ""
+        joined.reserveCapacity(min(limit, estimatedBytes + between.utf8.count * (copies.count - 1)))
         var remote = false
         for capture in copies {
             try autoreleasepool {
                 let body = try read(capture)
                 guard let text = body.text, !text.isEmpty else { throw Issue.noText }
-                let delimiter = joined.isEmpty ? "" : separator.value
+                let delimiter = joined.isEmpty ? "" : between
                 let size = joined.utf8.count + delimiter.utf8.count + text.utf8.count
                 guard size <= limit else { throw Issue.size(size, limit) }
                 joined += delimiter

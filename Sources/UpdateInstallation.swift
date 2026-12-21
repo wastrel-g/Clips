@@ -200,6 +200,20 @@ struct UpdateRelaunch {
         try Data(String(getpid()).utf8).write(to: dir.appendingPathComponent("ready"), options: .withoutOverwriting)
     }
 
+    // A receipt alone is not final. A crash before the previous process sees
+    // it must leave the entire old database usable, even after acknowledgement.
+    func waitForHandover() async throws {
+        guard let transaction else { return }
+        let folder = Bundle.main.bundleURL.deletingLastPathComponent().appendingPathComponent(
+            ".Clips-" + transaction.uuidString)
+        for _ in 0..<1200 {
+            if getpgid(previousPID) == -1 && errno == ESRCH { return }
+            if !FileManager.default.fileExists(atPath: folder.path) { return }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        throw UpdateError.restart
+    }
+
     @MainActor static func open(_ stage: StagedUpdate, background: Bool) async throws {
         let config = NSWorkspace.OpenConfiguration()
         let app = stage.current

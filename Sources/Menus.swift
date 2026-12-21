@@ -104,7 +104,7 @@ extension Snippet {
         remaining.allSatisfy { word in
             if name.localizedStandardContains(word.text) { return true }
             if let index {
-                let candidate = !word.folded.isEmpty && index.range(of: word.folded) != nil
+                let candidate = index.containsSearchBytes(word.folded)
                 if text.utf8.count > Self.longTextBytes { return candidate }
                 // Short snippets use the same localized comparison as small libraries.
                 // Folding alone can match only part of a composed character.
@@ -120,36 +120,44 @@ struct SearchSnapshot: Sendable {
     let folders: [Folder]
     let snippetIndex: [UUID: Data]
     let prefs: Preferences
-    func rows(_ scope: Scope, matching query: String = "") -> [Row] {
+    func rows(_ scope: Scope, matching query: String = "", extended: Set<UUID> = [], pinsFirst: Bool = true) -> [Row] {
         let words = SearchWords(query)
         let p = prefs
         let tips = p.tooltips ? p.tipLength : 0
         var clips = [Row]()
         if scope == .main || scope == .history {
             var ordered = history
-            if history.contains(where: \.isPinned) {
+            if pinsFirst && history.contains(where: \.isPinned) {
                 let pins = history.filter(\.isPinned).sorted {
                     ($0.pinnedAt ?? .distantPast) > ($1.pinnedAt ?? .distantPast)
                 }
                 ordered = pins + history.filter { !$0.isPinned }
             }
+            let fullMatch = extended.isEmpty ? nil : tr("search.full.match")
+            var kinds = [Kind: [SearchWords.Word]]()
+            clips.reserveCapacity(ordered.count)
             for clip in ordered {
                 if Task.isCancelled { return [] }
-                guard clip.matches(words) else { continue }
+                let inTail = fullMatch != nil && extended.contains(clip.id)
+                guard inTail || clip.matches(words, kinds: &kinds) else { continue }
                 let label = p.titleLength < 160 ? (clip.shortTitle ?? clip.label) : clip.label
                 let text = clip.hidden ? nil : clip.title
                 clips.append(
                     Row(
                         pick: .history(clip.id), title: label.clipped(p.titleLength),
-                        secondary: (clip.objectCount ?? 0) > 1 ? clip.typeLabel : nil, content: text, clip: clip,
+                        secondary: inTail ? fullMatch : ((clip.objectCount ?? 0) > 1 ? clip.typeLabel : nil),
+                        content: text, clip: clip,
                         number: clips.count + (p.startZero ? 0 : 1), tipLength: tips, words: words))
             }
         }
         var snippets = [Row]()
         if scope != .history {
-            for folder in folders where folder.enabled {
-                if case .folder(let id) = scope, folder.id != id { continue }
-                let title = folder.displayName
+            let tree = FolderTree(folders)
+            var scopeIDs: Set<UUID>?
+            if case .folder(let id) = scope { scopeIDs = tree.descendants(of: id) }
+            for folder in tree.ordered where tree.active.contains(folder.id) {
+                if let scopeIDs, !scopeIDs.contains(folder.id) { continue }
+                let title = tree.paths[folder.id] ?? folder.displayName
                 let needs = words.outside(title)
                 for item in folder.snippets where item.enabled && !item.text.isEmpty {
                     if Task.isCancelled { return [] }
@@ -164,6 +172,8 @@ struct SearchSnapshot: Sendable {
                 }
             }
         }
+        if snippets.isEmpty { return clips }
+        if clips.isEmpty { return snippets }
         return p.snippetsFirst ? snippets + clips : clips + snippets
     }
 }
@@ -351,7 +361,9 @@ final class Menus: NSObject, NSMenuDelegate {
             }
         }
         if case .folder(let id) = scope {
-            if let folder = session.folders.first(where: { $0.id == id && $0.enabled }) {
+            if let folder = session.folders.first(where: { $0.id == id }),
+                FolderTree(session.folders).active.contains(id)
+            {
                 header(folder.displayName, in: menu)
                 for row in session.rows(scope) { addRow(row, to: menu) }
             }
@@ -433,7 +445,7 @@ final class Menus: NSObject, NSMenuDelegate {
         guard let sub = menu as? DeferredMenu, !sub.pending.isEmpty else { return }
         let rows = sub.pending
         sub.pending = []
-        if sub.items.first?.representedObject == nil { sub.removeAllItems() }
+        if sub.items.first?.title == "…", sub.items.first?.representedObject == nil { sub.removeItem(at: 0) }
         for row in rows { addRow(row, to: sub) }
     }
     private func addHistory(_ menu: NSMenu) {
@@ -464,21 +476,25 @@ final class Menus: NSObject, NSMenuDelegate {
         }
     }
     private func addSnippets(_ menu: NSMenu) {
-        var showed = false
-        for folder in session.folders where folder.enabled {
-            let rows = SearchSnapshot(history: [], folders: [folder], snippetIndex: [:], prefs: session.prefs)
+        let tree = FolderTree(session.folders)
+        func group(_ folder: Folder) -> NSMenuItem? {
+            guard tree.active.contains(folder.id) else { return nil }
+            let children = (tree.children[folder.id] ?? []).compactMap(group)
+            var leaf = folder
+            leaf.parentID = nil
+            let rows = SearchSnapshot(history: [], folders: [leaf], snippetIndex: [:], prefs: session.prefs)
                 .rows(.snippets)
-            guard !rows.isEmpty else { continue }
-            if !showed {
-                header(tr("snippets"), in: menu)
-                showed = true
-            }
+            guard !rows.isEmpty || !children.isEmpty else { return nil }
             let sub = deferRows(rows[...], title: folder.displayName)
-            let group = NSMenuItem(title: folder.displayName, action: nil, keyEquivalent: "")
-            if session.prefs.icons { group.show(symbol("folder", size: CGFloat(session.prefs.menuIconSize))) }
-            group.submenu = sub
-            menu.addItem(group)
+            for child in children { sub.addItem(child) }
+            let item = NSMenuItem(title: folder.displayName, action: nil, keyEquivalent: "")
+            if session.prefs.icons { item.show(symbol("folder", size: CGFloat(session.prefs.menuIconSize))) }
+            item.submenu = sub
+            return item
         }
+        let roots = (tree.children[nil] ?? []).compactMap(group)
+        if !roots.isEmpty { header(tr("snippets"), in: menu) }
+        for item in roots { menu.addItem(item) }
     }
     private func addRow(_ row: Row, to menu: NSMenu) {
         let p = session.prefs

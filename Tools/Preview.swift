@@ -1,5 +1,6 @@
 import AppKit
 import CryptoKit
+import SwiftUI
 
 @MainActor
 enum Preview {
@@ -147,6 +148,71 @@ enum Preview {
             frame.cacheDisplay(in: frame.bounds, to: image)
             guard let data = image.representation(using: .png, properties: [:]) else { throw Issue.write }
             try data.write(to: dir.appendingPathComponent(name + ".png"))
+        }
+        // A separate synthetic session keeps the standard panel references
+        // independent from the opt-in zoom, queue, and action sheets.
+        func actionPreviews() throws {
+            let client = try demo()
+            defer { try? client.finish() }
+            let picker = SearchPanel(client)
+            let json = #"{"status":"готово","values":[7,12.5,false],"data":{"name":"Clips","date":null}}"#
+            let link = "https://example.org/article?chapter=2&utm_source=news&chapter=3#intro"
+            let mark = try LocalQR.generate("Clips • Пример 1.1.1")
+            func preview(_ command: SmartAction, _ payload: Payload, _ name: String) throws {
+                let sheet = CopyPanel(.smart(command, 0))
+                defer { sheet.close() }
+                sheet.show(payload, prefs: client.prefs)
+                if case .image = command {
+                    try snapshot(sheet.window, name + "-settings")
+                    sheet.render(recipe: ImageRecipe())
+                }
+                let end = Date().addingTimeInterval(6)
+                while !sheet.ready && Date() < end { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+                guard sheet.ready else { throw Issue.read }
+                try snapshot(sheet.window, name)
+            }
+            let advanced = SettingsWindow(client)
+            client.prefs.destinations = [
+                "org.example.notes": PasteRule(name: "Notes", style: .plain),
+                "org.example.editor": PasteRule(name: "Editor", style: .original, enabled: false),
+            ]
+            func preferences(_ name: String) throws {
+                advanced.show(.general)
+                let view = SettingsView(session: client, pane: .general, expandedGeneral: true)
+                advanced.window.contentView = NSHostingView(rootView: view)
+                advanced.window.setContentSize(NSSize(width: 636, height: 828))
+                try snapshot(advanced.window, name)
+                advanced.window.orderOut(nil)
+            }
+            for theme in [Theme.light, Theme.dark] {
+                client.prefs.theme = theme
+                let prefix = theme.rawValue + "-"
+                try preferences(prefix + "advanced")
+                client.prefs.panelScale = 6
+                client.prefs.monoPreview = true
+                client.beginCollection()
+                picker.open(.history)
+                picker.setFilter(HistoryFilter(kind: .text, period: .today))
+                try snapshot(picker.window, prefix + "large", content: true)
+                picker.hide()
+                client.cancelQueue()
+                try preview(.json(.pretty), Payload(text: json), prefix + "syntax")
+                client.prefs.panelScale = 0
+                try preview(.cleanURL, Payload(text: link), prefix + "link")
+                try preview(.layout(.en, .uk), Payload(text: "Vbcnj vhbq"), prefix + "layout")
+                try preview(.color(.hsl), Payload(text: "#076DF2C0"), prefix + "color")
+                try preview(.qr(link: false), Payload(text: "Clips • Пример 1.1.1"), prefix + "qr")
+                try preview(.image, mark.payload, prefix + "image")
+            }
+            client.prefs.language = .de
+            advanced.refreshLanguage()
+            try preferences("advanced-de")
+            try preview(.image, mark.payload, "compact-de")
+        }
+        try actionPreviews()
+        if CommandLine.arguments.contains("--actions-only") {
+            try app.finish()
+            return
         }
         func key(
             _ code: UInt16, _ chars: String = "", modifiers: NSEvent.ModifierFlags = [], in picker: SearchPanel? = nil

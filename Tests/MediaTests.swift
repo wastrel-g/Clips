@@ -65,8 +65,20 @@ func checkMedia(_ directory: URL) throws {
     )
     try additional.finish()
     try checkDelayedScreenshot(directory, image)
+    try checkDeferredImages(image: image, file: location)
     let both = Media.images(Payload(body.items + body.items), prefs: p)
-    let extracted = try unwrap(both.recognizeAll())
+    var previews = [Data]()
+    let extracted = try unwrap(
+        both.recognizeAll(firstImage: { bitmap in
+            if let data = Media.preview(bitmap) { previews.append(data) }
+        }))
+    let fromOCR = try unwrap(previews.first.flatMap { NSBitmapImageRep(data: $0) })
+    try expect(
+        previews.count == 1 && fromOCR.pixelsWide == 192 && fromOCR.pixelsHigh == 48,
+        "only first shared OCR bitmap is resized for its preview")
+    var interrupted = false
+    let canceled = both.recognizeAll(isCurrent: { !interrupted }, firstImage: { _ in interrupted = true })
+    try expect(canceled == nil && interrupted, "revocation stops group before recognition")
     try expect(extracted.contains("1. ") && extracted.contains("2. "), "OCR preserves item numbers")
     var disabled = p
     disabled.ocr = false

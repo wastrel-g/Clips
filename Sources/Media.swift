@@ -37,11 +37,16 @@ enum Media {
                 .isRegularFileKey, .isSymbolicLinkKey, .volumeIsLocalKey, .fileSizeKey, .isUbiquitousItemKey,
             ]),
             values.isRegularFile == true, values.isSymbolicLink != true, values.volumeIsLocal == true,
-            values.isUbiquitousItem != true, let size = values.fileSize, size > 0, size <= limit,
-            let file = try? FileHandle(forReadingFrom: current)
+            values.isUbiquitousItem != true, let size = values.fileSize, size > 0, size <= limit
         else { return nil }
+        // Never follow a replacement symlink or block on a FIFO between stat and open.
+        let fd = open(current.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW)
+        guard fd >= 0 else { return nil }
+        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         defer { try? file.close() }
-        guard let data = try? file.read(upToCount: limit + 1), data.count == size, FileStamp(url.path) == before else {
+        guard FileStamp(descriptor: fd) == before, let data = try? file.read(upToCount: limit + 1),
+            data.count == size, FileStamp(descriptor: fd) == before, FileStamp(url.path) == before
+        else {
             return nil
         }
         return data
@@ -59,22 +64,32 @@ enum Media {
             }
             return Data(hash.finalize())
         }
-        func recognizeAll() -> String? {
+        // The first oriented bitmap also supplies the thumbnail. Release each
+        // group member before decoding the next and honor cancellation between them.
+        func recognizeAll(
+            isCurrent: () -> Bool = { true }, firstImage: (CGImage) -> Void = { _ in }
+        ) -> String? {
             guard !entries.isEmpty else { return nil }
             var parts = [String]()
             var complete = true
-            for item in entries {
-                guard let value = autoreleasepool(invoking: { Media.recognize(item.data) }) else {
+            for (position, item) in entries.enumerated() {
+                guard isCurrent() else { return nil }
+                let recognized: String? = autoreleasepool {
+                    guard let image = Media.scaled(item.data, pixels: 2600), isCurrent() else { return nil }
+                    if position == 0 { firstImage(image) }
+                    return isCurrent() ? Media.recognize(image) : nil
+                }
+                guard let value = recognized else {
                     complete = false
                     continue
                 }
                 guard !value.isEmpty else { continue }
                 let prefix = objectCount > 1 ? "\(item.index + 1). " : ""
-                parts.append(prefix + value.shortened(max(1, 10000 / entries.count - prefix.count - 2)))
+                parts.append(prefix + value)
             }
             // nil means retryable. An empty string records a successful scan with no text
             // for this image revision. The caller already invalidates it on media changes.
-            if parts.isEmpty && !complete { return nil }
+            if !complete { return nil }
             return parts.joined(separator: "\n")
         }
     }
@@ -106,6 +121,9 @@ enum Media {
     }
 
     static func scaled(_ data: Data, pixels: Int) -> CGImage? {
+        #if METRICS
+            Counts.tick(1)
+        #endif
         guard
             let source = CGImageSourceCreateWithData(
                 data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
@@ -123,25 +141,37 @@ enum Media {
         return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
     }
     static func preview(_ data: Data) -> Data? {
-        guard let image = scaled(data, pixels: 192) else { return nil }
+        scaled(data, pixels: 192).flatMap(preview)
+    }
+    static func preview(_ image: CGImage) -> Data? {
+        #if METRICS
+            Counts.tick(3)
+        #endif
         let buffer = NSMutableData()
         guard let dest = CGImageDestinationCreateWithData(buffer, UTType.jpeg.identifier as CFString, 1, nil) else {
             return nil
         }
-        CGImageDestinationAddImage(dest, image, [kCGImageDestinationLossyCompressionQuality: 0.80] as CFDictionary)
+        CGImageDestinationAddImage(
+            dest, image,
+            [kCGImageDestinationImageMaxPixelSize: 192, kCGImageDestinationLossyCompressionQuality: 0.80]
+                as CFDictionary)
         return CGImageDestinationFinalize(dest) ? buffer as Data : nil
     }
     static func recognize(_ data: Data) -> String? {
-        guard let image = scaled(data, pixels: 2600) else { return nil }
+        scaled(data, pixels: 2600).flatMap(recognize)
+    }
+    private static func recognize(_ image: CGImage) -> String? {
         let request = VNRecognizeTextRequest()
+        #if METRICS
+            Counts.tick(2)
+        #endif
         request.recognitionLevel = .accurate
         request.automaticallyDetectsLanguage = true
         request.usesLanguageCorrection = true
         do {
             try VNImageRequestHandler(cgImage: image).perform([request])
-            return String(
-                (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }.joined(separator: "\n").prefix(
-                    10000))
+            let text = (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }.joined(separator: "\n")
+            return text.utf8.count <= 2 * mebibyte ? text : nil
         } catch { return nil }
     }
 }
@@ -267,7 +297,9 @@ enum Swatch {
                 let percent = value.hasSuffix("%")
                 if percent && value == "none%" { return nil }
                 guard let n = number(percent ? String(value.dropLast()) : value) else { return nil }
-                return min(1, max(0, n / (percent ? 100 : scale)))
+                let ratio = n / (percent ? 100 : scale)
+                guard (0...1).contains(ratio) else { return nil }
+                return ratio
             }
             guard let alpha = scalar(alphaValue, 1) else { return nil }
             if rgb {

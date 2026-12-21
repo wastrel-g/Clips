@@ -38,7 +38,18 @@ enum SnippetXML {
         return parts[0]
     }
 
-    static func encodeParts(_ folders: [Folder]) throws -> [Data] {
+    static func encodeParts(_ source: [Folder], compatible: Bool = false) throws -> [Data] {
+        try FolderTree.validate(source)
+        let tree = FolderTree(source)
+        let folders =
+            compatible
+            ? tree.ordered.map { folder -> Folder in
+                var flat = folder
+                flat.name = tree.paths[folder.id] ?? folder.name
+                flat.parentID = nil
+                flat.enabled = tree.active.contains(folder.id)
+                return flat
+            } : source
         var parts = [Part]()
         var part = Part()
         let end = "</snippets></folder>\n"
@@ -49,7 +60,9 @@ enum SnippetXML {
             func attributes(_ chord: KeyChord?) -> String {
                 chord.map { " code=\"\($0.code)\" modifiers=\"\($0.flags)\"" } ?? ""
             }
-            let key = attributes(folder.shortcut)
+            func identity(_ id: UUID) -> String { compatible ? "" : " id=\"\(id.uuidString)\"" }
+            let parent = folder.parentID.map { " parent=\"\($0.uuidString)\"" } ?? ""
+            let key = attributes(folder.shortcut) + identity(folder.id) + parent
             let head = try
                 "<folder enabled=\"\(folder.enabled)\"\(key)><title>\(escaped(folder.name))</title><snippets>\n"
             guard head.utf8.count < budget else { throw Issue.tooLarge }
@@ -103,7 +116,8 @@ enum SnippetXML {
             return data
         }
         let decoded = try decodeParts(files)
-        guard decoded.count == folders.count,
+        let sameTree = zip(folders, decoded).allSatisfy { $0.id == $1.id && $0.parentID == $1.parentID }
+        guard decoded.count == folders.count, compatible || sameTree,
             zip(folders, decoded).allSatisfy({ $0.shortcut == $1.shortcut && $0.equivalent(to: $1) })
         else {
             throw Issue.xml(
@@ -112,7 +126,7 @@ enum SnippetXML {
         return files
     }
 
-    static func decode(_ data: Data) throws -> [Folder] { try parse(data).folders }
+    static func decode(_ data: Data) throws -> [Folder] { try decodeParts([data]) }
     private static func parse(_ data: Data) throws -> Reader {
         try Task.checkCancellation()
         guard data.count <= maxBytes else { throw Issue.tooLarge }
@@ -141,7 +155,10 @@ enum SnippetXML {
     static func decodeParts(_ data: [Data]) throws -> [Folder] {
         guard !data.isEmpty else { throw Issue.format }
         let parts = try data.map(parse).sorted { $0.position < $1.position }
-        if parts.count == 1, let first = parts.first, first.batch == nil { return first.folders }
+        if parts.count == 1, let first = parts.first, first.batch == nil {
+            try FolderTree.validate(first.folders)
+            return first.folders
+        }
         let problem = Issue.xml(
             tr("select.every.part.of.one.xml"))
         guard let batch = parts.first?.batch else { throw problem }
@@ -151,7 +168,9 @@ enum SnippetXML {
             guard part.batch == batch, part.total == parts.count, part.position == i + 1 else { throw problem }
             if part.continued {
                 guard let previous = result.last, let first = part.folders.first, previous.name == first.name,
-                    previous.enabled == first.enabled, previous.shortcut == first.shortcut
+                    previous.enabled == first.enabled, previous.shortcut == first.shortcut,
+                    previous.parentID == first.parentID,
+                    !part.hasIdentifiers || previous.id == first.id
                 else { throw problem }
                 result[result.count - 1].snippets += first.snippets
                 result += part.folders.dropFirst()
@@ -159,6 +178,7 @@ enum SnippetXML {
                 result += part.folders
             }
         }
+        try FolderTree.validate(result)
         return result
     }
 
@@ -209,6 +229,7 @@ enum SnippetXML {
         var failure: Error?
         var position = 1, total = 1
         var batch: UUID?
+        var hasIdentifiers = false
         var continued = false
         private var folder: Folder?
         private var snippet: Snippet?
@@ -230,6 +251,11 @@ enum SnippetXML {
             if Task.isCancelled {
                 parser.abortParsing()
                 return
+            }
+            func identifier(_ name: String) throws -> UUID? {
+                guard let raw = attrs[name] else { return nil }
+                guard let id = UUID(uuidString: raw) else { throw Issue.format }
+                return id
             }
             func shortcut() throws -> KeyChord? {
                 if attrs["code"] != nil || attrs["modifiers"] != nil {
@@ -270,6 +296,11 @@ enum SnippetXML {
                 case ("folders", "folder"):
                     guard folders.count < maxFolders else { throw Issue.tooLarge }
                     var f = Folder(name: "", enabled: try flag("enabled", true))
+                    if let id = try identifier("id") {
+                        f.id = id
+                        hasIdentifiers = true
+                    }
+                    f.parentID = try identifier("parent")
                     f.shortcut = try shortcut()
                     folder = f
                 case ("folder", "snippets"): break
@@ -350,30 +381,40 @@ struct FolderMerge: Sendable {
     private(set) var omitted = [String]()
     init(existing: [Folder], incoming: [Folder], shortcuts: [String: KeyChord], keepDuplicates: Bool = false) {
         folders = existing
-        var assigned = Set(shortcuts.values).union(existing.filter(\.enabled).compactMap(\.shortcut))
-        for folder in existing where folder.enabled {
+        let enabled = FolderTree(existing).active
+        let tree = FolderTree(incoming)
+        var assigned = Set(shortcuts.values).union(existing.filter { enabled.contains($0.id) }.compactMap(\.shortcut))
+        for folder in existing where enabled.contains(folder.id) {
             assigned.formUnion(folder.snippets.filter(\.enabled).compactMap(\.shortcut))
         }
         var previous = Set<UUID>()
-        for var folder in incoming {
+        var occupied = Set(existing.map(\.id) + existing.flatMap { $0.snippets.map(\.id) })
+        var remap = [UUID: UUID]()
+        for var folder in tree.ordered {
+            let original = folder.id
+            let active = tree.active.contains(original)
+            if let parent = folder.parentID { folder.parentID = remap[parent] ?? parent }
             if let same = existing.first(where: {
-                !previous.contains($0.id) && $0.equivalent(to: folder)
+                !previous.contains($0.id) && $0.parentID == folder.parentID && $0.equivalent(to: folder)
                     && ($0.shortcut == folder.shortcut
                         || ($0.shortcut == nil && folder.shortcut.map { assigned.contains($0) } == true))
             }) {
                 previous.insert(same.id)
                 duplicates += 1
-                if !keepDuplicates { continue }
-            } else if existing.contains(where: { $0.name == folder.name }) {
+                if !keepDuplicates {
+                    remap[original] = same.id
+                    continue
+                }
+            } else if existing.contains(where: { $0.parentID == folder.parentID && $0.name == folder.name }) {
                 conflicts += 1
             } else {
                 added += 1
             }
-            if folder.enabled, let shortcut = folder.shortcut, !assigned.insert(shortcut).inserted {
+            if active, let shortcut = folder.shortcut, !assigned.insert(shortcut).inserted {
                 omitted.append(folder.displayName + "  " + shortcut.label)
                 folder.shortcut = nil
             }
-            if folder.enabled {
+            if active {
                 for i in folder.snippets.indices where folder.snippets[i].enabled {
                     if let key = folder.snippets[i].shortcut, !assigned.insert(key).inserted {
                         omitted.append(folder.snippets[i].name + "  " + key.label)
@@ -381,14 +422,20 @@ struct FolderMerge: Sendable {
                     }
                 }
             }
-            if existing.contains(where: { $0.id == folder.id }) {
+            if !occupied.insert(original).inserted {
                 folder.id = UUID()
-                for j in folder.snippets.indices { folder.snippets[j].id = UUID() }
+                occupied.insert(folder.id)
+            }
+            remap[original] = folder.id
+            for j in folder.snippets.indices where !occupied.insert(folder.snippets[j].id).inserted {
+                folder.snippets[j].id = UUID()
+                occupied.insert(folder.snippets[j].id)
             }
             folders.append(folder)
         }
     }
     func validate() throws {
+        try FolderTree.validate(folders)
         let encoder = PropertyListEncoder()
         encoder.outputFormat = .binary
         let size = try encoder.encode(folders).count + 28

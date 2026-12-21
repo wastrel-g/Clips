@@ -1,6 +1,6 @@
 # Using Clips on macOS
 
-[Download Clips](https://github.com/wastrel-g/Clips/releases/latest/download/Clips-Installer.zip) &nbsp; [Back to the README](../README.md) &nbsp; [Руководство на русском](guide.md)
+[Download Clips](https://github.com/wastrel-g/Clips/releases/download/v1.1.1/Clips-Installer.zip) &nbsp; [Back to the README](../README.md) &nbsp; [Руководство на русском](guide.md)
 
 ## First launch
 
@@ -10,7 +10,7 @@ Unzip the download, open **Clips Installer** and drag Clips onto the blue folder
   <img src="installer.png" width="496" alt="The Clips installer. Drag the app on the left onto the folder on the right.">
 </p>
 
-To install with Finder, open [Clips.dmg](https://github.com/wastrel-g/Clips/releases/latest/download/Clips.dmg), drag Clips to Applications and eject the disk image. You can also unzip [Clips.zip](https://github.com/wastrel-g/Clips/releases/latest/download/Clips.zip) directly into Applications.
+To install with Finder, open [Clips.dmg](https://github.com/wastrel-g/Clips/releases/download/v1.1.1/Clips.dmg), drag Clips to Applications and eject the disk image. You can also unzip [Clips.zip](https://github.com/wastrel-g/Clips/releases/download/v1.1.1/Clips.zip) directly into Applications.
 
 Open Clips from Applications and copy a few sample lines. Clips starts recording with the next copy. If macOS denies clipboard reading, recording pauses. In **General**, open **Clipboard access settings** and allow Clips under **Paste from Other Apps**. Selecting an item replaces the contents of the clipboard.
 
@@ -26,13 +26,17 @@ In an app without permission, select a result in Clips and press <kbd>⌘V</kbd>
 
 ## Updating Clips
 
+**Install 1.1.1 manually** using the DMG instructions below. The installer leaves existing copies untouched. In-app checks follow the separate signed update channel.
+
+If you might need to go back, save a copy of the closed [library folder](#local-storage) and keep its original Keychain key before launching the new app. Clips moves existing snippets to a new storage format after confirming startup. An empty library switches when you save snippets. Older versions can’t open the migrated database. If migration fails, the original data remains available. Check free space and Keychain access before retrying.
+
 **In Clips 1.0.2 or later**, open **About** and click **Check for Updates**. Choose **Download Update** in 1.0.2 or **Install and Restart** in newer versions. Clips downloads and verifies the archive, installs it and reopens About with the new version and build number. If you have the latest release, Clips says **You’re up to date**.
 
 **Install updates automatically** checks immediately and then daily while Clips runs. A background update waits for the current paste, import, edit or search to finish. Choose **Later** to defer a staged update. Restarting through the updater keeps your history even when **Clear on quit** is enabled.
 
 Starting with updates initiated by 1.0.3, the previous copy stays available until the new process opens the library and confirms that it is ready. If startup fails or times out, Clips attempts to restore the previous version.
 
-**Manual replacement, including 1.0.1**. To keep your history, first turn off **Clear on quit** in **History**. Then choose **Quit Clips** in the menu bar. Open the latest [Clips.dmg](https://github.com/wastrel-g/Clips/releases/latest/download/Clips.dmg), drag Clips to the same Applications folder and choose **Replace**. Eject the disk image and reopen Clips. If you chose **Install for Me**, use the Applications folder in your home directory.
+**Manual replacement, including 1.0.1**. To keep your history, first turn off **Clear on quit** in **History**. Then choose **Quit Clips** in the menu bar. Open the latest [Clips.dmg](https://github.com/wastrel-g/Clips/releases/download/v1.1.1/Clips.dmg), drag Clips to the same Applications folder and choose **Replace**. Eject the disk image and reopen Clips. If you chose **Install for Me**, use the Applications folder in your home directory.
 
 Clips requests a signed release file from GitHub and checks the archive against it before unpacking. The request sends no clipboard entries, snippets or account credentials. Automatic updates are off by default.
 
@@ -55,6 +59,10 @@ Change global shortcuts in **Shortcuts**. Clips identifies inactive shortcuts. F
 | ↑ or ↓ | Move through results |
 | Return | Choose the selected item |
 | ⌘Return | Use plain text with the default settings |
+| ⇧F10 | Open the selected item’s context menu |
+| ⌘F | Open filters and saved searches |
+| ⌘+ and ⌘− | Adjust the text size and row height |
+| ⌘0 | Reset the text size |
 | ⌘C | Copy the selected item when no search text is selected |
 | ⌘⌫ | Delete one history item when the search field is empty |
 | ⌘Z | Undo a recent deletion with an empty search field |
@@ -66,15 +74,40 @@ Right-click a result to see its actions. Named links offer separate commands for
 
 **Paste and delete** keeps the entry until you confirm deletion for an external app. Check the paste first, then choose **Delete pasted item** in the Clips menu or the search panel’s actions menu. An accepted text replacement in the Clips editor can be verified directly. For ten seconds after deletion you can restore an ordinary item that fits within 16 MiB and the current history limits. Confidential or larger entries require confirmation before permanent deletion.
 
+### Cycling through copies and choosing a paste format
+
+Assign **Cycle Through Copies** in **Shortcuts**. Hold the modifiers and press the key once for the latest copy. Press again to move back through recent items. Release to use the selection once, or press Esc to cancel. Start again if you change apps or copy something else. This shortcut is unassigned by default.
+
+In **General**, expand **Advanced**, find **Paste Rules by App** and choose **Add Destination App**. For each destination, keep the default, use plain text, preserve the original format or just copy for manual paste. Rules use the app’s bundle identifier and apply to the queue too. An explicit command takes priority. Rules cannot enable automatic paste, grant permissions or bypass recording exclusions.
+
 ## Search and copy actions
 
 In Clips 1.1, press **⌘F** in search or history to open **History filters**. Combine the source app (including unknown sources), format, date and pinned status. The last seven days include today. A custom range includes both dates in local time. Click the active conditions to reset a single filter or choose **Reset all**. Items hidden by a filter keep their selection order.
 
 If the original query has no matches, Clips checks the same keys on English, Russian and Ukrainian layouts. For example, `руддщ` can find `hello`. The entered query stays intact. Suggestions pause during marked text input.
 
+Results from the start of each item appear first. Clips searches the rest of long text and recognition results in the background. Typing a new query cancels the previous one. If an older entry kept only part of its recognized text, enable recognition and choose **Recognize Text Again** on the original image, if available.
+
+Right-click an entry to add tags or collections. Use **⌘F** to filter by either. Choose **Save Search and Filters** to reuse a query with its conditions. Saved searches run against your current history. You can rename or remove them without deleting any entries. Other queries aren’t saved automatically.
+
+In **Menu**, expand **Advanced** to set the font size, use a monospaced preview or toggle syntax highlighting and **Quick Cleanup**. Highlighting works locally on small samples of JSON, HTML, Python, Swift and JavaScript. Clips never runs the code or loads external resources. Preview colors don’t affect what you paste.
+
 Choose **Edit before pasting** from a text item's context menu. The editable copy uses plain text. Return inserts a line break, ⌘Z undoes an edit and Esc cancels. Choose **Copy** or **Paste** (⌘Return). The original item and pin stay intact.
 
 Right-click an image and choose **Read QR code**. Select the image within a group if needed. Recognition runs locally on demand. Pick a code from the list if there are several, then use **Copy** or ⌘Return. Clips never opens a decoded link automatically. If the clipboard changes while the window is open, start the action again.
+
+### Item Actions
+
+Right-click a result or press **⇧F10** and choose **Item Actions**. Pick a specific object in a group. The available commands depend on its format and may take a moment to appear. Review the output before copying, pasting or saving. Esc returns to your selection.
+
+* Remove known advertising parameters from an HTTP or HTTPS link. Clips skips cleanup for ambiguous URLs and links that appear signed or protected. Opening the address requires a separate command.
+* Make a QR code from a link or text up to 1,200 UTF-8 bytes. Copy the image or save a PNG. Shorter text produces a less dense code.
+* Resize the first frame of an image, up to 8,192 pixels on the long side and 12 megapixels in total, without enlarging it. Choose PNG, WebP or JPEG. JPEG has adjustable quality and replaces transparency with white. If the result exceeds the copy limit, you can still save it as a file.
+* Validate, format or compact JSON while preserving key order, repeated keys and number spelling. Check a color sample and convert between HEX, RGB and HSL.
+* Change case, remove extra spaces, join broken lines or correct a keyboard layout between English, Russian and Ukrainian. When Mac and PC key positions produce different results, choose the keyboard in the preview. Some Ukrainian characters also have a Windows variant. This leaves your system input source unchanged. **Quick Cleanup** can clean up phone numbers, amounts, invisible characters and quotation marks, quote a CSV field or escape text for HTML. Check the result before using it, especially in a spreadsheet.
+* Reveal a local file in Finder. Renaming changes the actual file in the same folder and updates history references. Check both names before confirming. Clips won’t overwrite an existing file.
+
+Drag a text item, link, image or existing file from the panel to another app. To drag several, mark them with **⌘L** and start from a marked row. Clips offers a copy on the dragging pasteboard. Your files stay in place and the system clipboard stays unchanged. Press Esc to cancel. Accepted formats depend on the receiving app.
 
 ## Working with several items
 
@@ -146,11 +179,26 @@ Choose **Edit snippets** from the menu bar and create a snippet. Clips creates t
 
 Select a snippet and click the keyboard icon below the text to assign, change or remove its shortcut. Disabling a snippet or its folder releases the shortcut. Duplicates start without a shortcut. Review imported substitutions and shortcuts before enabling them. Conflicting shortcuts are skipped.
 
+Choose **New Subfolder** from a folder’s context menu. Move folders between levels in the same menu. Before deleting a branch, review the affected items and choose whether to transfer its contents. Disabling a parent hides its branch and releases its shortcuts. Standard XML keeps the hierarchy. **Export Flat XML for Clipy** includes the path in each folder’s name.
+
 Preview uses sample text. The editor flags incomplete and unknown expressions. Search in the editor covers the selected folder. Disabling a snippet or folder hides it from menus and search, and keeps it available in the editor.
 
 **Add selected snippets to history** includes ordinary snippets selected for copying or pasting. Text from the clipboard or history is inserted literally. A result that uses these sources is excluded from automatic recording.
 
+## Transfer to Another Mac
+
+1. In **General**, expand **Advanced**. Under **Transfer to Another Mac**, choose **Export Archive**. Save the file with the `.clips` extension.
+2. Select sections and set a unique password of at least ten characters. Store it separately. A forgotten password cannot be recovered. Appearance, snippets, tags, collections and saved filters are selected by default. Select history or pins separately to include their contents.
+3. On the other Mac, choose **Import Archive**, select the file and enter the password. Review counts, duplicates, conflicts and unmatched references. Choose sections to import. Allow shortcuts and substitutions only for archives you trust.
+4. **Merge** adds missing data and keeps customized local settings. **Replace Selected** asks for confirmation. Save your own archive before replacing data. If the imported history won’t fit, raise the limits or select fewer sections. A wrong password or damaged archive leaves the library unchanged.
+
+Clips encrypts and authenticates the archive. Files are limited to 192 MiB. Tags and collections without their entries attach to matching local copies. File references contain paths. Move the actual files separately. The archive excludes temporary and confidential history, the Keychain key, system permissions, app rules and privacy settings. Review your selection carefully. Ordinary copies and saved queries can contain personal data.
+
+Plain XML is still available for snippets. An encrypted recovery copy of a damaged library requires its original Keychain key.
+
 ## Privacy and other devices
+
+In **Privacy**, confirm **Keep History in Memory Only** to hide your encrypted disk history. New entries, pins, tags, collections and saved searches disappear when you quit, update or turn off this mode. If the mode stays on, your next session starts empty. Turn it off to return to disk history with its own limits and cleanup settings. Snippets still save to disk. Only appearance and snippets can be transferred in this mode. Clips doesn’t clear the system clipboard, control macOS virtual memory or remove files you save yourself.
 
 The encrypted library is local. Apple’s [Universal Clipboard](https://support.apple.com/102430) can share the current clipboard between nearby devices. **Skip Universal Clipboard** filters incoming copies that carry the remote marker. **Keep copies from Clips on this Mac** applies to outgoing copies made by Clips. It uses [currentHostOnly](https://developer.apple.com/documentation/appkit/nspasteboard/contentsoptions/currenthostonly). Clips always requests this for items marked confidential. Other apps control their own copies.
 
@@ -160,9 +208,9 @@ Screenshot recording is optional. Spotlight may report a file after you switch a
 
 Clips encrypts history and snippets with AES-GCM before writing them to `~/Library/Application Support/dev.wstrl.Clips/library.sqlite`. Restoring this database requires the original Keychain key. XML exports are separate from the encrypted database.
 
-The default limits are 30 items, 16 MiB per copy and 128 MiB of history. The copy limit adds up the bytes of all accepted representations. History size includes encrypted payloads and an estimate for metadata and thumbnails. A group is skipped if an entire object is unavailable or filtered out. Search indexes up to 10,000 characters per text item and per recognition result. Clips stores references to files, so moving a file may affect later pastes.
+The default limits are 30 items, 16 MiB per copy and 128 MiB of history. The copy limit adds up the bytes of all accepted representations. History size includes encrypted payloads and an estimate for metadata and thumbnails. A group is skipped if an entire object is unavailable or filtered out. Search checks the first 10,000 characters of text and recognition results immediately and loads the rest on demand. Clips stores references to files, so moving a file may affect later pastes.
 
-Clips checks for clipboard changes every 75 ms and may only capture the last of several rapid copies. Some apps omit source or privacy markers. Pause recording before copying secrets. Clearing history leaves snippets and the current clipboard intact.
+Clips checks for clipboard changes every 75 ms, or every 25 ms while collecting into the queue. Actual timing depends on system load. Only the last of several rapid changes may be available. Polling stops during a pause, sleep or screen lock. Some apps omit source or privacy markers. Pause recording before copying secrets. Clearing history leaves snippets and the current clipboard intact.
 
 If a write fails, retry while the original copy is still current. History settings show any pending cleanup. If Clips detects a damaged entry, it can open the library read-only. Choose **Save encrypted copy** in **Recovery** and keep the original Keychain key. When preferences cannot be decoded, Clips sets them aside. Resetting preferences leaves recording paused so you can review storage and privacy settings before resuming.
 
@@ -175,9 +223,10 @@ Use Command Line Tools with the macOS 27.3 SDK or later to build Clips. Building
 | `make check` | Type-check the Swift sources |
 | `make test` | Run tests with a separate clipboard and temporary data |
 | `make test-release` | Repeat the suite with production compiler optimizations |
-| `make measure` | Measure large searches, rapid typing and XML work |
-| `make update-check` | Exercise v1.0.2 from the Git tag, the current updater and recovery after failed launches |
-| `make rollback-check` | Read a new sample library and preferences with v1.0.4 |
+| `make measure` | Measure startup, opening the panel and libraries, search, typing, saves, paste, XML and images. TSV files go in `build/measure` |
+| `make measure-long` | Run capture trials and a 30-minute alternating idle and active test. Avoid concurrent builds |
+| `make update-check` | Exercise updates from the v1.0.2 and v1.1.0 tags, restart and recovery after failed launches |
+| `make rollback-check` | Read a sample library before migration and preferences with v1.0.4 |
 | `make ventura-check` | Probe Intel macOS 13 compilation and linking in a temporary directory |
 | `make verify` | Build Clips and check both architectures and the code signature |
 | `make preview` | Run interface checks with sample data and save screenshots |
@@ -185,7 +234,7 @@ Use Command Line Tools with the macOS 27.3 SDK or later to build Clips. Building
 | `make installer-check` | Test installation in a temporary directory |
 | `make package` | Build and verify the app archive, installer and DMG |
 
-Use `make preflight` in a logged-in macOS session for the complete release checks, including strict Swift concurrency and comparison against the screenshots in this repository. Clone the repository with tags to run the historical update test.
+Use `make preflight` in a logged-in macOS session for the standard release checks, including strict Swift concurrency and comparison against the screenshots in this repository. Clone the repository with tags for the historical tests. Run `make measure-long` separately. See [measurement details](releases.md) for parameters and output.
 
 Maintainers can follow the [release signing instructions](releases.md).
 

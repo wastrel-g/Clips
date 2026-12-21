@@ -36,7 +36,33 @@ plutil -remove ClipsUpdatePublicKey "$info"
 for language in en ru de it ja uk pt-BR zh-Hans; do
     mkdir -p "$content/Resources/$language.lproj"
     plutil -lint -- "Resources/$language.lproj/Installer.strings"
-    cp "Resources/$language.lproj/Localizable.strings" "$content/Resources/$language.lproj/"
+    # The full catalogs are already in Clips.zip. Include only installer keys and
+    # the shared language/plural strings. Fail the build on dynamic or missing keys.
+    catalog="$content/Resources/$language.lproj/Localizable.strings"
+    LC_ALL=C awk '
+        FILENAME ~ /\.swift$/ {
+            while (match($0, /(^|[^[:alnum:]_])tr[[:space:]]*\(/)) {
+                $0 = substr($0, RSTART + RLENGTH)
+                if (!match($0, /^"[-a-zA-Z0-9._]+"[),]/)) {
+                    print FILENAME ":" FNR ": expected a literal installer key" > "/dev/stderr"
+                    exit 1
+                }
+                required[substr($0, 1, RLENGTH - 1)] = 1
+            }
+            next
+        }
+        $1 in required || /^"(language\.system|bytes\.(one|few|many|other))"/ {
+            print
+            delete required[$1]
+        }
+        END {
+            for (key in required) {
+                print FILENAME ": missing " key > "/dev/stderr"
+                exit 1
+            }
+        }
+    ' "${sourceFiles[@]:1}" "Resources/$language.lproj/Localizable.strings" > "$catalog"
+    plutil -lint -- "$catalog"
     cp "Resources/$language.lproj/Installer.strings" "$content/Resources/$language.lproj/InfoPlist.strings"
 done
 plutil -insert ClipsArchiveSHA256 -string "$(shasum -a 256 build/Clips.zip | cut -d' ' -f1)" "$info"
@@ -53,6 +79,7 @@ if [[ "$mode" == release ]]; then
 else
     compile -o "$content/MacOS/ClipsInstaller"
 fi
+xcrun strip -S -x "$content/MacOS/ClipsInstaller"
 timestamp=--timestamp=none
 if [[ "${SIGN_IDENTITY:--}" != - ]]; then timestamp=--timestamp; fi
 codesign --options runtime --force "$timestamp" --sign "${SIGN_IDENTITY:--}" "$bundle"

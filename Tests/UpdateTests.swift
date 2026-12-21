@@ -18,6 +18,16 @@ func checkReleaseUpdates(_ directory: URL) throws {
         try AppRelease.latest(from: data, key: publicKey, identifier: id, currentVersion: "1.0.9", currentBuild: 10)
     }
     try expect(try read(feed) == item, "numeric patch comparison")
+    let previous = try release("1.1.0", build: 6).signed(by: signer)
+    try expect(
+        try AppRelease.latest(
+            from: previous, key: publicKey, identifier: bundleID, currentVersion: "1.1.1", currentBuild: 7) == nil,
+        "signed earlier channel is never offered to a newer manual installation")
+    try mustFail("verify the signature even when no upgrade could be offered") {
+        _ = try AppRelease.latest(
+            from: previous, key: Curve25519.Signing.PrivateKey().publicKey.rawRepresentation,
+            identifier: bundleID, currentVersion: "1.1.1", currentBuild: 7)
+    }
     try expect(try read(release("1.0.9", build: 10).signed(by: signer)) == nil, "exact installed version")
     try expect(
         item.archive.absoluteString == "https://github.com/wastrel-g/Clips/releases/download/v1.0.10/Clips.zip",

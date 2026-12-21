@@ -20,6 +20,7 @@ final class AppController: NSObject, NSApplicationDelegate {
     private var search: SearchPanel?
     private var quitting = false
     private var restarting = false
+    private var awaitingHandover = false
     private let relaunch = UpdateRelaunch(arguments: CommandLine.arguments)
     private var menuLanguage: Language = .automatic
     private var notice: ActionNotice?
@@ -94,7 +95,8 @@ final class AppController: NSObject, NSApplicationDelegate {
             #if UPDATE_CHECK
                 let session = try UpdateChecks.session()
             #else
-                let library = try Library(Vault.local())
+                let library = try Library(
+                    Vault.local(), memoryOnly: UserDefaults.standard.bool(forKey: Session.volatileMode))
                 let session = try Session(
                     library: library, board: .general, defaults: .standard, startingUpdate: relaunch?.supervised == true
                 )
@@ -157,25 +159,26 @@ final class AppController: NSObject, NSApplicationDelegate {
                     self.editor?.window.orderOut(nil)
                 }
             }
-            if let relaunch {
-                session.updater.didRelaunch()
-                if !relaunch.background { showSettings(.about) }
-            }
             #if UPDATE_CHECK
                 try UpdateChecks.beforeAcknowledgement()
-            #else
-                session.start()
             #endif
+            awaitingHandover = relaunch?.supervised == true
             try relaunch?.acknowledge()
-            if relaunch?.supervised == true { session.updateReady() }
-            #if UPDATE_CHECK
-                UpdateChecks.start(session, relaunched: relaunch, aboutWindow: settings?.window)
-            #else
-                if session.readOnly || !UserDefaults.standard.bool(forKey: "introduced") {
-                    UserDefaults.standard.set(true, forKey: "introduced")
-                    showSettings(.general)
+            if let relaunch, relaunch.supervised {
+                Task { [self] in
+                    do {
+                        try await relaunch.waitForHandover()
+                        awaitingHandover = false
+                        session.updateReady()
+                        start(session)
+                    } catch {
+                        quitting = true
+                        NSApp.terminate(nil)
+                    }
                 }
-            #endif
+            } else {
+                start(session)
+            }
         } catch {
             if relaunch?.supervised == true {
                 quitting = true
@@ -195,6 +198,22 @@ final class AppController: NSObject, NSApplicationDelegate {
                 NSApp.terminate(nil)
             }
         }
+    }
+
+    private func start(_ session: Session) {
+        if let relaunch {
+            session.updater.didRelaunch()
+            if !relaunch.background { showSettings(.about) }
+        }
+        #if UPDATE_CHECK
+            UpdateChecks.start(session, relaunched: relaunch, aboutWindow: settings?.window)
+        #else
+            session.start()
+            if session.readOnly || !UserDefaults.standard.bool(forKey: "introduced") {
+                UserDefaults.standard.set(true, forKey: "introduced")
+                showSettings(.general)
+            }
+        #endif
     }
 
     private func install(_ staged: StagedUpdate, background: Bool) async throws {
@@ -269,6 +288,7 @@ final class AppController: NSObject, NSApplicationDelegate {
     }
     private func show(_ scope: Scope, key: String) {
         guard let session, !session.protectedSession else { return }
+        session.copyPanel?.abort()
         notice?.update(nil)
         batchFeedback?.update(nil)
         session.updatePermissions()
@@ -283,7 +303,14 @@ final class AppController: NSObject, NSApplicationDelegate {
         }
     }
     private func handle(_ action: String) {
-        guard let session, !session.protectedSession, !restarting else { return }
+        guard let session, !session.protectedSession, !restarting, !awaitingHandover else { return }
+        if action == "cycle" {
+            guard menus?.isTracking != true, NSApp.modalWindow == nil, let chord = session.prefs.shortcuts[action]
+            else { return }
+            if search == nil { search = SearchPanel(session) }
+            search?.cyclePress(chord)
+            return
+        }
         if action == "nextPaste" && session.pasteQueue == nil { return }
         if !["main", "search", "history", "snippets"].contains(action) && !action.hasPrefix("folder.") {
             search?.hide()
@@ -353,7 +380,9 @@ final class AppController: NSObject, NSApplicationDelegate {
                 editor?.show()
                 return
             }
-            if let folder = session.folders.first(where: { $0.hotKeyID == action && $0.enabled }) {
+            if let folder = session.folders.first(where: { $0.hotKeyID == action }),
+                FolderTree(session.folders).active.contains(folder.id)
+            {
                 show(.folder(folder.id), key: action)
             }
         }
@@ -398,7 +427,7 @@ final class AppController: NSObject, NSApplicationDelegate {
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard !quitting else { return .terminateNow }
+        guard !quitting, !awaitingHandover else { return .terminateNow }
         if restarting { return .terminateCancel }
         if session?.transferring == true || session?.xmlBusy == true {
             showSettings(.general)

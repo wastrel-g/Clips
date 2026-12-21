@@ -30,6 +30,8 @@ $(BUILD)/Clips-%: $(SOURCES) Makefile | $(BUILD)
 
 $(BUILD)/Clips: $(BUILD)/Clips-arm64 $(BUILD)/Clips-x86_64
 	xcrun lipo -create $^ -output $@
+	# Keep the per-architecture binaries for diagnostics. Ship no local debug symbols.
+	xcrun strip -S -x $@
 
 $(BUILD)/Clips.icns: Tools/Icon.swift Makefile | $(BUILD)
 	$(SWIFT) $(FLAGS) Tools/Icon.swift -o $(BUILD)/icon
@@ -61,17 +63,24 @@ $(BUILD)/Resources/.ready: $(STRINGS) Makefile | $(BUILD)
 	for file in $(STRINGS); do mkdir -p "$(BUILD)/$$(dirname "$$file")"; cp "$$file" "$(BUILD)/$$file"; done
 	touch $@
 
-$(BUILD)/tests: $(LIB) $(wildcard Tests/*.swift) Makefile $(BUILD)/Resources/.ready | $(BUILD)
-	$(SWIFT) $(FLAGS) $(LIB) Tests/*.swift -o $@
+$(BUILD)/tests: $(LIB) $(wildcard Tests/*.swift) Tools/Samples.swift Makefile $(BUILD)/Resources/.ready | $(BUILD)
+	$(SWIFT) $(FLAGS) -D CLIPS_TESTS $(LIB) Tests/*.swift Tools/Samples.swift -o $@
 
 test: $(BUILD)/tests
-	$(BUILD)/tests
+	$(BUILD)/tests --sources "$(CURDIR)/Sources"
 
-$(BUILD)/release-tests: $(LIB) $(wildcard Tests/*.swift) Makefile $(BUILD)/Resources/.ready | $(BUILD)
-	$(SWIFT) $(RELEASE_FLAGS) -target $(ARCH)-apple-macosx$(MIN_$(ARCH)) $(LIB) Tests/*.swift -o $@
+$(BUILD)/release-tests: $(LIB) $(wildcard Tests/*.swift) Tools/Samples.swift Makefile $(BUILD)/Resources/.ready | $(BUILD)
+	$(SWIFT) $(RELEASE_FLAGS) -target $(ARCH)-apple-macosx$(MIN_$(ARCH)) -D CLIPS_TESTS $(LIB) Tests/*.swift Tools/Samples.swift -o $@
 
-measure: $(BUILD)/release-tests
-	$(BUILD)/release-tests --measure
+$(BUILD)/measure-bin: $(LIB) Tools/Measure.swift Tools/Samples.swift Makefile $(BUILD)/Resources/.ready | $(BUILD)
+	$(SWIFT) $(RELEASE_FLAGS) -target $(ARCH)-apple-macosx$(MIN_$(ARCH)) -D METRICS $(LIB) Tools/Measure.swift Tools/Samples.swift -o $@
+
+measure: $(BUILD)/release-tests $(BUILD)/measure-bin
+	Tools/Measure.sh quick
+
+.PHONY: measure-long
+measure-long: $(BUILD)/measure-bin
+	Tools/Measure.sh long
 
 test-release: $(BUILD)/release-tests
 	$(BUILD)/release-tests
@@ -85,6 +94,11 @@ $(BUILD)/update-legacy: Tools/UpdateChecks.swift Makefile | $(BUILD)
 	git archive v1.0.2 Sources | tar -xf - -C $(BUILD)/legacy
 	$(SWIFT) $(FLAGS) -D UPDATE_CHECK -D ORIGINAL_FIXTURE $(BUILD)/legacy/Sources/*.swift Tools/UpdateChecks.swift -o $@
 
+$(BUILD)/update-110: Tools/UpdateChecks.swift Makefile | $(BUILD)
+	mkdir -p $(BUILD)/from-110
+	git archive v1.1.0 Sources | tar -xf - -C $(BUILD)/from-110
+	$(SWIFT) $(FLAGS) -D UPDATE_CHECK -D PREVIOUS_110 $(BUILD)/from-110/Sources/*.swift Tools/UpdateChecks.swift -o $@
+
 $(BUILD)/update-old: $(SOURCES) Tools/UpdateChecks.swift Makefile | $(BUILD)
 	$(SWIFT) $(FLAGS) -D UPDATE_CHECK $(SOURCES) Tools/UpdateChecks.swift -o $@
 
@@ -94,7 +108,7 @@ $(BUILD)/update-new: $(SOURCES) Tools/UpdateChecks.swift Makefile | $(BUILD)
 $(BUILD)/update-fixture: Sources/Release.swift Sources/UpdateInstallation.swift Tools/UpdateFixture.swift Makefile | $(BUILD)
 	$(SWIFT) $(FLAGS) Sources/Release.swift Sources/UpdateInstallation.swift Tools/UpdateFixture.swift -o $@
 
-update-check: $(BUILD)/update-legacy $(BUILD)/update-old $(BUILD)/update-new $(BUILD)/update-fixture $(BUILD)/Clips.icns
+update-check: $(BUILD)/update-legacy $(BUILD)/update-110 $(BUILD)/update-old $(BUILD)/update-new $(BUILD)/update-fixture $(BUILD)/Clips.icns
 	Tools/UpdateCheck.sh
 
 $(BUILD)/sign-update: Sources/Release.swift Tools/SignUpdate.swift | $(BUILD)
@@ -115,7 +129,8 @@ verify-checksums: $(BUILD)/verify-feed
 preflight:
 	$(MAKE) lint check strict test test-release
 	Tools/ChecksumChecks.sh
-	$(MAKE) update-check
+	$(MAKE) measure
+	$(MAKE) rollback-check update-check
 	$(MAKE) render-check
 
 update-feed: preflight $(BUILD)/sign-update

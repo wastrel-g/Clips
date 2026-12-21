@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 import os
 
@@ -6,6 +7,7 @@ let mebibyte = 1_048_576
 
 enum Issue: LocalizedError {
     case importFile, importOpen, conflict, unavailableFile
+    case archiveFormat, fileWrite, fileChanged, processing
     case incomplete(Int, Int)
     case size(Int, Int)
     case busy, recovery, pinnedLimit, queueTarget
@@ -23,6 +25,10 @@ enum Issue: LocalizedError {
         case .recovery: return tr("this.library.is.read.only")
         case .xml(let reason): return reason
         case .unavailableFile: return tr("the.original.file.is.unavailable")
+        case .archiveFormat: return tr("archive.format")
+        case .fileWrite: return tr("file.write")
+        case .fileChanged: return tr("file.changed")
+        case .processing: return tr("action.failed")
         case .incomplete(let count, let total):
             return tr("group.skipped.only.of.items.available", count, total)
         case .size(let required, let available):
@@ -132,7 +138,7 @@ struct KeyChord: Hashable, Codable {
             ("snippets", tr("snippets")), ("edit", tr("snippet.editor")),
             ("settings", tr("settings")), ("clear", tr("action.clear.history")),
             ("pause", tr("pause.and.resume")), ("search", tr("search")),
-            ("nextPaste", tr("next.queued.item")),
+            ("nextPaste", tr("next.queued.item")), ("cycle", tr("cycle.title")),
         ]
     }
 }
@@ -146,6 +152,12 @@ struct Preferences: Codable, Equatable {
     var clearOnQuit = false
     var clearEvery = 0
     var automatic = true
+    var destinations: [String: PasteRule]?
+    var panelScale: Int?
+    var monoPreview: Bool?
+    var syntaxColors: Bool?
+    var quickActions: Bool?
+    var fontStep: Int { min(6, max(-2, panelScale ?? 0)) }
     var rememberSnippets = false
     var confirmClear = true
     var clearMenu = true
@@ -165,7 +177,7 @@ struct Preferences: Codable, Equatable {
     }
     private enum CodingKeys: String, CodingKey {
         case legacyLanguage = "language"
-        case interfaceLanguage
+        case interfaceLanguage, destinations, panelScale, monoPreview, syntaxColors, quickActions
         case maxItems, maxSize, itemSize, sort, duplicates, clearOnQuit, clearEvery, automatic, rememberSnippets,
             confirmClear, clearMenu, icon, theme, enabled, protect, excludeRemote, screenshots, ocr, excluded,
             inlineCount, folderSize, titleLength, tooltips, tipLength, icons, menuIconSize, numbers, startZero,
@@ -298,6 +310,35 @@ struct Payload: Codable, Equatable {
     }
 }
 
+extension Data {
+    /// Search only already-folded, immutable bytes. Each candidate starts
+    /// at a position where the entire needle fits, including on sliced Data.
+    func containsSearchBytes(_ needle: Data) -> Bool {
+        guard !needle.isEmpty, count >= needle.count else { return false }
+        // Foundation can trap on a one-byte needle whose Data slice
+        // starts above zero. The first memchr hit is already final here.
+        if count < 256 && needle.count > 1 { return range(of: needle) != nil }
+        return withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
+            needle.withUnsafeBytes { (query: UnsafeRawBufferPointer) in
+                guard let base = bytes.baseAddress, let value = query.baseAddress else { return false }
+                let positions = bytes.count - query.count + 1
+                var offset = 0
+                // Try the leading and trailing byte, once each. Fall back
+                // to Foundation for repetitive input, skipping proven misses.
+                for anchor in [0, query.count - 1] {
+                    let start = base + offset + anchor
+                    guard let next = memchr(start, Int32(query[anchor]), positions - offset) else { return false }
+                    let matched = offset + start.distance(to: UnsafeRawPointer(next))
+                    if memcmp(base + matched, value, query.count) == 0 { return true }
+                    offset = matched + 1
+                    if offset == positions { return false }
+                }
+                return range(of: needle, in: (startIndex + offset)..<endIndex) != nil
+            }
+        }
+    }
+}
+
 /// A query is normalized just once. The index exists only in memory and excludes protected clips.
 struct SearchWords {
     struct Word {
@@ -312,6 +353,16 @@ struct SearchWords {
             return Word(text: word, folded: Self.normalize(word), canPrefilter: Self.canPrefilter(word))
         }
     }
+    // Resolve localized type names once per kind for this query. The
+    // remaining terms must all match the clip or its extended text.
+    func terms(for kind: Kind, cache: inout [Kind: [Word]]) -> [Word] {
+        if let terms = cache[kind] { return terms }
+        let title = kind.name
+        let terms = parts.filter { $0.folded.isEmpty || !title.localizedStandardContains($0.text) }
+        cache[kind] = terms
+        return terms
+    }
+
     static func normalize(_ text: String) -> Data {
         Data(text.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: nil).utf8)
     }
@@ -327,7 +378,6 @@ struct SearchWords {
         }
     }
 
-    /// Partition only bulk indexing. Each worker returns independent values in the original order.
     static func bulkIndex<Item: Sendable, Output: Sendable>(
         _ items: [Item], transform: @Sendable (Item) -> Output
     ) -> [Output] {
@@ -356,9 +406,14 @@ struct Clip: Identifiable, Codable, Equatable {
     var source: String?
     var thumbnail: Data?
     var recognized: String?
+    var ocrBytes: Int?
+    var textContinues: Bool?
+    var needsFullSearch: Bool { !hidden && (textContinues == true || ocrBytes != nil) }
     var copiedAt: Date?
     // Kept in encrypted metadata. Pinning never changes the history ranks used by templates.
     var pinnedAt: Date?
+    var tags: [String]?
+    var collections: [String]?
     var isPinned: Bool { !hidden && pinnedAt != nil }
     // A repeat may reuse the row ID. A pending removal applies only to the copy that was seen.
     var copyID: UUID?
@@ -390,6 +445,7 @@ struct Clip: Identifiable, Codable, Equatable {
         guard !hidden else { return }
         let info = payload.indexDetails
         title = info.title
+        textContinues = info.more
         offersPlain = info.plain
         objectCount = payload.items.count
         address = info.address
@@ -403,7 +459,7 @@ struct Clip: Identifiable, Codable, Equatable {
     private enum CodingKeys: String, CodingKey {
         case id, created, lastUse, date, digest, size, title, kind, hidden, source, thumbnail, recognized
         case copiedAt, pinnedAt, copyID, imageRevision, imageItems, scannedImages, objectCount, offersPlain, address,
-            indexedText,
+            indexedText, ocrBytes, textContinues, tags, collections,
             groupKinds, formats
     }
 
@@ -412,11 +468,25 @@ struct Clip: Identifiable, Codable, Equatable {
             searchIndex = nil
             return
         }
+        if textContinues == nil {
+            // 1.1.0 stored only the first 10,000 characters, with no truncation flag.
+            textContinues = [title, indexedText].compactMap { $0 }.contains {
+                $0.utf8.count >= 10000 && $0.count >= 10000
+            }
+        }
         searchIndex = SearchWords.normalize(searchBody)
         firstLine = Self.line(title)
         shortTitle = firstLine?.shortened(160)
     }
     private static func line(_ value: String) -> String? {
+        // A whole single-line title can share the original string. Avoid
+        // decoding every grapheme just to rediscover its final index.
+        if let first = value.first, !first.isWhitespace,
+            value.utf8.allSatisfy({ $0 < 128 && !(10...13).contains($0) })
+                || value.rangeOfCharacter(from: .newlines) == nil
+        {
+            return value
+        }
         let line = value.drop(while: \.isWhitespace).prefix { !$0.isNewline }
         return line.isEmpty ? nil : String(line)
     }
@@ -428,13 +498,16 @@ struct Clip: Identifiable, Codable, Equatable {
     }
     var icon: String { hidden ? "lock" : kind.symbol }
     func matches(_ words: SearchWords) -> Bool {
+        var cache = [Kind: [SearchWords.Word]]()
+        return matches(words, kinds: &cache)
+    }
+
+    func matches(_ words: SearchWords, kinds: inout [Kind: [SearchWords.Word]]) -> Bool {
         guard !words.parts.isEmpty else { return true }
         guard !hidden else { return false }
-        let body =
-            searchIndex ?? SearchWords.normalize(searchBody)
-        return words.parts.allSatisfy {
-            !$0.folded.isEmpty && (body.range(of: $0.folded) != nil || kind.name.localizedStandardContains($0.text))
-        }
+        let terms = words.terms(for: kind, cache: &kinds)
+        let body = searchIndex ?? SearchWords.normalize(searchBody)
+        return terms.allSatisfy { body.containsSearchBytes($0.folded) }
     }
 }
 struct Snippet: Identifiable, Codable, Equatable {
@@ -452,6 +525,7 @@ struct Folder: Identifiable, Codable, Equatable {
     var enabled = true
     var shortcut: KeyChord?
     var snippets: [Snippet] = []
+    var parentID: UUID?
     var displayName: String {
         guard name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return name }
         let fallback = tr("untitled")
@@ -465,6 +539,19 @@ struct Folder: Identifiable, Codable, Equatable {
 extension String {
     func shortened(_ limit: Int) -> String {
         guard limit > 0 else { return "" }
+        if utf8.count <= limit { return self }
         return String(prefix(limit))
+    }
+}
+
+extension Preferences {
+    // Limits and policies changed while using temporary history never trim the old database.
+    mutating func restoreRetention(_ old: Preferences) {
+        maxItems = old.maxItems
+        maxSize = old.maxSize
+        itemSize = old.itemSize
+        clearEvery = old.clearEvery
+        clearOnQuit = old.clearOnQuit
+        protect = old.protect
     }
 }

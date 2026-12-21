@@ -140,12 +140,13 @@ extension Payload {
         return nil
     }
     var text: String? {
+        if items.count == 1 { return Self.plainText(items[0]) }
         let parts = items.compactMap(Self.plainText)
         guard !parts.isEmpty, parts.count == items.count else { return nil }
         return parts.joined(separator: "\n")
     }
-    var indexDetails: (title: String, other: String?, plain: Bool, address: String?, kinds: [Kind]) {
-        guard !concealed else { return ("", nil, false, nil, []) }
+    var indexDetails: (title: String, other: String?, plain: Bool, address: String?, kinds: [Kind], more: Bool) {
+        guard !concealed else { return ("", nil, false, nil, [], false) }
         var parts = [String]()
         var extra = [String]()
         var kinds = [Kind]()
@@ -176,8 +177,27 @@ extension Payload {
                 }
             }
         }
-        let title = parts.joined(separator: kinds == [.files] ? ", " : "\n").shortened(10000)
-        return (title, extra.isEmpty ? nil : extra.joined(separator: "\n").shortened(10000), plain, address, kinds)
+        let full = parts.joined(separator: kinds == [.files] ? ", " : "\n")
+        let detail = extra.joined(separator: "\n")
+        let title = full.shortened(10000)
+        let other = detail.shortened(10000)
+        let more = title.utf8.count < full.utf8.count || other.utf8.count < detail.utf8.count
+        return (title, extra.isEmpty ? nil : other, plain, address, kinds, more)
+    }
+    var searchableParts: [String] {
+        guard !concealed else { return [] }
+        var values = [String]()
+        for group in items {
+            let text = Self.plainText(group)
+            if let text { values.append(text) }
+            if let url = Self.string(group, .URL), url != text { values.append(url) }
+            if let file = group.first(where: { $0.type == BoardType.fileURL.rawValue }),
+                let url = Self.localFile(file.bytes)
+            {
+                values.append(url.lastPathComponent)
+            }
+        }
+        return values
     }
     var summary: String { indexDetails.title }
     var filesAvailable: Bool {
@@ -327,7 +347,10 @@ struct BoardMonitor {
             let present = Set(groups.flatMap { $0.map(\.type) })
             let extra = root.filter {
                 !present.contains($0.canonical.rawValue)
-                    && !($0.canonical == .tiff && present.contains(BoardType.png.rawValue))
+                    // AppKit can expose a synthesized, much larger root TIFF for a JPEG.
+                    // Keep the original and never request an extra conversion.
+                    && !($0.canonical == .tiff
+                        && (present.contains(BoardType.png.rawValue) || present.contains(BoardType.jpeg.rawValue)))
             }
             let fallback = try collect(extra) { type in
                 if type.canonical == .string || type.canonical == .URL, let text = board.string(forType: type) {

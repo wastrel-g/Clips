@@ -30,6 +30,10 @@ struct Tests {
     }
 
     @MainActor private static func run() throws {
+        if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--read-test-drag" {
+            try readTestDrag(try unwrap(UUID(uuidString: CommandLine.arguments[2])))
+            return
+        }
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ClipsTests-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -39,7 +43,8 @@ struct Tests {
             return
         }
         if CommandLine.arguments.contains("--measure") {
-            try measureResponsiveness(dir)
+            let result = CommandLine.arguments.count == 3 ? URL(fileURLWithPath: CommandLine.arguments[2]) : nil
+            try measureResponsiveness(dir, result: result)
             print("PASS \(checks) measurement checks")
             return
         }
@@ -59,6 +64,20 @@ struct Tests {
         try checkHistoryBatches(dir)
         try checkOptimizations(dir)
         try checkNewFeatures()
+        try checkCaptureModes()
+        try checkMixedObjects()
+        try checkExtendedSearch()
+        try checkCycleAndRules()
+        try checkMemoryHistory(dir)
+        try checkOrganization()
+        try checkPortableArchive(dir)
+        try checkTextActions()
+        try checkImageActions()
+        try checkFileActions(dir)
+        try checkActionInterface(dir)
+        try checkPanelLayout()
+        try checkMigration(dir)
+        try checkFolderTree()
         print("PASS \(checks) checks")
     }
 

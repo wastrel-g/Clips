@@ -4,6 +4,7 @@ import UniformTypeIdentifiers
 struct SettingsView: View {
     @ObservedObject var session: Session
     let pane: SettingsPane
+    @LocalState var expandedGeneral = false
     @LocalState private var problem: String?
     @LocalState private var confirmSensitive = false
     @LocalState private var confirmPurge = false
@@ -206,8 +207,9 @@ struct SettingsView: View {
                 }
             }
             LabeledContent(tr("import.from.clipy")) {
-                if session.transferring { ProgressView().controlSize(.small) }
+                if session.transferring && !session.archiveBusy { ProgressView().controlSize(.small) }
                 Button(tr("choose.database")) { session.chooseClipyDatabase() }
+                    .disabled(session.transferring || session.readOnly)
             }
             if let message = session.transferMessage { note(message) }
             LabeledContent(tr("recording")) {
@@ -216,6 +218,20 @@ struct SettingsView: View {
                 ) {
                     session.togglePause()
                 }
+            }
+            DisclosureGroup(tr("text.display"), isExpanded: $expandedGeneral) {
+                VStack(alignment: .leading, spacing: 6) {
+                    destinationRules
+                    Divider().padding(.vertical, 4)
+                    Text(tr("archive.title")).font(.headline)
+                    note(session.memoryOnly ? tr("archive.memory") : tr("archive.hint"))
+                    HStack {
+                        if session.archiveBusy { ProgressView().controlSize(.small) }
+                        Button(tr("archive.export")) { session.transferArchive(export: true) }
+                        Button(tr("archive.import")) { session.transferArchive(export: false) }
+                    }.disabled(session.transferring || session.readOnly)
+                    if let message = session.archiveMessage { note(message) }
+                }.padding(.leading, 11).padding(.vertical, 6)
             }
         }
     }
@@ -338,6 +354,28 @@ struct SettingsView: View {
             }
         }
         Section(tr("previews")) {
+            DisclosureGroup(tr("text.display")) {
+                HStack {
+                    Stepper(
+                        tr("text.scale", 13 + session.prefs.fontStep),
+                        value: Binding(get: { session.prefs.fontStep }, set: { session.prefs.panelScale = $0 }),
+                        in: -2...6)
+                    Button(tr("reset") + "  ⌘0") { session.prefs.panelScale = nil }
+                }
+                Toggle(
+                    tr("text.mono"),
+                    isOn: Binding(
+                        get: { session.prefs.monoPreview == true }, set: { session.prefs.monoPreview = $0 }))
+                Toggle(
+                    tr("text.syntax"),
+                    isOn: Binding(
+                        get: { session.prefs.syntaxColors != false }, set: { session.prefs.syntaxColors = $0 }))
+                Toggle(
+                    tr("clean.title"),
+                    isOn: Binding(
+                        get: { session.prefs.quickActions != false }, set: { session.prefs.quickActions = $0 }))
+                note(tr("text.shortcuts"))
+            }
             Toggle(tr("show.thumbnails"), isOn: $session.prefs.thumbnails)
             if session.prefs.thumbnails {
                 Quantity(
@@ -407,6 +445,13 @@ extension SettingsView {
 
     @ViewBuilder fileprivate var privacy: some View {
         Section {
+            Toggle(
+                tr("memory.title"),
+                isOn: Binding(
+                    get: { session.memoryOnly }, set: { session.confirmMemoryMode($0) })
+            )
+            .disabled(session.readOnly || session.transferring || session.applyingPolicy)
+            if session.memoryOnly { note(tr("memory.active")) }
             Toggle(
                 tr("skip.confidential.content"),
                 isOn: Binding(
@@ -484,7 +529,42 @@ extension SettingsView {
         }
     }
 
-    fileprivate func addApplications() {
+    private var destinationRules: some View {
+        Group {
+            Text(tr("rule.title")).font(.headline)
+            note(tr("rule.hint"))
+            ForEach((session.prefs.destinations ?? [:]).keys.sorted(), id: \.self) { id in
+                if let rule = session.prefs.destinations?[id] {
+                    HStack {
+                        Toggle(
+                            rule.name,
+                            isOn: Binding(
+                                get: { session.prefs.destinations?[id]?.enabled ?? false },
+                                set: { session.prefs.destinations?[id]?.enabled = $0 }
+                            )
+                        ).lineLimit(1).help(id)
+                        Spacer()
+                        Picker(
+                            rule.name,
+                            selection: Binding(
+                                get: { session.prefs.destinations?[id]?.style ?? .standard },
+                                set: { session.prefs.destinations?[id]?.style = $0 })
+                        ) {
+                            ForEach(PasteStyle.allCases, id: \.self) { style in Text(style.title).tag(style) }
+                        }.labelsHidden().disabled(!rule.enabled)
+                        Button {
+                            session.prefs.destinations?.removeValue(forKey: id)
+                        } label: {
+                            Image(systemName: "minus.circle")
+                        }.buttonStyle(.borderless).accessibilityLabel(tr("delete") + " " + rule.name)
+                    }
+                }
+            }
+            Button(tr("rule.add")) { addApplications(destination: true) }
+        }
+    }
+
+    fileprivate func addApplications(destination: Bool = false) {
         let picker = NSOpenPanel()
         picker.allowedContentTypes = [.applicationBundle]
         picker.canChooseDirectories = false
@@ -493,12 +573,18 @@ extension SettingsView {
         picker.prompt = tr("add")
         guard picker.runModal() == .OK else { return }
         var values = session.prefs.excluded
+        var rules = session.prefs.destinations ?? [:]
         for url in picker.urls {
             if let id = Bundle(url: url)?.bundleIdentifier {
-                values[id] = url.deletingPathExtension().lastPathComponent
+                let name = url.deletingPathExtension().lastPathComponent
+                if destination {
+                    rules[id] = rules[id] ?? PasteRule(name: name)
+                } else {
+                    values[id] = name
+                }
             }
         }
-        session.prefs.excluded = values
+        if destination { session.prefs.destinations = rules } else { session.prefs.excluded = values }
     }
 
     @ViewBuilder fileprivate var shortcuts: some View {
@@ -535,7 +621,7 @@ extension SettingsView {
             Text(tr("global.shortcuts"))
         } footer: {
             note(
-                tr("use.or.with.another.key.press"))
+                tr("use.or.with.another.key.press") + " " + tr("cycle.hint"))
         }
         Section {
             ForEach(Verb.allCases, id: \.self) { verb in

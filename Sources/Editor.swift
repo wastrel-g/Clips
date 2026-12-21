@@ -45,11 +45,15 @@ final class EditorState: ObservableObject {
             }
     }
     var folder: Folder? { session.folders.first { $0.id == folderID } }
+    private func path(_ folder: Folder) -> String {
+        guard folder.parentID != nil else { return folder.displayName }
+        return FolderTree(session.folders).paths[folder.id] ?? folder.displayName
+    }
     var item: Snippet? {
         guard let folder, let selected = folder.snippets.first(where: { $0.id == itemID }),
             query.isEmpty
                 || selected.matches(
-                    SearchWords(query).outside(folder.displayName), index: session.snippetIndex[selected.id])
+                    SearchWords(query).outside(path(folder)), index: session.snippetIndex[selected.id])
         else { return nil }
         return selected
     }
@@ -57,7 +61,7 @@ final class EditorState: ObservableObject {
         guard let folder else { return [] }
         let q = SearchWords(query)
         if q.parts.isEmpty { return folder.snippets }
-        let needs = q.outside(folder.displayName)
+        let needs = q.outside(path(folder))
         if needs.isEmpty { return folder.snippets }
         return folder.snippets.filter { $0.matches(needs, index: session.snippetIndex[$0.id]) }
     }
@@ -67,10 +71,14 @@ final class EditorState: ObservableObject {
         query = ""
         itemID = folder?.snippets.first?.id
     }
-    func appendFolder() {
+    func appendFolder(under parent: UUID? = nil) {
         var next = session.folders
-        let folder = Folder(name: tr("new.folder"))
+        let folder = Folder(name: tr("new.folder"), parentID: parent)
         next.append(folder)
+        guard FolderTree(next).ordered.count == next.count else {
+            error = Issue.tooLarge.localizedDescription
+            return
+        }
         session.updateFolders(next)
         select(folder.id)
         itemID = nil
@@ -95,16 +103,21 @@ final class EditorState: ObservableObject {
     func changeItem(_ id: UUID, delay: Bool = false, change: (inout Snippet) -> Void) {
         guard let f = folderID, query.isEmpty || visibleSnippets.contains(where: { $0.id == id }) else { return }
         let editing = itemID == id
-        changeFolder(f, delay: delay) { folder in
-            guard let idx = folder.snippets.firstIndex(where: { $0.id == id }) else { return }
-            change(&folder.snippets[idx])
-            if editing, !query.isEmpty,
-                !folder.snippets[idx].matches(SearchWords(query).outside(folder.displayName), index: nil)
-            {
-                // Keep typing in the same item. Never switch to a different match mid-keystroke.
-                query = ""
-                itemID = id
-            }
+        guard let i = session.folders.firstIndex(where: { $0.id == f }),
+            let j = session.folders[i].snippets.firstIndex(where: { $0.id == id })
+        else { return }
+        var entry = session.folders[i].snippets[j]
+        change(&entry)
+        if editing, !query.isEmpty,
+            !entry.matches(SearchWords(query).outside(path(session.folders[i])), index: nil)
+        {
+            query = ""
+            itemID = id
+        }
+        if delay {
+            session.editSnippet(entry, folder: i, at: j)
+        } else {
+            changeFolder(f) { $0.snippets[j] = entry }
         }
         if editing { updateDiagnostic() }
     }
@@ -132,10 +145,25 @@ final class EditorState: ObservableObject {
         itemID = moved.id
         query = ""
     }
-    func removeFolder(_ id: UUID) {
-        let next = session.folders.filter { $0.id != id }
-        session.updateFolders(next)
-        if folderID == id { select(next.first?.id) }
+    func moveFolder(_ id: UUID, under destination: UUID?) {
+        do { session.updateFolders(try FolderTree.moving(id, under: destination, in: session.folders)) } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    func sortFolders() {
+        let sorted = session.folders.sorted {
+            $0.displayName.localizedStandardCompare($1.displayName) == .orderedAscending
+        }
+        session.updateFolders(FolderTree(sorted).ordered)
+    }
+
+    func removeFolder(_ id: UUID, moveTo target: UUID? = nil) {
+        do {
+            let next = try FolderTree.removing(id, in: session.folders, moveTo: target)
+            session.updateFolders(next)
+            if folder == nil { select(target ?? next.first?.id) }
+        } catch { self.error = error.localizedDescription }
     }
     func removeItem(_ id: UUID) {
         guard let folder else { return }
@@ -147,13 +175,37 @@ final class EditorState: ObservableObject {
         guard let name = folder?.displayName ?? item?.name else { return }
         let alert = NSAlert()
         alert.messageText = tr("deleting", name.shortened(60))
-        alert.informativeText =
-            folder == nil
-            ? tr("delete.irreversible")
-            : tr("all.snippets.in.this.folder.will")
-        alert.addButton(withTitle: tr("delete")).hasDestructiveAction = true
+        alert.informativeText = tr("delete.irreversible")
+        let destination = NSPopUpButton()
+        var choices = [Folder]()
+        if let folder {
+            let tree = FolderTree(session.folders)
+            let affected = tree.descendants(of: folder.id)
+            let items = tree.ordered.filter { affected.contains($0.id) }.reduce(0) { $0 + $1.snippets.count }
+            if items > 0 || affected.count > 1 {
+                alert.informativeText = tr("folders.delete.effects", affected.count, items)
+                choices = tree.ordered.filter { !affected.contains($0.id) }
+                if !choices.isEmpty {
+                    for choice in choices {
+                        destination.menu?.addItem(
+                            withTitle: tree.paths[choice.id] ?? choice.displayName, action: nil, keyEquivalent: "")
+                    }
+                    destination.selectItem(at: 0)
+                    destination.setAccessibilityLabel(tr("move.to"))
+                    destination.frame = NSRect(x: 0, y: 0, width: 270, height: 28)
+                    alert.accessoryView = destination
+                }
+            }
+        }
         alert.addButton(withTitle: tr("cancel")).keyEquivalent = "\u{1B}"
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        alert.addButton(withTitle: tr("delete")).hasDestructiveAction = true
+        if !choices.isEmpty { alert.addButton(withTitle: tr("folders.move.contents")) }
+        let answer = alert.runModal()
+        if answer == .alertThirdButtonReturn, let folder, choices.indices.contains(destination.indexOfSelectedItem) {
+            removeFolder(folder.id, moveTo: choices[destination.indexOfSelectedItem].id)
+            return
+        }
+        guard answer == .alertSecondButtonReturn else { return }
         if let folder { removeFolder(folder.id) }
         if let item { removeItem(item.id) }
     }
@@ -301,10 +353,10 @@ final class EditorState: ObservableObject {
         }
     }
 
-    func exportXML() {
+    func exportXML(compatible: Bool = false) {
         let snapshot = session.folders
         run(tr("preparing.xml")) { [self] in
-            let parts = try await background { try SnippetXML.encodeParts(snapshot) }
+            let parts = try await background { try SnippetXML.encodeParts(snapshot, compatible: compatible) }
             let destination: URL
             let notice = tr("xml.contains.all.snippets.in.plain")
             if parts.count == 1 {
@@ -486,15 +538,18 @@ private struct EditorView: View {
         .environment(\.locale, Language.locale)
     }
     private var folderList: some View {
-        VStack(spacing: 0) {
+        let tree = FolderTree(session.folders)
+        return VStack(spacing: 0) {
             List(selection: Binding(get: { editor.folderID }, set: { id in if let id { editor.select(id) } })) {
                 Section(tr("folders")) {
-                    ForEach(session.folders) { folder in
+                    ForEach(tree.ordered) { folder in
                         Label(
-                            folder.enabled ? folder.displayName : folder.displayName + tr("off"),
+                            tree.active.contains(folder.id) ? folder.displayName : folder.displayName + tr("off"),
                             systemImage: "folder"
                         )
-                        .lineLimit(1).opacity(folder.enabled ? 1 : 0.55)
+                        .lineLimit(1).opacity(tree.active.contains(folder.id) ? 1 : 0.55)
+                        .padding(.leading, CGFloat(min(5, tree.depths[folder.id] ?? 0)) * 12)
+                        .help(tree.paths[folder.id] ?? folder.displayName)
                         .badge(folder.snippets.count)
                         .tag(folder.id)
                         .contextMenu { folderCommands(folder) }
@@ -506,7 +561,7 @@ private struct EditorView: View {
                             return true
                         }
                     }.onMove { from, to in
-                        var next = session.folders
+                        var next = tree.ordered
                         next.move(fromOffsets: from, toOffset: to)
                         session.updateFolders(next)
                     }
@@ -528,8 +583,10 @@ private struct EditorView: View {
                 Spacer(minLength: 0)
                 Menu {
                     Button(tr("import.xml")) { editor.importXML() }
-                    Button(tr("export.xml")) { editor.exportXML() }.disabled(
-                        session.folders.isEmpty)
+                    Button(tr("export.xml")) { editor.exportXML() }.disabled(session.folders.isEmpty)
+                    if session.folders.contains(where: { $0.parentID != nil }) {
+                        Button(tr("folders.xml.flat")) { editor.exportXML(compatible: true) }
+                    }
                 } label: {
                     Image(systemName: "arrow.up.arrow.down")
                 }
@@ -540,6 +597,23 @@ private struct EditorView: View {
     }
 
     @ViewBuilder private func folderCommands(_ folder: Folder) -> some View {
+        let tree = FolderTree(session.folders)
+        let excluded = tree.descendants(of: folder.id)
+        Button(tr("folders.add.child")) { editor.appendFolder(under: folder.id) }
+        let destinations = tree.ordered.filter { !excluded.contains($0.id) && $0.id != folder.parentID }
+        if !destinations.isEmpty || folder.parentID != nil {
+            Menu(tr("move.to")) {
+                if folder.parentID != nil {
+                    Button(tr("folders.root")) { editor.moveFolder(folder.id, under: nil) }
+                }
+                ForEach(destinations) { parent in
+                    Button(tree.paths[parent.id] ?? parent.displayName) {
+                        editor.moveFolder(folder.id, under: parent.id)
+                    }
+                }
+            }
+        }
+        if tree.ordered.count > 1 { Button(tr("folders.sort")) { editor.sortFolders() } }
         Button(tr("rename.folder")) {
             editor.select(folder.id)
             editor.query = ""
@@ -645,8 +719,9 @@ private struct EditorView: View {
         }
         if session.folders.count > 1 {
             Menu(tr("move.to")) {
-                ForEach(session.folders.filter { $0.id != editor.folderID }) { folder in
-                    Button(folder.displayName) { editor.move(item.id, to: folder.id) }
+                let tree = FolderTree(session.folders)
+                ForEach(tree.ordered.filter { $0.id != editor.folderID }) { folder in
+                    Button(tree.paths[folder.id] ?? folder.displayName) { editor.move(item.id, to: folder.id) }
                 }
             }
         }

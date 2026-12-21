@@ -1,6 +1,6 @@
 import AppKit
 
-enum CopyPeriod: Equatable, Sendable {
+enum CopyPeriod: Equatable, Sendable, Codable {
     case today, yesterday, week
     case custom(Date, Date)
 
@@ -32,18 +32,27 @@ enum CopyPeriod: Equatable, Sendable {
     }
 }
 
-struct HistoryFilter: Equatable, Sendable {
+struct HistoryFilter: Equatable, Sendable, Codable {
     // nil means all sources. Empty identifiers and missing attribution share one option.
     var source: String?
     var kind: Kind?
     var period: CopyPeriod?
     var pinnedOnly = false
+    var tag: String?
+    var collection: String?
+    subscript(_ kind: MarkKind) -> String? {
+        get { kind == .tag ? tag : collection }
+        set { if kind == .tag { tag = newValue } else { collection = newValue } }
+    }
     var active: Bool { self != Self() }
     static func sourceTitle(_ id: String) -> String {
         id.isEmpty ? tr("unknown.source") : id
     }
     var title: String {
-        [source.map(Self.sourceTitle), kind?.name, period?.title, pinnedOnly ? tr("pinned") : nil].compactMap { $0 }
+        [
+            source.map(Self.sourceTitle), kind?.name, period?.title, pinnedOnly ? tr("pinned") : nil,
+            tag.map { "#" + $0 }, collection,
+        ].compactMap { $0 }
             .joined(separator: " · ")
     }
     func apply(_ entries: [Clip]) -> [Clip] {
@@ -51,6 +60,8 @@ struct HistoryFilter: Equatable, Sendable {
         return entries.filter { clip in
             guard !clip.hidden, !pinnedOnly || clip.isPinned,
                 source == nil || source == (clip.source ?? ""),
+                tag.map({ clip.tags?.contains($0) == true }) != false,
+                collection.map({ clip.collections?.contains($0) == true }) != false,
                 dates?.contains(clip.copiedAt ?? clip.date) != false
             else { return false }
             guard let kind else { return true }
@@ -86,11 +97,13 @@ extension SearchSnapshot {
         guard query.utf8.count <= 256 else { return [] }
         let input = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard (3...64).contains(input.count), !input.contains("."), !input.contains("  ") else { return [] }
-        let en = "qwertyuiop[]asdfghjkl;'zxcvbnm,. "
-        let layouts = ["йцукенгшщзхъфывапролджэячсмитьбю ", "йцукенгшщзхїфівапролджєячсмитьбю "]
+        let en = TextLayout.en.letters(.mac) + " "
+        let layouts = [
+            TextLayout.ru.letters(.mac) + " ", TextLayout.uk.letters(.pc) + " ", TextLayout.uk.letters(.mac) + " ",
+        ]
         var result = [String]()
+        let fromEnglish = input.allSatisfy { en.contains($0) }
         for layout in layouts {
-            let fromEnglish = input.allSatisfy { en.contains($0) }
             let map = Dictionary(uniqueKeysWithValues: fromEnglish ? Array(zip(en, layout)) : Array(zip(layout, en)))
             let output = input.compactMap { map[$0] }
             guard output.count == input.count, input.contains(where: { $0.isLetter }) else { continue }

@@ -55,6 +55,9 @@ struct AppRelease: Codable, Equatable, Sendable {
         let current = try components(currentVersion)
         let offered = try components(release.version)
         if current == offered && currentBuild == release.build { return nil }
+        // A manually installed release may be ahead of the signed channel.
+        // Never install it backwards or poll hourly as if verification failed.
+        if release.build < currentBuild && offered.lexicographicallyPrecedes(current) { return nil }
         guard release.build > currentBuild, current.lexicographicallyPrecedes(offered) else {
             throw UpdateError.invalid
         }

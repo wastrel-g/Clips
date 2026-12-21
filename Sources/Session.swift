@@ -19,13 +19,16 @@ final class WorkQueue: @unchecked Sendable {
     private let queue = DispatchQueue(label: "dev.wstrl.Clips.store", qos: .userInitiated)
     private let library: Library
     init(_ library: Library) { self.library = library }
-    func perform<T: Sendable>(
+    @MainActor private var generation = 0
+    @MainActor func discardCompletions() { generation &+= 1 }
+    @MainActor func perform<T: Sendable>(
         _ action: @escaping @Sendable (Library) throws -> T,
         completion: @escaping @MainActor @Sendable (Result<T, Error>) -> Void
     ) {
+        let token = generation
         queue.async { [self] in
             let result: Result<T, Error> = autoreleasepool { Result { try action(library) } }
-            DispatchQueue.main.async { completion(result) }
+            DispatchQueue.main.async { [self] in if token == generation { completion(result) } }
         }
     }
     func finish(_ action: (Library) throws -> Void) throws { try queue.sync { try action(library) } }
@@ -39,9 +42,11 @@ final class Session: NSObject, ObservableObject {
     @Published private(set) var folders: [Folder] {
         didSet {
             listVersion &+= 1
-            reindexSnippets(previous: oldValue)
+            if !editingSnippet { reindexSnippets(previous: oldValue) }
         }
     }
+    private var editingSnippet = false
+    private var includeShortSnippets = false
     private(set) var snippetIndex = [UUID: Data]()
     @Published var message: String?
     @Published private(set) var writeProblem: String?
@@ -52,7 +57,7 @@ final class Session: NSObject, ObservableObject {
     @Published private(set) var capturePending = 0
     @Published private(set) var recoveringPreferences = false
     @Published private(set) var badRecords: Int
-    let badFolders: Bool
+    private(set) var badFolders: Bool
     var readOnly: Bool { badRecords > 0 || badFolders || recoveringPreferences }
     var persistentProblem: String? {
         if readOnly { return Issue.recovery.errorDescription }
@@ -80,6 +85,7 @@ final class Session: NSObject, ObservableObject {
     private var pauseTimer: Timer?
     private var finishing = false
     private var ocrGeneration = 0
+    private var manualOCR: MediaWork.Ticket?
     private var finishedCaptureActions = [() -> Void]()
     @Published var keyErrors = [String: String]()
     @Published var needsAccessibility = false
@@ -96,17 +102,27 @@ final class Session: NSObject, ObservableObject {
     var command: ((String) -> Void)?
     private(set) var hotKeys: HotKeys?
     let demo: Bool
+    var demoDestination: String?
+    private(set) var focusGeneration: UInt64 = 0
     let updater: AppUpdater
     let store: WorkQueue
     let board: NSPasteboard
     var monitor: BoardMonitor
     private let defaults: UserDefaults?
+    static let volatileMode = "history.inMemory"
+    @Published private(set) var memoryOnly = false
+    @Published private(set) var savedFilters = [SavedFilter]()
+    private var diskRetention: Preferences?
+    private var historyDefaults: UserDefaults? { memoryOnly ? nil : defaults }
     private let watcher = ScreenshotWatcher()
-    private let recognition = DispatchQueue(label: "dev.wstrl.Clips.recognition", qos: .utility)
-    private var recognitionIDs = [UUID: Data]()
+    let media = MediaWork()
+    weak var dragOffer: DragOffer?
+    let extendedSearch = ExtendedSearch()
     private var timer: Timer?
     private var housekeeping: Timer?
     var pollerActive: Bool { timer?.isValid == true }
+    var pollInterval: TimeInterval? { timer?.timeInterval }
+    var pollTolerance: TimeInterval? { timer?.tolerance }
     private var lastPause = false
     private var polling = false
     private var waitingBytes = 0
@@ -119,12 +135,18 @@ final class Session: NSObject, ObservableObject {
     private var savedVersion = 0
     private var muted = false
     @Published private(set) var pendingPaste = false
-    @Published private(set) var pasteQueue: PasteQueue?
+    @Published private(set) var pasteQueue: PasteQueue? {
+        didSet {
+            if (oldValue?.collecting == true) != (pasteQueue?.collecting == true) { refreshPoller() }
+        }
+    }
     private(set) var copyPanel: CopyPanel?
     var batchNotice: ((String?) -> Void)?
     var target: pid_t? { NSWorkspace.shared.frontmostApplication?.processIdentifier }
     var activeApp: String? { NSWorkspace.shared.frontmostApplication?.bundleIdentifier }
-    var blocked: Bool { protectedSession || recordingPaused || denied || readOnly || finishing }
+    @Published private(set) var archiveBusy = false
+    @Published private(set) var archiveMessage: String?
+    var blocked: Bool { archiveBusy || protectedSession || recordingPaused || denied || readOnly || finishing }
     var recordingPaused: Bool { lastPause || prefs.paused }
     var storageBytes: Int { history.reduce(0) { $0 + $1.footprint } }
     var pinnedCount: Int { history.count(where: \.isPinned) }
@@ -138,6 +160,10 @@ final class Session: NSObject, ObservableObject {
         self.updater = updater ?? AppUpdater(defaults: demo ? nil : defaults)
         self.board = board
         self.defaults = defaults
+        let temporary = defaults?.bool(forKey: Self.volatileMode) == true || library.memoryOnly
+        if temporary && !library.memoryOnly { try library.switchHistory(memory: true) }
+        memoryOnly = temporary
+        let persistent: UserDefaults? = temporary ? nil : defaults
         badRecords = library.unreadable
         badFolders = library.unreadableFolders
         var p = Preferences()
@@ -159,52 +185,69 @@ final class Session: NSObject, ObservableObject {
                 p.pausedUntil = .distantFuture
             }
         }
+        if !invalid, !library.recovering, let presentation = try library.pendingPresentation() {
+            p = presentation.apply(to: p, replace: true, trusted: true)
+            if !startingUpdate, let defaults, let data = try? JSONEncoder().encode(p) {
+                defaults.set(data, forKey: "preferences.v1")
+                if defaults.synchronize() { try? library.acknowledgePresentation() }
+            }
+        }
         p.normalize()
         Language.current = p.language
         let recovery = invalid || library.recovering
         var failed = false
+        var migrationDeferred = false
+        if !recovery && !startingUpdate {
+            do { try library.confirmLaunch() } catch Issue.storage {
+                // A failed migration has rolled back to the verified v1 snapshot.
+                migrationDeferred = true
+            }
+        }
         if !recovery, p.clearEvery > 0 {
             let time =
-                defaults?.object(forKey: "clearDeadline") as? Date ?? Date().addingTimeInterval(Double(p.clearEvery))
+                persistent?.object(forKey: "clearDeadline") as? Date ?? Date().addingTimeInterval(Double(p.clearEvery))
             // The previous binary may still have to resume. Defer all destructive work
             // until the replacement has reported a usable session.
             if !startingUpdate, time <= Date() {
-                let ids = defaults?.stringArray(forKey: "clearRetryIDs")?.compactMap(UUID.init(uuidString:))
+                let ids = persistent?.stringArray(forKey: "clearRetryIDs")?.compactMap(UUID.init(uuidString:))
                 let batch = ids.map { Set($0) } ?? library.unpinnedCaptures
                 do {
                     try library.deleteCopies(batch)
-                    defaults?.removeObject(forKey: "clearRetryIDs")
+                    persistent?.removeObject(forKey: "clearRetryIDs")
                     clearDeadline = Date().addingTimeInterval(Double(p.clearEvery))
                 } catch {
                     retryClearIDs = batch
                     clearFailed = true
-                    defaults?.set(batch.map(\.uuidString), forKey: "clearRetryIDs")
+                    persistent?.set(batch.map(\.uuidString), forKey: "clearRetryIDs")
                     clearDeadline = time
                 }
             } else {
                 clearDeadline = time
             }
-            if !startingUpdate { defaults?.set(clearDeadline, forKey: "clearDeadline") }
+            if !startingUpdate { persistent?.set(clearDeadline, forKey: "clearDeadline") }
         }
         if !recovery && !startingUpdate {
             do {
                 try library.apply(p)
-                defaults?.removeObject(forKey: "retention.pending")
+                persistent?.removeObject(forKey: "retention.pending")
             } catch {
                 failed = true
-                defaults?.set(true, forKey: "retention.pending")
+                persistent?.set(true, forKey: "retention.pending")
             }
         }
         library.sortOnly(p.sort)
         prefs = p
+        diskRetention = temporary ? p : nil
         policyFailed = failed
         recoveringPreferences = invalid
         lastPause = p.paused
         history = library.records.filter { !p.protect || !$0.hidden }
+        savedFilters = library.savedFilters
         folders = try library.takeInitialFolders()
         store = WorkQueue(library)
         monitor = BoardMonitor(board)
         super.init()
+        if migrationDeferred { message = tr("migration.retry") }
         reindexSnippets(previous: [])
         library.didEnterRecovery = { [weak self] records, count in
             DispatchQueue.main.async { [weak self] in
@@ -220,12 +263,15 @@ final class Session: NSObject, ObservableObject {
     }
 
     private func reindexSnippets(previous: [Folder]) {
+        let before = FolderTree(previous).active
+        let after = FolderTree(folders).active
         func includeShort(_ list: [Folder]) -> Bool {
-            list.lazy.filter(\.enabled).flatMap(\.snippets)
+            list.lazy.filter { after.contains($0.id) }.flatMap(\.snippets)
                 .filter { $0.enabled && !$0.text.isEmpty }.prefix(201).count > 200
         }
         let short = includeShort(folders)
-        let samePolicy = short == includeShort(previous)
+        let samePolicy = short == includeShortSnippets
+        includeShortSnippets = short
         // Unedited folders share their snippet arrays. Only revisit them when the size
         // threshold changes. Resolve removals last so a move can reuse its old index.
         var old = [UUID: String]()
@@ -233,11 +279,13 @@ final class Session: NSObject, ObservableObject {
         for i in 0..<max(previous.count, folders.count) {
             let from = previous.indices.contains(i) ? previous[i] : nil
             let to = folders.indices.contains(i) ? folders[i] : nil
-            if samePolicy && from?.enabled == to?.enabled && from?.snippets == to?.snippets { continue }
-            if let from, from.enabled {
+            let wasActive = from.map { before.contains($0.id) } ?? false
+            let isActive = to.map { after.contains($0.id) } ?? false
+            if samePolicy && wasActive == isActive && from?.snippets == to?.snippets { continue }
+            if let from, wasActive {
                 for item in from.snippets where snippetIndex[item.id] != nil { old[item.id] = item.text }
             }
-            if let to, to.enabled {
+            if let to, isActive {
                 for item in to.snippets
                 where item.enabled && !item.text.isEmpty
                     && (short || item.text.utf8.count > Snippet.longTextBytes)
@@ -263,10 +311,83 @@ final class Session: NSObject, ObservableObject {
         }
     }
 
+    func confirmMemoryMode(_ enabled: Bool) {
+        let prompt = NSAlert()
+        prompt.messageText = tr("memory.title")
+        prompt.informativeText = (enabled ? tr("memory.enter") : tr("memory.leave")) + "\n\n" + tr("memory.limit")
+        let confirm = prompt.addButton(withTitle: enabled ? tr("memory.enable") : tr("memory.disable"))
+        confirm.hasDestructiveAction = !enabled
+        prompt.addButton(withTitle: tr("cancel")).keyEquivalent = "\u{1B}"
+        guard prompt.runModal() == .alertFirstButtonReturn else { return }
+        do { try setMemoryOnly(enabled) } catch { report(error) }
+    }
+
+    /// The queue barrier makes every earlier write finish against its original
+    /// store. No old completion may publish records or trigger a paste afterward.
+    func setMemoryOnly(_ enabled: Bool) throws {
+        guard memoryOnly != enabled else { return }
+        guard !readOnly, !finishing, !transferring, !installing, !xmlBusy, !clearing, !applyingPolicy, !protectedSession
+        else { throw Issue.busy }
+        let current = folders
+        let ordering = prefs.sort
+        var restored = [Clip]()
+        var damaged = 0
+        var damagedFolders = false
+        var filters = [SavedFilter]()
+        try store.finish { library in
+            if folderVersion != savedVersion { try library.saveFolders(current) }
+            try library.switchHistory(memory: enabled)
+            library.sortOnly(ordering)
+            restored = library.records
+            damaged = library.unreadable
+            damagedFolders = library.unreadableFolders
+            filters = library.savedFilters
+        }
+        store.discardCompletions()
+        pasteEpoch &+= 1
+        saveTask?.cancel()
+        savedVersion = folderVersion
+        saving = false
+        snippetError = false
+        pendingPaste = false
+        finishedCaptureActions.removeAll()
+        waitingBytes = 0
+        capturePending = 0
+        badRecords = damaged
+        badFolders = damagedFolders
+        if enabled {
+            diskRetention = prefs
+        } else if let diskRetention {
+            muted = true
+            prefs.restoreRetention(diskRetention)
+            prefs.normalize()
+            muted = false
+            self.diskRetention = nil
+        }
+        memoryOnly = enabled
+        defaults?.set(enabled, forKey: Self.volatileMode)
+        resetMonitor()
+        message = nil
+        retryClearIDs = nil
+        clearFailed = false
+        policyFailed = false
+        savedFilters = filters
+        receive(restored)
+        // Give the restored history a full interval even if it was hidden for days.
+        if !readOnly { scheduleClear() }
+        refreshScreenshots()
+        refreshUI?()
+    }
+
     func updateReady() {
         guard !readOnly else { return }
+        do { try store.finish { try $0.confirmLaunch() } } catch Issue.storage { notify(tr("migration.retry")) } catch {
+            // SQLite rolled back the entire migration. Continue with the readable
+            // legacy format and retry the upgrade on the next launch.
+            report(error)
+        }
         if let clearDeadline {
-            defaults?.set(clearDeadline, forKey: "clearDeadline")
+            historyDefaults?.set(clearDeadline, forKey: "clearDeadline")
             if clearDeadline <= Date() { clear(scheduled: true) }
         }
         applyPolicy()
@@ -308,6 +429,8 @@ final class Session: NSObject, ObservableObject {
     }
 
     @objc private func layoutChanged() {
+        // Command-C / Command-V may have moved to previously assigned physical keys.
+        registerShortcuts()
         objectWillChange.send()
         refreshUI?()
     }
@@ -329,11 +452,20 @@ final class Session: NSObject, ObservableObject {
             timer = nil
             return
         }
-        guard timer == nil else { return }
-        let poller = Timer(timeInterval: 0.075, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.poll() }
+        let collecting = pasteQueue?.collecting == true
+        let interval = collecting ? 0.025 : 0.075
+        guard timer?.timeInterval != interval else { return }
+        timer?.invalidate()
+        let poller = Timer(timeInterval: interval, repeats: true) { [weak self] timer in
+            MainActor.assumeIsolated {
+                guard let self, self.timer === timer else { return }
+                #if METRICS
+                    Counts.tick(0)
+                #endif
+                self.poll()
+            }
         }
-        poller.tolerance = 0.012
+        poller.tolerance = collecting ? 0.004 : 0.012
         RunLoop.main.add(poller, forMode: .common)
         timer = poller
     }
@@ -347,10 +479,26 @@ final class Session: NSObject, ObservableObject {
         let save = folderVersion != savedVersion
         try store.finish { library in
             if save { try library.saveFolders(copy) }
-            if clear { try library.deleteCopies(library.unpinnedCaptures) }
+            if library.memoryOnly {
+                try library.clear()
+            } else if clear {
+                try library.deleteCopies(library.unpinnedCaptures)
+            }
         }
-        copyPanel?.close()
+        if memoryOnly {
+            store.discardCompletions()
+            forgetDeletion()
+            history = []
+            savedFilters = []
+            finishedCaptureActions.removeAll()
+            capturePending = 0
+            waitingBytes = 0
+        }
+        copyPanel?.abort()
         finishing = true
+        dragOffer?.cancel()
+        cancelMedia()
+        extendedSearch.clear()
         cancelQueue()
         pauseTimer?.invalidate()
         NotificationCenter.default.removeObserver(self)
@@ -374,7 +522,9 @@ final class Session: NSObject, ObservableObject {
         p.normalize()
         if p != prefs { prefs = p }
         muted = false
-        if !recoveringPreferences, let data = try? JSONEncoder().encode(p) {
+        var durable = p
+        if let diskRetention { durable.restoreRetention(diskRetention) }
+        if !recoveringPreferences, let data = try? JSONEncoder().encode(durable) {
             defaults?.set(data, forKey: "preferences.v1")
         }
         Language.current = p.language
@@ -397,20 +547,21 @@ final class Session: NSObject, ObservableObject {
             || p.skipUnattributedScreenshots != old.skipUnattributedScreenshots
         {
             cancelQueue()
-            copyPanel?.close()
+            copyPanel?.abort()
+            dragOffer?.cancel()
             // Changes to allowed formats are not a new privacy boundary. Preserve an unread copy.
             captureEpoch &+= 1
             retryWrite = nil
             writeProblem = nil
         }
-        if p.ocr != old.ocr || p.enabled != old.enabled {
-            ocrGeneration += 1
-            recognitionIDs.removeAll()
+        if p.ocr != old.ocr || p.thumbnails != old.thumbnails || p.itemSize != old.itemSize || p.enabled != old.enabled
+        {
+            cancelMedia()
         }
         refreshScreenshots()
         if p.clearEvery != old.clearEvery && !readOnly {
             retryClearIDs = nil
-            defaults?.removeObject(forKey: "clearRetryIDs")
+            historyDefaults?.removeObject(forKey: "clearRetryIDs")
             clearFailed = false
             scheduleClear()
         }
@@ -419,6 +570,8 @@ final class Session: NSObject, ObservableObject {
     }
 
     private func receive(_ records: [Clip]) {
+        if let dragOffer, !dragOffer.captures.isSubset(of: records.map(\.captureID)) { dragOffer.cancel() }
+        extendedSearch.retain(records)
         history = prefs.protect ? records.filter { !$0.hidden } : records
         if let pasteQueue, pasteQueue.snapshots.isEmpty,
             !Set(pasteQueue.order.dropFirst(pasteQueue.position)).isSubset(of: history.map(\.captureID))
@@ -438,7 +591,7 @@ final class Session: NSObject, ObservableObject {
         policyGeneration += 1
         let version = policyGeneration
         applyingPolicy = true
-        defaults?.set(true, forKey: "retention.pending")
+        historyDefaults?.set(true, forKey: "retention.pending")
         store.perform(
             { lib in
                 try lib.apply(settings)
@@ -450,7 +603,7 @@ final class Session: NSObject, ObservableObject {
                 switch result {
                 case .success(let records):
                     policyFailed = false
-                    defaults?.removeObject(forKey: "retention.pending")
+                    historyDefaults?.removeObject(forKey: "retention.pending")
                     receive(records)
                 case .failure: policyFailed = true
                 }
@@ -468,8 +621,8 @@ final class Session: NSObject, ObservableObject {
         clean.automatic = false
         guard let data = try? JSONEncoder().encode(clean) else { return }
         defaults?.set(data, forKey: "preferences.v1")
-        defaults?.removeObject(forKey: "clearDeadline")
-        defaults?.removeObject(forKey: "clearRetryIDs")
+        historyDefaults?.removeObject(forKey: "clearDeadline")
+        historyDefaults?.removeObject(forKey: "clearRetryIDs")
         recoveringPreferences = false
         prefs = clean
         resetMonitor()
@@ -572,7 +725,7 @@ final class Session: NSObject, ObservableObject {
     }
     private func scheduleClear() {
         clearDeadline = prefs.clearEvery > 0 ? Date().addingTimeInterval(Double(prefs.clearEvery)) : nil
-        defaults?.set(clearDeadline, forKey: "clearDeadline")
+        historyDefaults?.set(clearDeadline, forKey: "clearDeadline")
     }
     private func scheduleResume() {
         pauseTimer?.invalidate()
@@ -591,6 +744,7 @@ final class Session: NSObject, ObservableObject {
     }
     func togglePause() { prefs.pausedUntil = prefs.paused ? nil : .distantFuture }
     @objc private func activated(_ note: Notification) {
+        focusGeneration &+= 1
         updatePermissions()
         poll(force: true)
     }
@@ -627,7 +781,10 @@ final class Session: NSObject, ObservableObject {
         if recordingUnavailable != !started { recordingUnavailable = !started }
     }
     func resetMonitor() {
-        copyPanel?.close()
+        dragOffer?.cancel()
+        cancelMedia()
+        extendedSearch.clear()
+        copyPanel?.abort()
         captureEpoch &+= 1
         cancelQueue()
         forgetDeletion()
@@ -665,12 +822,20 @@ final class Session: NSObject, ObservableObject {
                 captureEpoch == epoch, !blocked
             {
                 if pasteQueue?.collecting == true {
-                    do { try pasteQueue?.append(payload, prefs: prefs) } catch { batchError(error) }
+                    do { try pasteQueue?.append(payload, prefs: prefs) } catch {
+                        // Stop at the first gap. Earlier snapshots are still usable.
+                        if pasteQueue?.total == 0 { cancelQueue() } else { pasteQueue?.collecting = false }
+                        batchError(error)
+                    }
                     refreshUI?()
                 }
                 add(payload, boardVersion: sample.count)
             }
-        } catch { if captureEpoch == epoch { report(error) } }
+        } catch {
+            if captureEpoch == epoch {
+                if pasteQueue?.collecting == true { batchError(error) } else { report(error) }
+            }
+        }
     }
     private func screenshot(_ url: URL, completion: @escaping @MainActor @Sendable (ScreenshotWatcher.Result) -> Void) {
         guard !blocked, prefs.screenshots, prefs.skipUnattributedScreenshots != true, prefs.enabled.contains(.image),
@@ -765,28 +930,22 @@ final class Session: NSObject, ObservableObject {
         waitingBytes += bytes
         capturePending += 1
         store.perform(
-            { lib -> ([Clip], UUID?, Data?) in
-                let images = Media.images(body, prefs: captured)
-                let revision = images.revision
-                let thumb = captured.thumbnails ? images.entries.first.flatMap { Media.preview($0.data) } : nil
-                let id = try lib.insert(
-                    body, prefs: captured, thumbnail: thumb, revision: revision,
-                    scannedImages: captured.ocr && body.items.count > 1 && !images.entries.isEmpty
-                        ? images.entries.count : nil)
-                return (lib.records, id, revision)
+            { lib -> ([Clip], UUID?, Media.Input?) in
+                let input = Media.Input(body, prefs: captured)
+                let id = try lib.insert(body, prefs: captured, revision: input?.revision)
+                return (lib.records, id, input)
             },
             completion: { [weak self] result in
                 guard let self else { return }
                 defer { captureFinished(bytes) }
                 switch result {
-                case .success(let (records, id, revision)):
+                case .success(let (records, id, input)):
                     receive(records)
                     if boardVersion != nil { writeProblem = nil }
-                    if let id, let revision, generation == ocrGeneration, prefs.ocr, prefs.enabled.contains(.image),
-                        !blocked,
-                        records.contains(where: { $0.id == id && $0.recognized == nil })
+                    if let id, let input, generation == ocrGeneration, !blocked,
+                        let clip = records.first(where: { $0.id == id })
                     {
-                        enqueueOCR(id, revision: revision)
+                        media.schedule(input, for: clip, in: self)
                     }
                     completion?(true)
                 case .failure(let error):
@@ -811,52 +970,50 @@ final class Session: NSObject, ObservableObject {
             })
     }
 
-    private func enqueueOCR(_ id: UUID, revision: Data) {
-        guard recognitionIDs[id] != revision else { return }
-        recognitionIDs[id] = revision
-        let work = store
+    func rescan(_ capture: UUID) {
+        guard !blocked, prefs.ocr, prefs.enabled.contains(.image),
+            let clip = history.first(where: { $0.captureID == capture && $0.canGroup(prefs) })
+        else { return }
         let p = prefs
         let generation = ocrGeneration
-        recognition.async { [weak self] in
-            let text: String? = autoreleasepool {
-                var body: Payload?
-                try? work.finish { lib in
-                    guard lib.records.contains(where: { $0.id == id && $0.imageRevision == revision }) else { return }
-                    body = try lib.payload(id)
-                }
-                guard let body else { return nil }
-                let images = Media.images(body, prefs: p)
-                return images.revision == revision ? images.recognizeAll() : nil
-            }
-            DispatchQueue.main.async { [weak self] in
-                guard let self, self.ocrGeneration == generation, self.recognitionIDs[id] == revision else { return }
-                self.recognitionIDs[id] = nil
-                guard let text, self.prefs.ocr, self.prefs.enabled.contains(.image), !self.blocked,
-                    self.history.contains(where: { $0.id == id && $0.imageRevision == revision })
+        store.perform(
+            { lib in
+                guard lib.records.contains(where: { $0.captureID == capture }),
+                    let input = try Media.Input(lib.payload(clip.id), prefs: p)
+                else { throw Issue.unavailableFile }
+                return input
+            },
+            completion: { [weak self] result in
+                guard let self, generation == ocrGeneration, !blocked,
+                    history.contains(where: { $0.captureID == capture })
                 else { return }
-                let current = self.prefs
-                self.modify { try $0.recognize(id, text: text, prefs: current, revision: revision) }
-            }
-        }
+                do { media.schedule(try result.get(), for: clip, in: self, force: true) } catch { report(error) }
+            })
     }
-    func openCopy(_ clip: Clip, action: CopyAction, pid: pid_t?) {
+
+    func openCopy(_ clip: Clip, action: CopyAction, pid: pid_t?, dismissed: ((Bool) -> Void)? = nil) {
         guard !blocked, !pendingPaste, clip.canGroup(prefs), copyPanel == nil else { return }
         let capture = clip.captureID
         let count = board.changeCount
         let epoch = captureEpoch
         let panel = CopyPanel(action)
         copyPanel = panel
-        panel.dismissed = { [weak self] in self?.copyPanel = nil }
-        panel.accept = { [weak self] text, copyOnly in
+        panel.dismissed = { [weak self] accepted in
+            self?.copyPanel = nil
+            dismissed?(accepted)
+        }
+        panel.accept = { [weak self] payload, copyOnly in
             guard let self, !blocked, epoch == captureEpoch,
                 history.contains(where: { $0.captureID == capture && $0.canGroup(self.prefs) })
             else { throw Issue.missing }
             guard !pendingPaste else { throw Issue.busy }
-            guard !text.isEmpty else { throw Issue.noText }
-            guard text.utf8.count <= prefs.itemSize * mebibyte else { throw Issue.tooLarge }
+            guard payload.byteCount > 0 else { throw Issue.noText }
+            guard payload.byteCount <= prefs.itemSize * mebibyte else { throw Issue.tooLarge }
             guard count == board.changeCount else { throw Issue.changed }
             if !copyOnly && !demo && pid != target { throw Issue.target }
-            _ = try deliver(Payload(text: text), to: pid, count: count, copyOnly: copyOnly || !action.editing)
+            if !payload.filesAvailable { throw Issue.unavailableFile }
+            let plan = pastePlan(pid, choice: copyOnly ? .copy : .original, copyOnly: copyOnly)
+            _ = try deliver(payload, to: pid, count: count, copyOnly: copyOnly, plan: plan)
         }
         store.perform(
             { lib in
@@ -865,14 +1022,27 @@ final class Session: NSObject, ObservableObject {
             },
             completion: { [weak self, weak panel] result in
                 guard let self, let panel, copyPanel === panel, !blocked else { return }
-                do { panel.show(try result.get(), prefs: prefs) } catch { panel.fail(error) }
+                do { panel.show(try result.get(), prefs: prefs, queue: media.queue) } catch { panel.fail(error) }
             })
+    }
+
+    private func cancelManualOCR() {
+        guard let manualOCR else { return }
+        manualOCR.cancel()
+        self.manualOCR = nil
+        pendingPaste = false
+    }
+
+    private func cancelMedia() {
+        cancelManualOCR()
+        ocrGeneration &+= 1
+        media.cancel()
     }
 
     func copyImageText(_ id: UUID, index: Int) {
         guard !blocked, !pendingPaste, prefs.ocr, prefs.enabled.contains(.image),
-            let row = history.first(where: { $0.id == id }), !row.hidden,
-            row.imageItems?.contains(index) == true
+            let row = history.first(where: { $0.id == id }), row.canGroup(prefs),
+            row.imageItems?.contains(index) == true || (index == 0 && (row.objectCount ?? 1) == 1)
         else {
             report(Issue.privacy)
             return
@@ -884,27 +1054,33 @@ final class Session: NSObject, ObservableObject {
         let generation = ocrGeneration
         let epoch = captureEpoch
         let selection = pasteEpoch
+        let ticket = MediaWork.Ticket()
+        manualOCR = ticket
         pendingPaste = true
-        recognition.async { [weak self] in
-            let text: String? = autoreleasepool {
+        media.queue.async { [weak self] in
+            let result: (String, Media.Input)? = autoreleasepool {
                 var image: Payload?
                 try? work.finish { library in
-                    guard library.records.contains(where: { $0.captureID == version }) else { return }
+                    guard ticket.valid, library.records.contains(where: { $0.captureID == version }) else { return }
                     let body = try library.payload(id)
                     guard body.items.indices.contains(index), !body.concealed else { return }
-                    image = Payload([body.items[index]], remote: body.remote)
+                    image = Payload([body.items[index]], source: body.source, remote: body.remote)
                 }
-                guard let image, let bytes = Media.image(image, prefs: settings) else { return nil }
-                return Media.recognize(bytes)
+                guard ticket.valid, let image, let input = Media.Input(image, prefs: settings),
+                    let bytes = Media.image(image, prefs: settings), input.isCurrent, ticket.valid,
+                    let text = Media.recognize(bytes), input.isCurrent, ticket.valid
+                else { return nil }
+                return (text, input)
             }
             DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
+                guard let self, self.manualOCR === ticket else { return }
+                self.manualOCR = nil
                 self.pendingPaste = false
                 guard !self.blocked, self.ocrGeneration == generation, self.captureEpoch == epoch,
                     self.pasteEpoch == selection,
-                    self.history.contains(where: { $0.captureID == version })
+                    self.history.contains(where: { $0.captureID == version && $0.canGroup(self.prefs) })
                 else { return }
-                guard let text, !text.isEmpty else {
+                guard let (text, input) = result, !text.isEmpty, input.isCurrent else {
                     self.report(Issue.noText)
                     return
                 }
@@ -918,9 +1094,28 @@ final class Session: NSObject, ObservableObject {
         }
     }
 
+    func organize(_ change: OrganizationChange, done: (() -> Void)? = nil) {
+        guard !readOnly, !finishing, !protectedSession, !transferring else { return }
+        let p = prefs
+        store.perform(
+            { lib in
+                try lib.organize(change, prefs: p)
+                return (lib.records, lib.savedFilters)
+            },
+            completion: { [weak self] result in
+                guard let self else { return }
+                do {
+                    let (clips, filters) = try result.get()
+                    savedFilters = filters
+                    receive(clips)
+                    done?()
+                } catch { report(error) }
+            })
+    }
+
     func clearDerived() {
-        ocrGeneration += 1
-        recognitionIDs.removeAll()
+        cancelMedia()
+        extendedSearch.clear()
         modify { try $0.clearDerived() }
     }
     func modify(_ mutation: @escaping @Sendable (Library) throws -> Void) {
@@ -967,6 +1162,7 @@ final class Session: NSObject, ObservableObject {
         guard item.supportsUndo || confirmPermanentRemoval() else { return }
         guard !protectedSession, !finishing else { return }
         let captureID = item.captureID
+        cancelManualOCR()
         pasteEpoch &+= 1
         forgetDeletion()
         let version = undoVersion
@@ -1011,9 +1207,11 @@ final class Session: NSObject, ObservableObject {
         guard !readOnly, !clearing else { return }
         cancelQueue()
         forgetDeletion()
-        copyPanel?.close()
+        copyPanel?.abort()
         clearing = true
         pasteEpoch &+= 1
+        cancelMedia()
+        extendedSearch.clear()
         if !scheduled {
             resetMonitor()
         } else {
@@ -1038,7 +1236,7 @@ final class Session: NSObject, ObservableObject {
                     receive(records)
                     if deadline == clearDeadline {
                         retryClearIDs = failed
-                        defaults?.set(failed?.map(\.uuidString), forKey: "clearRetryIDs")
+                        historyDefaults?.set(failed?.map(\.uuidString), forKey: "clearRetryIDs")
                         clearFailed = failed != nil
                         if failed == nil, prefs.clearEvery > 0 { scheduleClear() }
                     }
@@ -1060,6 +1258,12 @@ extension Session {
     func registerShortcuts() {
         keyErrors.removeAll()
         var owners = [KeyChord: String]()
+        let active = bindings(folders)
+        if let hotKeys {
+            var wanted = prefs.shortcuts
+            for (id, _, key) in active { wanted[id] = key }
+            hotKeys.retain(wanted)
+        }
         func register(_ id: String, _ name: String, _ key: KeyChord) {
             if let owner = owners[key] {
                 keyErrors[id] = tr("shortcut.in.use.by", owner)
@@ -1071,13 +1275,14 @@ extension Session {
         for (id, name) in KeyChord.actions {
             if let key = prefs.shortcuts[id] { register(id, name, key) }
         }
-        for (id, name, key) in bindings(folders) { register(id, name, key) }
+        for (id, name, key) in active { register(id, name, key) }
         if prefs.icon == .hidden && hotKeys?.isActive("settings") != true { prefs.icon = .normal }
     }
 
     private func bindings(_ list: [Folder]) -> [(String, String, KeyChord)] {
         var result = [(String, String, KeyChord)]()
-        for folder in list where folder.enabled {
+        let active = FolderTree(list).active
+        for folder in list where active.contains(folder.id) {
             if let key = folder.shortcut { result.append((folder.hotKeyID, folder.displayName, key)) }
             for item in folder.snippets where item.enabled {
                 if let key = item.shortcut { result.append((item.hotKeyID, item.name, key)) }
@@ -1115,11 +1320,13 @@ extension Session {
         }
         var next = folders
         if let (i, j) = snippetPosition(id) {
-            if next[i].enabled && next[i].snippets[j].enabled { try hotKeys?.assign(id, chord) }
+            if FolderTree(next).active.contains(next[i].id) && next[i].snippets[j].enabled {
+                try hotKeys?.assign(id, chord)
+            }
             next[i].snippets[j].shortcut = chord
             updateFolders(next)
         } else if let i = folders.firstIndex(where: { $0.hotKeyID == id }) {
-            if next[i].enabled { try hotKeys?.assign(id, chord) }
+            if FolderTree(next).active.contains(next[i].id) { try hotKeys?.assign(id, chord) }
             next[i].shortcut = chord
             updateFolders(next)
         } else {
@@ -1130,8 +1337,42 @@ extension Session {
         keyErrors[id] = nil
     }
 
+    // Text and title changes have no effect on hot key ownership. Keep the
+    // existing lookup tables and replace just the changed search value.
+    func editSnippet(_ item: Snippet, folder i: Int, at j: Int) {
+        guard !transferring, !finishing, !readOnly, folders.indices.contains(i), folders[i].snippets.indices.contains(j)
+        else { return }
+        let previous = folders[i].snippets[j]
+        guard item.id == previous.id, previous != item else { return }
+        var copy = folders
+        copy[i].snippets[j] = item
+        guard previous.enabled == item.enabled, previous.shortcut == item.shortcut,
+            previous.text.isEmpty == item.text.isEmpty
+        else { return updateFolders(copy, delay: true) }
+        editingSnippet = true
+        folders = copy
+        editingSnippet = false
+        if previous.text != item.text, item.enabled, !item.text.isEmpty, FolderTree(folders).active.contains(copy[i].id)
+        {
+            let long = item.text.utf8.count > Snippet.longTextBytes
+            if long || includeShortSnippets {
+                snippetIndex[item.id] =
+                    long || SearchWords.canPrefilter(item.text) ? SearchWords.normalize(item.text) : Data()
+            } else {
+                snippetIndex[item.id] = nil
+            }
+        }
+        scheduleSave(delay: true)
+    }
+
     func updateFolders(_ value: [Folder], delay: Bool = false) {
         guard !transferring, !finishing, !readOnly, folders != value else { return }
+        guard FolderTree(value).ordered.count == value.count else { return report(Issue.format) }
+        replaceFolders(value)
+        scheduleSave(delay: delay)
+    }
+
+    private func replaceFolders(_ value: [Folder]) {
         let old = bindings(folders)
         let new = bindings(value)
         let active = Set(new.map { $0.0 })
@@ -1158,6 +1399,9 @@ extension Session {
                 keyErrors[id] = nil
             } catch { keyErrors[id] = error.localizedDescription }
         }
+    }
+
+    private func scheduleSave(delay: Bool) {
         folderVersion += 1
         saveTask?.cancel()
         if delay {
@@ -1193,7 +1437,8 @@ extension Session {
     }
 
     func snippet(_ id: UUID) -> Snippet? {
-        for folder in folders where folder.enabled {
+        let active = FolderTree(folders).active
+        for folder in folders where active.contains(folder.id) {
             if let item = folder.snippets.first(where: { $0.id == id && $0.enabled }) { return item }
         }
         return nil
@@ -1210,10 +1455,15 @@ extension Session {
         return verb
     }
 
-    func select(_ pick: Pick, keys: Set<KeyMod> = [], pid: pid_t?, copyOnly: Bool = false, explicitAction: Verb? = nil)
-    {
+    func select(
+        _ pick: Pick, keys: Set<KeyMod> = [], pid: pid_t?, copyOnly: Bool = false, explicitAction: Verb? = nil,
+        original: Bool = false, requireFocus: Bool = false
+    ) {
         do {
             let verb = try resolve(pick, keys: keys, explicit: explicitAction, copyOnly: copyOnly)
+            let focus = focusGeneration
+            let format: PasteStyle? = verb == .plain ? .plain : (original || verb == .pasteRemove ? .original : nil)
+            let planForApp = pastePlan(pid, choice: format, copyOnly: copyOnly)
             if case .history(let id) = pick, verb == .remove {
                 delete(id)
                 return
@@ -1257,8 +1507,8 @@ extension Session {
                     case .history(let id):
                         let body = try lib.payload(id)
                         if body.concealed && captured.protect { throw Issue.privacy }
-                        if verb != .plain && !body.filesAvailable { throw Issue.unavailableFile }
-                        return (try verb == .plain ? body.plain() : body, nil, false)
+                        if !planForApp.plain && !body.filesAvailable { throw Issue.unavailableFile }
+                        return (try planForApp.plain ? body.plain() : body, nil, false)
                     case .address(let id):
                         guard let record = lib.records.first(where: { $0.id == id }), !record.hidden,
                             let link = record.address
@@ -1270,7 +1520,7 @@ extension Session {
                         return (Payload(text: body.fileURLs.map(\.path).joined(separator: "\n")), nil, false)
                     case .recognized(let id):
                         guard let clip = lib.records.first(where: { $0.id == id }), !clip.hidden,
-                            let text = clip.recognized, !text.isEmpty
+                            let text = try lib.fullRecognition(clip), !text.isEmpty
                         else { throw Issue.noText }
                         return (Payload(text: text), nil, false)
                     case .snippet:
@@ -1311,8 +1561,16 @@ extension Session {
                             throw Issue.missing
                         }
                         if value.concealed && prefs.protect { throw Issue.privacy }
+                        if requireFocus
+                            && (!demo && pid != target || capture != captureEpoch || focus != focusGeneration
+                                || blocked)
+                        {
+                            throw Issue.target
+                        }
                         let posted =
-                            try deliver(value, to: pid, count: count, copyOnly: copyOnly, cursor: cursor) == .sent
+                            try deliver(
+                                value, to: pid, count: count, copyOnly: copyOnly, cursor: cursor, plan: planForApp)
+                            == .sent
                         if case .history(let id) = pick {
                             if verb == .pasteRemove {
                                 if posted && pid == getpid() {
@@ -1346,12 +1604,16 @@ extension Session {
     private enum Delivery { case sent, copied, failedToSend }
 
     private func deliver(
-        _ value: Payload, to pid: pid_t?, count: Int, copyOnly: Bool, cursor: Int? = nil
+        _ value: Payload, to pid: pid_t?, count: Int, copyOnly: Bool, cursor: Int? = nil, plan: PastePlan? = nil
     ) throws
         -> Delivery
     {
-        let requested = !copyOnly && prefs.automatic && !demo
-        if requested && pid != target { throw Issue.target }
+        let policy = plan ?? pastePlan(pid, copyOnly: copyOnly)
+        let requested = !policy.manual && prefs.automatic && !demo
+        guard policy.bundle == destination(pid), policy.configured == prefs.style(for: policy.bundle) else {
+            throw Issue.target
+        }
+        if !demo && !copyOnly && (requested || pid != nil) && pid != target { throw Issue.target }
         let automatic = requested && PasteTarget.canPaste(to: pid)
         try monitor.write(value, to: board, expected: count, localOnly: prefs.localOnly == true)
         message = nil
@@ -1390,7 +1652,7 @@ extension Session {
     }
 
     private func readBatch(
-        _ copies: [UUID], separator: JoinSeparator?, preview: Bool = false,
+        _ copies: [UUID], separator: JoinSeparator?, preview: Bool = false, plain: Bool = false,
         completion: @escaping (Payload, Int) throws -> Void
     ) {
         do { try checkBatch(copies) } catch {
@@ -1403,7 +1665,10 @@ extension Session {
         let settings = prefs
         pendingPaste = true
         store.perform(
-            { try $0.batchPayload(copies, separator: separator, prefs: settings, preview: preview) },
+            { library in
+                let payload = try library.batchPayload(copies, separator: separator, prefs: settings, preview: preview)
+                return try plain ? payload.plain() : payload
+            },
             completion: { [weak self] result in
                 guard let self else { return }
                 pendingPaste = false
@@ -1504,11 +1769,12 @@ extension Session {
             if queue.prepared { queue.position += 1 }
         }
         let capture = queue.order[queue.position]
+        let destinationPlan = pastePlan(pid)
         let send: (Payload, Int) throws -> Void = { [weak self] body, count in
             guard let self, pasteQueue == original else { return }
             guard demo || pid == target else { throw Issue.target }
             pendingRemoval = nil
-            let result = try deliver(body, to: pid, count: count, copyOnly: false)
+            let result = try deliver(body, to: pid, count: count, copyOnly: false, plan: destinationPlan)
             guard pasteQueue == original else { return }
             if result == .failedToSend {
                 batchNotice?(tr("paste.not.confirmed.retry.this.step"))
@@ -1540,6 +1806,7 @@ extension Session {
             pendingPaste = true
             store.perform(
                 { _ in
+                    if destinationPlan.plain { return try body.plain() }
                     guard body.filesAvailable else { throw Issue.unavailableFile }
                     return body
                 },
@@ -1550,7 +1817,7 @@ extension Session {
                     do { try send(result.get(), count) } catch { batchError(error) }
                 })
         } else {
-            readBatch([capture], separator: nil, completion: send)
+            readBatch([capture], separator: nil, plain: destinationPlan.plain, completion: send)
         }
     }
 
@@ -1608,7 +1875,7 @@ extension Session {
         choice.messageText = tr("import.from.clipy")
         choice.informativeText = tr("disabled.snippets.stay.disabled.old.history")
         choice.addButton(withTitle: tr("snippets.only"))
-        choice.addButton(withTitle: tr("include.history"))
+        choice.addButton(withTitle: tr("include.history")).isEnabled = !memoryOnly
         choice.addButton(withTitle: tr("cancel")).keyEquivalent = "\u{1B}"
         let result = choice.runModal()
         guard result == .alertFirstButtonReturn || result == .alertSecondButtonReturn else { return }
@@ -1635,7 +1902,7 @@ extension Session {
                 switch result {
                 case .success(let (transfer, records)):
                     receive(records)
-                    folders = transfer.folders
+                    replaceFolders(transfer.folders)
                     folderVersion += 1
                     savedVersion = folderVersion
                     snippetError = false
@@ -1652,5 +1919,130 @@ extension Session {
                     transferMessage = (error as? Issue ?? .importFile).localizedDescription
                 }
             })
+    }
+}
+
+extension Session {
+    func applyArchiveSettings(_ settings: Preferences) {
+        // Use the ordinary preference writer. Writing the raw session here
+        // would leak temporary limits and cleanup rules into the disk profile.
+        prefs = settings
+        guard let defaults, defaults.synchronize() else { return }
+        var saved = Preferences()
+        if let bytes = defaults.data(forKey: "preferences.v1") {
+            guard let stored = try? JSONDecoder().decode(Preferences.self, from: bytes) else { return }
+            saved = stored
+        }
+        // Keep the encrypted retry record until the imported options are durable.
+        if PortableSettings(saved) == PortableSettings(settings) {
+            try? store.finish { try $0.acknowledgePresentation() }
+        }
+    }
+
+    func transferArchive(export: Bool) {
+        guard !finishing, !readOnly, !transferring, !xmlBusy, !installing, !protectedSession,
+            !pendingPaste, !clearing, !applyingPolicy, capturePending == 0
+        else {
+            report(Issue.busy)
+            return
+        }
+        let allowed: Set<ArchivePart> = memoryOnly ? [.settings, .snippets] : Set(ArchivePart.allCases)
+        transferring = true
+        archiveBusy = true
+        archiveMessage = nil
+        refreshPoller()
+        refreshScreenshots()
+        Task { [weak self] in
+            guard let self else { return }
+            defer {
+                transferring = false
+                archiveBusy = false
+                monitor.reset(board, active: demo ? nil : activeApp)
+                refreshPoller()
+                refreshScreenshots()
+                if folderVersion != savedVersion { saveFolders() }
+                refreshUI?()
+            }
+            do {
+                let url: URL
+                if export {
+                    let panel = NSSavePanel()
+                    panel.nameFieldStringValue = "Clips.clips"
+                    guard panel.runModal() == .OK, let file = panel.url else { return }
+                    guard file.pathExtension.lowercased() == "clips" else { throw Issue.format }
+                    url = file
+                } else {
+                    let panel = NSOpenPanel()
+                    panel.allowsMultipleSelection = false
+                    panel.canChooseDirectories = false
+                    guard panel.runModal() == .OK, let file = panel.url else { return }
+                    url = file
+                }
+                guard let (password, options) = try ArchiveDialog.credentials(export: export, allowed: allowed),
+                    !protectedSession, !finishing
+                else { return }
+                let context = store
+                let current = prefs
+                let groups = folders
+                if export {
+                    let bytes = try await Task.detached(priority: .userInitiated) {
+                        var content: PortableArchive?
+                        try context.finish { content = try $0.archive(parts: options, prefs: current, folders: groups) }
+                        guard let content else { throw Issue.read }
+                        return try ArchiveCipher.seal(content, password: password)
+                    }.value
+                    guard !protectedSession, !finishing else { return }
+                    try await Task.detached(priority: .utility) {
+                        try bytes.write(to: url, options: .atomic)
+                    }.value
+                    archiveMessage = tr("archive.saved")
+                } else {
+                    let revision = listVersion
+                    let (archive, summary) = try await Task.detached(priority: .userInitiated) {
+                        let decoded = try ArchiveCipher.read(from: url, password: password)
+                        var stats: PortableArchive.Stats?
+                        try context.finish { stats = try $0.inspectArchive(decoded, existing: groups, prefs: current) }
+                        guard let stats else { throw Issue.read }
+                        return (decoded, stats)
+                    }.value
+                    guard !protectedSession, !finishing else { return }
+                    guard listVersion == revision, prefs == current else { throw Issue.changed }
+                    guard
+                        let choice = try ArchiveDialog.confirm(
+                            parts: allowed.intersection(archive.parts), stats: summary),
+                        !protectedSession, !finishing
+                    else { return }
+                    guard listVersion == revision, prefs == current else { throw Issue.changed }
+                    resetMonitor()
+                    let data = try await Task.detached(priority: .userInitiated) {
+                        var applied: ArchiveResult?
+                        try context.finish {
+                            applied = try $0.restoreArchive(archive, choice: choice, current: current, existing: groups)
+                        }
+                        guard let applied else { throw Issue.storage }
+                        return applied
+                    }.value
+                    if choice.parts.contains(.settings) { applyArchiveSettings(data.settings) }
+                    if choice.parts.contains(.snippets) {
+                        replaceFolders(data.folders)
+                        folderVersion += 1
+                        savedVersion = folderVersion
+                        snippetError = false
+                    }
+                    if !demo { registerShortcuts() }
+                    savedFilters = data.filters
+                    receive(data.records)
+                    archiveMessage = tr("archive.done", data.added, data.skipped)
+                }
+            } catch Issue.format {
+                archiveMessage = Issue.archiveFormat.localizedDescription
+            } catch Issue.write {
+                archiveMessage = Issue.fileWrite.localizedDescription
+            } catch let error as Issue {
+                archiveMessage = error.localizedDescription
+            } catch {
+                archiveMessage = (export ? Issue.fileWrite : Issue.archiveFormat).localizedDescription
+            }
+        }
     }
 }
