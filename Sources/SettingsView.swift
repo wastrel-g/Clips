@@ -656,23 +656,24 @@ extension SettingsView {
         }
     }
 
-    fileprivate var displayVersion: String {
-        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1"
-        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"
-        return "\(version) (\(build))"
+    static func aboutVersion(_ info: [String: Any]?) -> (label: String, copy: String) {
+        let version = info?["CFBundleShortVersionString"] as? String ?? "—"
+        guard let build = info?["CFBundleVersion"] as? String, !build.isEmpty else { return (version, version) }
+        return (version, "\(version) (\(build))")
     }
+
     @ViewBuilder fileprivate var about: some View {
+        let version = Self.aboutVersion(Bundle.main.infoDictionary)
         Section {
             HStack(spacing: 16) {
                 Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 72, height: 72)
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Clips").font(.title2).fontWeight(.semibold)
-                    Text(tr("version") + displayVersion).foregroundStyle(.secondary).textSelection(
-                        .enabled)
+                    Text(tr("version") + version.label).foregroundStyle(.secondary).textSelection(.enabled)
                 }
                 Spacer()
                 Button {
-                    session.copyVersion(displayVersion)
+                    session.copyVersion(version.copy)
                 } label: {
                     Image(systemName: "doc.on.doc")
                 }

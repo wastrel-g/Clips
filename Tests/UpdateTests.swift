@@ -3,6 +3,12 @@ import Foundation
 
 @MainActor
 func checkReleaseUpdates(_ directory: URL) throws {
+    let about = SettingsView.aboutVersion(["CFBundleShortVersionString": "1.1.0", "CFBundleVersion": "6"])
+    try expect(about.label == "1.1.0", "About shows just the version")
+    try expect(about.copy == "1.1.0 (6)", "Copy version keeps the build for support")
+    let noBuild = SettingsView.aboutVersion(["CFBundleShortVersionString": "1.1.1"])
+    try expect(noBuild.label == "1.1.1" && noBuild.copy == noBuild.label, "no placeholder build")
+
     let signer = Curve25519.Signing.PrivateKey()
     let publicKey = signer.publicKey.rawRepresentation
     let bundleID = "test.Clips"
