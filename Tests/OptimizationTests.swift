@@ -6,6 +6,7 @@ func checkOptimizations(_ directory: URL) throws {
     try checkBodyReuse(directory)
     try checkSearchIndexes()
     try checkDeferredMenu()
+    try checkDefaultHistoryPages()
 }
 
 private func checkBodyReuse(_ directory: URL) throws {
@@ -153,4 +154,48 @@ private func checkDeferredMenu() throws {
     try expect(
         numbered.items.compactMap { $0.representedObject as? Pick } == folder.snippets.map { .snippet($0.id) },
         "loading the rest preserves the first ten rows")
+}
+
+@MainActor
+private func checkDefaultHistoryPages() throws {
+    let domain = "dev.wstrl.Clips.tests." + UUID().uuidString
+    let defaults = try unwrap(UserDefaults(suiteName: domain))
+    defer { defaults.removePersistentDomain(forName: domain) }
+    var p = Preferences()
+    p.maxItems = 150
+    defaults.set(try JSONEncoder().encode(p), forKey: "preferences.v1")
+    let lib = try Library(Vault(key: SymmetricKey(size: .bits256)))
+    for i in 0..<137 { try lib.insert(Payload(text: "Copy \(i)"), prefs: p) }
+    let pinned = try unwrap(lib.records.last?.captureID)
+    try lib.setPinned(true, captureID: pinned, prefs: p)
+    let session = try Session(library: lib, board: .withUniqueName(), defaults: defaults, demo: true)
+    defer { try? session.finish() }
+    let menus = Menus(session)
+    let menu = NSMenu()
+    for startZero in [true, false] {
+        session.prefs.startZero = startZero
+        session.prefs.numericShortcuts = true
+        session.prefs.inlineCount = 0
+        menus.populate(menu, .history)
+        let pages = menu.items.compactMap(\.submenu).filter { $0.delegate != nil }
+        // First pin is separate. Its first nine neighbours must keep their keys.
+        let ready = menu.items.compactMap(\.submenu).flatMap(\.items).filter { !$0.keyEquivalent.isEmpty }
+        try expect(ready.count == 10, "first ten numeric shortcuts exist before opening")
+        try expect(
+            pages.count == 13 && pages.allSatisfy { $0.numberOfItems == 1 }, "defer standard ten-row history pages")
+        var actual = [Pick]()
+        var keys = [String]()
+        for submenu in menu.items.compactMap(\.submenu) {
+            submenu.delegate?.menuNeedsUpdate?(submenu)
+            submenu.delegate?.menuNeedsUpdate?(submenu)
+            for item in submenu.items {
+                if let pick = item.representedObject as? Pick {
+                    actual.append(pick)
+                    if !item.keyEquivalent.isEmpty { keys.append(item.keyEquivalent) }
+                }
+            }
+        }
+        try expect(actual == session.rows(.history).map(\.pick), "pinned and ordinary groups load in order")
+        try expect(keys.joined() == (startZero ? "0123456789" : "1234567890"), "exactly ten ordered keys")
+    }
 }

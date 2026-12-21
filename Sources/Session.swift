@@ -57,12 +57,10 @@ final class Session: NSObject, ObservableObject {
     var persistentProblem: String? {
         if readOnly { return Issue.recovery.errorDescription }
         if policyFailed {
-            return localized(
-                "Очистка и лимиты не применены. Повторите в настройках истории",
-                "Cleanup and limits pending. Retry in History settings")
+            return tr("cleanup.and.limits.pending.retry.in")
         }
-        if clearFailed { return localized("Не удалось очистить историю", "History cleanup failed") }
-        if snippetError { return localized("Изменения шаблонов не сохранены", "Snippet changes not saved") }
+        if clearFailed { return tr("history.cleanup.failed") }
+        if snippetError { return tr("snippet.changes.not.saved") }
         return writeProblem
     }
     var statusText: String? { message ?? persistentProblem }
@@ -122,6 +120,7 @@ final class Session: NSObject, ObservableObject {
     private var muted = false
     @Published private(set) var pendingPaste = false
     @Published private(set) var pasteQueue: PasteQueue?
+    private(set) var copyPanel: CopyPanel?
     var batchNotice: ((String?) -> Void)?
     var target: pid_t? { NSWorkspace.shared.frontmostApplication?.processIdentifier }
     var activeApp: String? { NSWorkspace.shared.frontmostApplication?.bundleIdentifier }
@@ -350,6 +349,7 @@ final class Session: NSObject, ObservableObject {
             if save { try library.saveFolders(copy) }
             if clear { try library.deleteCopies(library.unpinnedCaptures) }
         }
+        copyPanel?.close()
         finishing = true
         cancelQueue()
         pauseTimer?.invalidate()
@@ -378,6 +378,10 @@ final class Session: NSObject, ObservableObject {
             defaults?.set(data, forKey: "preferences.v1")
         }
         Language.current = p.language
+        if p.language != old.language {
+            copyPanel?.refreshLanguage()
+            if !keyErrors.isEmpty { registerShortcuts() }
+        }
         if p != old { listVersion &+= 1 }
         if p.theme != old.theme { applyAppearance() }
         if old.sort != p.sort || old.maxItems != p.maxItems || old.maxSize != p.maxSize || old.protect != p.protect {
@@ -392,6 +396,8 @@ final class Session: NSObject, ObservableObject {
         } else if p.enabled != old.enabled || p.screenshots != old.screenshots
             || p.skipUnattributedScreenshots != old.skipUnattributedScreenshots
         {
+            cancelQueue()
+            copyPanel?.close()
             // Changes to allowed formats are not a new privacy boundary. Preserve an unread copy.
             captureEpoch &+= 1
             retryWrite = nil
@@ -414,9 +420,11 @@ final class Session: NSObject, ObservableObject {
 
     private func receive(_ records: [Clip]) {
         history = prefs.protect ? records.filter { !$0.hidden } : records
-        if let pasteQueue, !Set(pasteQueue.remaining).isSubset(of: history.map(\.captureID)) {
+        if let pasteQueue, pasteQueue.snapshots.isEmpty,
+            !Set(pasteQueue.order.dropFirst(pasteQueue.position)).isSubset(of: history.map(\.captureID))
+        {
             cancelQueue()
-            batchNotice?(localized("Запись изменилась. Очередь отменена", "An item changed. Queue canceled."))
+            batchNotice?(tr("an.item.changed.queue.canceled"))
         }
         if let pendingRemoval, !history.contains(where: { $0.captureID == pendingRemoval }) {
             self.pendingRemoval = nil
@@ -472,7 +480,7 @@ final class Session: NSObject, ObservableObject {
         let picker = NSOpenPanel()
         picker.canChooseDirectories = true
         picker.canChooseFiles = false
-        picker.prompt = localized("Сохранить копию", "Save copy")
+        picker.prompt = tr("save.copy")
         guard picker.runModal() == .OK, let destination = picker.url else { return }
         let url = destination.appendingPathComponent("Clips-Recovered-\(UUID().uuidString).sqlite")
         store.perform(
@@ -517,9 +525,7 @@ final class Session: NSObject, ObservableObject {
             updatePermissions()
         } catch {
             notify(
-                localized(
-                    "Для запуска при входе переместите Clips в «Программы» и повторите попытку",
-                    "Move Clips into Applications and retry changing the login item"))
+                tr("move.clips.into.applications.and.retry"))
         }
     }
     var showsPasteSettings: Bool {
@@ -532,21 +538,19 @@ final class Session: NSObject, ObservableObject {
         if #available(macOS 15.4, *), let pane = URL(string: root + "?Privacy_Pasteboard"), open(pane) { return }
         if let page = URL(string: root) { _ = open(page) }
         notify(
-            localized(
-                "В системных настройках найдите «Вставка из других приложений»",
-                "Find Paste from Other Apps in System Settings"))
+            tr("find.paste.from.other.apps.in"))
     }
     func copyVersion(_ version: String) {
         do { try monitor.write(Payload(text: "Clips " + version), to: board, localOnly: true) } catch { report(error) }
     }
     private var pastePermissionPane: String {
         if #available(macOS 27.3, *) {
-            return localized("Обход защиты системы и приложений", "System & App Protection Override")
+            return tr("system.app.protection.override")
         }
         if #available(macOS 27, *) {
-            return localized("Управление устройством и доступ к данным", "Device Control and Data Access")
+            return tr("device.control.and.data.access")
         }
-        return localized("Универсальный доступ", "Accessibility")
+        return tr("accessibility")
     }
     func accessibilitySettings(open: (URL) -> Bool = { NSWorkspace.shared.open($0) }) {
         // A prompt alone may never appear, especially after an earlier request.
@@ -554,9 +558,7 @@ final class Session: NSObject, ObservableObject {
         if let page = URL(string: privacy + "?Privacy_Accessibility"), open(page) { return }
         if let parent = URL(string: privacy) { _ = open(parent) }
         notify(
-            localized(
-                "В системных настройках откройте «Конфиденциальность и безопасность», затем «\(pastePermissionPane)»",
-                "In System Settings, open Privacy & Security and select \(pastePermissionPane)"))
+            tr("in.system.settings.open.privacy.security", pastePermissionPane))
     }
     func maintain() {
         if let time = clearDeadline, time <= Date(), !clearing, !clearFailed { clear(scheduled: true) }
@@ -625,6 +627,7 @@ final class Session: NSObject, ObservableObject {
         if recordingUnavailable != !started { recordingUnavailable = !started }
     }
     func resetMonitor() {
+        copyPanel?.close()
         captureEpoch &+= 1
         cancelQueue()
         forgetDeletion()
@@ -661,6 +664,10 @@ final class Session: NSObject, ObservableObject {
             if let payload = try sample.sample(board, active: demo ? nil : activeApp, prefs: prefs, suspended: blocked),
                 captureEpoch == epoch, !blocked
             {
+                if pasteQueue?.collecting == true {
+                    do { try pasteQueue?.append(payload, prefs: prefs) } catch { batchError(error) }
+                    refreshUI?()
+                }
                 add(payload, boardVersion: sample.count)
             }
         } catch { if captureEpoch == epoch { report(error) } }
@@ -790,7 +797,7 @@ final class Session: NSObject, ObservableObject {
                         report(error)
                         return
                     }
-                    writeProblem = localized("Копия не сохранена. Повторите запись", "Copy not saved. Retry saving")
+                    writeProblem = tr("copy.not.saved.retry.saving")
                     retryWrite = (boardVersion, epoch, app, attempt)
                     if attempt < 2 {
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6 * Double(attempt + 1)) { [weak self] in
@@ -832,6 +839,36 @@ final class Session: NSObject, ObservableObject {
             }
         }
     }
+    func openCopy(_ clip: Clip, action: CopyAction, pid: pid_t?) {
+        guard !blocked, !pendingPaste, clip.canGroup(prefs), copyPanel == nil else { return }
+        let capture = clip.captureID
+        let count = board.changeCount
+        let epoch = captureEpoch
+        let panel = CopyPanel(action)
+        copyPanel = panel
+        panel.dismissed = { [weak self] in self?.copyPanel = nil }
+        panel.accept = { [weak self] text, copyOnly in
+            guard let self, !blocked, epoch == captureEpoch,
+                history.contains(where: { $0.captureID == capture && $0.canGroup(self.prefs) })
+            else { throw Issue.missing }
+            guard !pendingPaste else { throw Issue.busy }
+            guard !text.isEmpty else { throw Issue.noText }
+            guard text.utf8.count <= prefs.itemSize * mebibyte else { throw Issue.tooLarge }
+            guard count == board.changeCount else { throw Issue.changed }
+            if !copyOnly && !demo && pid != target { throw Issue.target }
+            _ = try deliver(Payload(text: text), to: pid, count: count, copyOnly: copyOnly || !action.editing)
+        }
+        store.perform(
+            { lib in
+                guard lib.records.contains(where: { $0.captureID == capture }) else { throw Issue.missing }
+                return try lib.payload(clip.id)
+            },
+            completion: { [weak self, weak panel] result in
+                guard let self, let panel, copyPanel === panel, !blocked else { return }
+                do { panel.show(try result.get(), prefs: prefs) } catch { panel.fail(error) }
+            })
+    }
+
     func copyImageText(_ id: UUID, index: Int) {
         guard !blocked, !pendingPaste, prefs.ocr, prefs.enabled.contains(.image),
             let row = history.first(where: { $0.id == id }), !row.hidden,
@@ -907,17 +944,14 @@ final class Session: NSObject, ObservableObject {
         canUndoDeletion = false
     }
     private var removalMessage: String {
-        localized(
-            "После вставки подтвердите удаление в меню Clips", "After pasting, confirm deletion in the Clips menu")
+        tr("after.pasting.confirm.deletion.in.the")
     }
     private func confirmPermanentRemoval() -> Bool {
         let alert = NSAlert()
-        alert.messageText = localized("Удалить запись без возможности отмены?", "Permanently delete this item?")
-        alert.informativeText = localized(
-            "Для конфиденциальных и больших записей отмена недоступна",
-            "Confidential and large items can’t be restored.")
-        alert.addButton(withTitle: localized("Отменить", "Cancel")).keyEquivalent = "\u{1B}"
-        alert.addButton(withTitle: localized("Удалить", "Delete")).hasDestructiveAction = true
+        alert.messageText = tr("permanently.delete.this.item")
+        alert.informativeText = tr("confidential.and.large.items.can.t")
+        alert.addButton(withTitle: tr("action.cancel")).keyEquivalent = "\u{1B}"
+        alert.addButton(withTitle: tr("delete")).hasDestructiveAction = true
         return alert.runModal() == .alertSecondButtonReturn
     }
 
@@ -977,6 +1011,7 @@ final class Session: NSObject, ObservableObject {
         guard !readOnly, !clearing else { return }
         cancelQueue()
         forgetDeletion()
+        copyPanel?.close()
         clearing = true
         pasteEpoch &+= 1
         if !scheduled {
@@ -1027,7 +1062,7 @@ extension Session {
         var owners = [KeyChord: String]()
         func register(_ id: String, _ name: String, _ key: KeyChord) {
             if let owner = owners[key] {
-                keyErrors[id] = localized("Сочетание занято. \(owner)", "Shortcut in use by \(owner)")
+                keyErrors[id] = tr("shortcut.in.use.by", owner)
                 return
             }
             owners[key] = name
@@ -1036,62 +1071,93 @@ extension Session {
         for (id, name) in KeyChord.actions {
             if let key = prefs.shortcuts[id] { register(id, name, key) }
         }
-        for folder in folders where folder.enabled {
-            if let key = folder.shortcut { register(folder.hotKeyID, folder.displayName, key) }
-        }
+        for (id, name, key) in bindings(folders) { register(id, name, key) }
         if prefs.icon == .hidden && hotKeys?.isActive("settings") != true { prefs.icon = .normal }
+    }
+
+    private func bindings(_ list: [Folder]) -> [(String, String, KeyChord)] {
+        var result = [(String, String, KeyChord)]()
+        for folder in list where folder.enabled {
+            if let key = folder.shortcut { result.append((folder.hotKeyID, folder.displayName, key)) }
+            for item in folder.snippets where item.enabled {
+                if let key = item.shortcut { result.append((item.hotKeyID, item.name, key)) }
+            }
+        }
+        return result
+    }
+
+    private func snippetPosition(_ id: String) -> (Int, Int)? {
+        guard id.hasPrefix("snippet."), let uuid = UUID(uuidString: String(id.dropFirst(8))) else { return nil }
+        for i in folders.indices {
+            if let j = folders[i].snippets.firstIndex(where: { $0.id == uuid }) { return (i, j) }
+        }
+        return nil
+    }
+
+    func shortcut(for id: String) -> KeyChord? {
+        if let (i, j) = snippetPosition(id) { return folders[i].snippets[j].shortcut }
+        return prefs.shortcuts[id] ?? folders.first(where: { $0.hotKeyID == id })?.shortcut
     }
 
     func shortcutOwner(_ key: KeyChord, except id: String) -> String? {
         if let action = KeyChord.actions.first(where: { $0.0 != id && prefs.shortcuts[$0.0] == key }) {
             return action.1
         }
-        return folders.first { $0.hotKeyID != id && $0.enabled && $0.shortcut == key }?.displayName
+        return bindings(folders).first { $0.0 != id && $0.2 == key }?.1
     }
 
     func setShortcut(_ id: String, chord: KeyChord?) throws {
-        guard !readOnly, !finishing else { throw Issue.recovery }
+        guard !readOnly, !finishing, !transferring else { throw Issue.recovery }
         if id == "settings", chord == nil { throw Issue.shortcut }
-        if id == "nextPaste", let chord, chord.flags == KeyChord.cmd, chord.code == PasteTarget.pasteKeyCode() {
-            throw Issue.shortcut
+        if let chord {
+            guard chord.validForRegistration else { throw Issue.shortcut }
+            if shortcutOwner(chord, except: id) != nil { throw Issue.duplicate }
         }
-        if let chord,
-            prefs.shortcuts.contains(where: { $0.key != id && $0.value == chord })
-                || folders.contains(where: { $0.enabled && $0.hotKeyID != id && $0.shortcut == chord })
-        {
-            throw Issue.duplicate
-        }
-        let active = folders.first { $0.hotKeyID == id }?.enabled ?? true
-        if active { try hotKeys?.assign(id, chord) }
-        keyErrors[id] = nil
-        if let index = folders.firstIndex(where: { $0.hotKeyID == id }) {
-            var next = folders
-            next[index].shortcut = chord
+        var next = folders
+        if let (i, j) = snippetPosition(id) {
+            if next[i].enabled && next[i].snippets[j].enabled { try hotKeys?.assign(id, chord) }
+            next[i].snippets[j].shortcut = chord
+            updateFolders(next)
+        } else if let i = folders.firstIndex(where: { $0.hotKeyID == id }) {
+            if next[i].enabled { try hotKeys?.assign(id, chord) }
+            next[i].shortcut = chord
             updateFolders(next)
         } else {
+            guard KeyChord.actions.contains(where: { $0.0 == id }) else { throw Issue.missing }
+            try hotKeys?.assign(id, chord)
             prefs.shortcuts[id] = chord
         }
+        keyErrors[id] = nil
     }
 
     func updateFolders(_ value: [Folder], delay: Bool = false) {
         guard !transferring, !finishing, !readOnly, folders != value else { return }
-        let oldIDs = Set(folders.filter(\.enabled).map(\.hotKeyID))
-        let newIDs = Set(value.filter(\.enabled).map(\.hotKeyID))
-        for key in oldIDs.subtracting(newIDs) {
+        let old = bindings(folders)
+        let new = bindings(value)
+        let active = Set(new.map { $0.0 })
+        for (key, _, _) in old where !active.contains(key) {
             try? hotKeys?.assign(key, nil)
             keyErrors[key] = nil
         }
-        for folder in value where folder.enabled && folder.shortcut != nil && !oldIDs.contains(folder.hotKeyID) {
-            if let key = folder.shortcut, let owner = shortcutOwner(key, except: folder.hotKeyID) {
-                keyErrors[folder.hotKeyID] = localized("Сочетание занято. \(owner)", "Shortcut in use by \(owner)")
+        folders = value
+        let previous = Dictionary(old.map { ($0.0, $0.2) }, uniquingKeysWith: { a, _ in a })
+        var owners = [KeyChord: String]()
+        for (id, name) in KeyChord.actions {
+            if let chord = prefs.shortcuts[id] { owners[chord] = name }
+        }
+        for (id, name, key) in new where previous[id] == key && keyErrors[id] == nil { owners[key] = name }
+        for (id, name, key) in new where previous[id] != key || keyErrors[id] != nil {
+            if let owner = owners[key] {
+                keyErrors[id] = tr("shortcut.in.use.by", owner)
                 continue
             }
             do {
-                try hotKeys?.assign(folder.hotKeyID, folder.shortcut)
-                keyErrors[folder.hotKeyID] = nil
-            } catch { keyErrors[folder.hotKeyID] = error.localizedDescription }
+                guard key.validForRegistration else { throw Issue.shortcut }
+                try hotKeys?.assign(id, key)
+                owners[key] = name
+                keyErrors[id] = nil
+            } catch { keyErrors[id] = error.localizedDescription }
         }
-        folders = value
         folderVersion += 1
         saveTask?.cancel()
         if delay {
@@ -1126,12 +1192,6 @@ extension Session {
             })
     }
 
-    func importFolders(_ imported: [Folder], keepDuplicates: Bool = false) {
-        let merge = FolderMerge(
-            existing: folders, incoming: imported, shortcuts: prefs.shortcuts, keepDuplicates: keepDuplicates)
-        updateFolders(merge.folders)
-        refreshUI?()
-    }
     func snippet(_ id: UUID) -> Snippet? {
         for folder in folders where folder.enabled {
             if let item = folder.snippets.first(where: { $0.id == id && $0.enabled }) { return item }
@@ -1262,9 +1322,7 @@ extension Session {
                                     notify(removalMessage)
                                 } else {
                                     notify(
-                                        localized(
-                                            "Автовставка недоступна. Нажмите ⌘V. Запись сохранена",
-                                            "Automatic paste unavailable. Press ⌘V. Item kept in history."))
+                                        tr("automatic.paste.unavailable.press.v.item"))
                                 }
                             } else {
                                 let now = prefs
@@ -1377,7 +1435,7 @@ extension Session {
             pendingRemoval = nil
             let result = try deliver(body, to: pid, count: count, copyOnly: copyOnly)
             if result != .sent && !copyOnly {
-                batchNotice?(localized("Текст в буфере. Нажмите ⌘V", "Text copied. Press ⌘V."))
+                batchNotice?(tr("text.copied.press.v"))
             }
         }
     }
@@ -1395,37 +1453,104 @@ extension Session {
         nextPaste(pid: pid)
     }
 
-    func nextPaste(pid: pid_t?, confirmSwitch: Bool = false) {
-        guard var queue = pasteQueue, let capture = queue.remaining.first else { return }
-        guard pid == queue.destination || confirmSwitch else {
+    func beginCollection() {
+        guard !blocked, !pendingPaste, pasteQueue == nil else { return }
+        poll()
+        guard !blocked else { return }
+        var queue = PasteQueue([], destination: nil)
+        queue.collecting = true
+        pasteQueue = queue
+        refreshUI?()
+    }
+
+    func finishCollection() {
+        guard pasteQueue?.collecting == true else { return }
+        poll()
+        guard pasteQueue?.total ?? 0 > 0 else {
+            cancelQueue()
+            return
+        }
+        pasteQueue?.collecting = false
+        refreshUI?()
+    }
+
+    func nextPaste(pid: pid_t?, confirmSwitch: Bool = false, step: QueueStep = .next) {
+        guard var queue = pasteQueue, !queue.collecting, !pendingPaste, !protectedSession, !finishing else { return }
+        guard !queue.changed(pid) || confirmSwitch else {
             batchError(Issue.queueTarget)
             return
         }
-        guard !pendingPaste else { return }
-        readBatch([capture], separator: nil) { [weak self] body, count in
-            guard let self, pasteQueue == queue else { return }
+        let original = queue
+        switch step {
+        case .back:
+            guard queue.position > 0 else { return }
+            queue.position -= 1
+        case .repeatCurrent: break
+        case .skip:
+            if queue.position + 1 == queue.total {
+                cancelQueue()
+                return
+            }
+            queue.position += 1
+            queue.prepared = false
+            pasteQueue = queue
+            refreshUI?()
+            return
+        case .next:
+            if queue.atEnd {
+                cancelQueue()
+                return
+            }
+            if queue.prepared { queue.position += 1 }
+        }
+        let capture = queue.order[queue.position]
+        let send: (Payload, Int) throws -> Void = { [weak self] body, count in
+            guard let self, pasteQueue == original else { return }
             guard demo || pid == target else { throw Issue.target }
             pendingRemoval = nil
             let result = try deliver(body, to: pid, count: count, copyOnly: false)
-            guard pasteQueue == queue else { return }
+            guard pasteQueue == original else { return }
             if result == .failedToSend {
-                batchNotice?(
-                    localized("Вставка не подтверждена. Повторите шаг", "Paste not confirmed. Retry this step."))
+                batchNotice?(tr("paste.not.confirmed.retry.this.step"))
                 return
             }
-            let step = queue.progress
             queue.destination = pid
-            queue.remaining.removeFirst()
-            pasteQueue = queue.remaining.isEmpty ? nil : queue
+            queue.prepared = true
+            // A successful write only prepares the clipboard. Keep even the last
+            // step available for correction until the user finishes explicitly.
+            pasteQueue = queue
+            let step = queue.progress
             let feedback =
                 result == .sent
-                ? localized("Отправлено \(step)", "Sent \(step)")
-                : localized("В буфере \(step). Нажмите ⌘V", "Copied \(step). Press ⌘V.")
+                ? tr("sent", step)
+                : tr("copied.press.v", step)
             let shortcut = keyErrors["nextPaste"] == nil ? prefs.shortcuts["nextPaste"]?.label : nil
-            let next = shortcut ?? localized("в Clips", "in Clips")
+            let next = shortcut ?? tr("in.clips")
             refreshUI?()
-            batchNotice?(
-                queue.remaining.isEmpty ? feedback : feedback + localized("  ·  Далее \(next)", "  ·  Next \(next)"))
+            batchNotice?(queue.atEnd ? feedback : feedback + tr("queue.next.hint", next))
+        }
+        if let body = queue.snapshots[capture] {
+            guard !blocked, !body.concealed, !prefs.excludes(body.source), !(prefs.excludeRemote && body.remote)
+            else {
+                batchError(Issue.privacy)
+                return
+            }
+            let count = board.changeCount
+            let epoch = captureEpoch
+            pendingPaste = true
+            store.perform(
+                { _ in
+                    guard body.filesAvailable else { throw Issue.unavailableFile }
+                    return body
+                },
+                completion: { [weak self] result in
+                    guard let self else { return }
+                    pendingPaste = false
+                    guard !blocked, captureEpoch == epoch, pasteQueue == original else { return }
+                    do { try send(result.get(), count) } catch { batchError(error) }
+                })
+        } else {
+            readBatch([capture], separator: nil, completion: send)
         }
     }
 
@@ -1443,13 +1568,11 @@ extension Session {
         guard let item = history.first(where: { $0.id == id }), !item.hidden, !protectedSession else { return }
         let alert = NSAlert()
         alert.messageText = Issue.unavailableFile.localizedDescription
-        alert.informativeText = localized(
-            "Запись осталась в истории. Можно скопировать путь или выбрать другой файл для буфера.",
-            "The item is still in history. Copy its path or choose another file for the clipboard.")
-        alert.addButton(withTitle: localized("Скопировать путь", "Copy path"))
-        alert.addButton(withTitle: localized("Выбрать другой файл", "Choose another file"))
-        alert.addButton(withTitle: localized("Удалить из истории", "Delete from history")).hasDestructiveAction = true
-        alert.addButton(withTitle: localized("Отмена", "Cancel")).keyEquivalent = "\u{1B}"
+        alert.informativeText = tr("the.item.is.still.in.history")
+        alert.addButton(withTitle: tr("copy.path"))
+        alert.addButton(withTitle: tr("choose.another.file"))
+        alert.addButton(withTitle: tr("delete.from.history")).hasDestructiveAction = true
+        alert.addButton(withTitle: tr("cancel")).keyEquivalent = "\u{1B}"
         NSApp.bringClipsForward()
         let response = alert.runModal()
         guard !protectedSession, history.contains(where: { $0.id == id }) else { return }
@@ -1475,23 +1598,18 @@ extension Session {
         picker.canChooseFiles = true
         picker.canChooseDirectories = false
         picker.allowsMultipleSelection = false
-        picker.prompt = localized("Выбрать", "Choose")
-        picker.message = localized(
-            "Закройте Clipy и выберите файл базы\nClips откроет базу только для чтения",
-            "Quit Clipy and choose its database file\nClips opens the database for reading only")
+        picker.prompt = tr("choose")
+        picker.message = tr("quit.clipy.and.choose.its.database")
         if let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
             picker.directoryURL = support.appendingPathComponent("com.clipy-app.Clipy", isDirectory: true)
         }
         guard picker.runModal() == .OK, let url = picker.url else { return }
         let choice = NSAlert()
-        choice.messageText = localized("Перенос из Clipy", "Import from Clipy")
-        choice.informativeText = localized(
-            "Отключённые шаблоны останутся выключенными\nВ истории могут быть пароли без защитной метки\nClips добавит только те записи, для которых есть место",
-            "Disabled snippets stay disabled\nOld history may contain unmarked passwords\nOnly items that fit will be added to Clips"
-        )
-        choice.addButton(withTitle: localized("Только шаблоны", "Snippets only"))
-        choice.addButton(withTitle: localized("С историей", "Include history"))
-        choice.addButton(withTitle: localized("Отмена", "Cancel")).keyEquivalent = "\u{1B}"
+        choice.messageText = tr("import.from.clipy")
+        choice.informativeText = tr("disabled.snippets.stay.disabled.old.history")
+        choice.addButton(withTitle: tr("snippets.only"))
+        choice.addButton(withTitle: tr("include.history"))
+        choice.addButton(withTitle: tr("cancel")).keyEquivalent = "\u{1B}"
         let result = choice.runModal()
         guard result == .alertFirstButtonReturn || result == .alertSecondButtonReturn else { return }
         migrate(from: url, includingHistory: result == .alertSecondButtonReturn)
@@ -1521,16 +1639,11 @@ extension Session {
                     folderVersion += 1
                     savedVersion = folderVersion
                     snippetError = false
-                    var message = localized(
-                        "Папок добавлено  \(transfer.folderCount)", "Folders added  \(transfer.folderCount)")
+                    var message = tr("folders.added", transfer.folderCount)
                     if includingHistory {
-                        message += localized(
-                            "\nЗаписей добавлено  \(transfer.historyCount)\nПропущено  \(transfer.skipped)",
-                            "\nHistory items added  \(transfer.historyCount)\nSkipped  \(transfer.skipped)")
+                        message += tr("history.items.added.skipped", transfer.historyCount, transfer.skipped)
                         if transfer.skipped != 0 {
-                            message += localized(
-                                "\nClips проверяет повторы, лимиты, форматы и метки приватности",
-                                "\nClips checks duplicates, limits, formats and privacy markers")
+                            message += tr("clips.checks.duplicates.limits.formats.and")
                         }
                     }
                     transferMessage = message

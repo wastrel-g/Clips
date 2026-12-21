@@ -27,7 +27,7 @@ To find a link you copied earlier, press <kbd>⇧⌘V</kbd> and type part of the
 2. Drag Clips onto the Applications folder on the right, or press <kbd>Return</kbd>.
 3. Open Clips from Applications. A clipboard icon will appear in the menu bar.
 
-The installer follows your Mac’s language and keeps any existing copy in place. Clips supports English and Russian.
+The installer follows your Mac’s language and keeps any existing copy in place. Clips 1.1 supports English, Russian, German, Italian, Japanese, Ukrainian, Brazilian Portuguese and Simplified Chinese. Choose a language in General or follow macOS.
 
 **In-app updates** are available from version 1.0.2. Open **About** and click **Check for Updates**. In 1.0.2 click **Download Update**. From 1.0.3 click **Install and Restart**. Both buttons install the update and reopen Clips. You can also enable [daily background updates](docs/README.en.md#updating-clips).
 
@@ -38,6 +38,8 @@ Allow clipboard reading if macOS asks. To set up [automatic paste](docs/README.e
 The app and installer are signed locally without a Developer ID certificate or Apple notarization. See [Apple’s guidance on unverified apps](https://support.apple.com/guide/mac-help/mh40616/mac) if macOS displays a warning. The [release page](https://github.com/wastrel-g/Clips/releases/latest) includes SHA-256 checksums and a standalone app archive.
 
 ## Search and snippets
+
+In Clips 1.1, press <kbd>⌘F</kbd> in search to filter history by app, type or date. Right-click a result to edit a copy or read a QR code. You can also [collect consecutive copies into a queue](docs/README.en.md#working-with-several-items) and assign a shortcut to an individual snippet.
 
 | Shortcut | Action |
 | --- | --- |

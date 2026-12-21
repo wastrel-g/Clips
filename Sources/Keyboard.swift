@@ -22,6 +22,25 @@ extension NSEvent.ModifierFlags {
 }
 
 extension KeyChord {
+    @MainActor var validForRegistration: Bool {
+        guard code < 128, flags & (Self.cmd | Self.ctrl | Self.opt) != 0,
+            flags & ~(Self.cmd | Self.ctrl | Self.opt | Self.shift) == 0
+        else { return false }
+        if flags == Self.cmd && (code == PasteTarget.pasteKeyCode() || [12, 48, 49].contains(code)) { return false }
+        return !(flags == (Self.cmd | Self.opt) && code == 53)
+    }
+
+    @MainActor var reservedBySystem: Bool {
+        var list: Unmanaged<CFArray>?
+        guard CopySymbolicHotKeys(&list) == noErr, let rows = list?.takeRetainedValue() as? [[String: Any]] else {
+            return false
+        }
+        return rows.contains {
+            $0[kHISymbolicHotKeyEnabled as String] as? Bool == true
+                && $0[kHISymbolicHotKeyCode as String] as? UInt32 == code
+                && $0[kHISymbolicHotKeyModifiers as String] as? UInt32 == flags
+        }
+    }
     var modifiers: NSEvent.ModifierFlags {
         var value: NSEvent.ModifierFlags = []
         if flags & Self.cmd != 0 { value.insert(.command) }
@@ -34,17 +53,17 @@ extension KeyChord {
         let normal = [
             "A", "S", "D", "F", "H", "G", "Z", "X", "C", "V", "§", "B", "Q", "W", "E", "R",
             "Y", "T", "1", "2", "3", "4", "6", "5", "=", "9", "7", "-", "8", "0", "]", "O", "U", "[", "I", "P",
-            "↩", "L", "J", "'", "K", ";", "\\", ",", "/", "N", "M", ".", "⇥", "Space", "\u{0060}", "⌫",
+            "↩", "L", "J", "'", "K", ";", "\\", ",", "/", "N", "M", ".", "⇥", tr("space"), "\u{0060}", "⌫",
         ]
         if code < 48, code != 36, Thread.isMainThread, let symbol = commandSymbol() { return symbol }
         if code < normal.count { return normal[Int(code)] }
         let keypad: [UInt32: String] = [
-            65: ".", 67: "×", 69: "+", 71: "Clear", 75: "/", 76: "↩", 78: "−", 81: "=", 82: "0", 83: "1", 84: "2",
+            65: ".", 67: "×", 69: "+", 71: tr("clear"), 75: "/", 76: "↩", 78: "−", 81: "=", 82: "0", 83: "1", 84: "2",
             85: "3", 86: "4", 87: "5", 88: "6", 89: "7", 91: "8", 92: "9",
         ]
-        if let key = keypad[code] { return localized("Цифр. ", "Num ") + key }
+        if let key = keypad[code] { return tr("num") + key }
         let symbols: [UInt32: String] = [
-            53: "⎋", 64: "F17", 79: "F18", 80: "F19", 90: "F20", 106: "F16", 114: "Help", 93: "¥", 94: "_", 95: ",",
+            53: "⎋", 64: "F17", 79: "F18", 80: "F19", 90: "F20", 106: "F16", 114: "?", 93: "¥", 94: "_", 95: ",",
             102: "英数", 104: "かな",
             122: "F1", 120: "F2", 99: "F3", 118: "F4", 96: "F5", 97: "F6", 98: "F7", 100: "F8",
             101: "F9", 109: "F10", 103: "F11", 111: "F12", 105: "F13", 107: "F14", 113: "F15",
@@ -119,7 +138,7 @@ final class HotKeys {
         }
         guard let entry = registered.first(where: { $0.value.id == id }) else { return }
         // A held global shortcut must not pour the entire queue into one field.
-        if entry.key == "nextPaste" {
+        if entry.key == "nextPaste" || entry.key.hasPrefix("snippet.") {
             guard heldQueueKey != id else { return }
             heldQueueKey = id
         }
@@ -129,7 +148,7 @@ final class HotKeys {
     func assign(_ action: String, _ chord: KeyChord?) throws {
         if registered[action]?.chord == chord { return }
         if let chord {
-            guard chord.code < 128, chord.flags & (KeyChord.cmd | KeyChord.ctrl | KeyChord.opt) != 0 else {
+            guard chord.validForRegistration, !chord.reservedBySystem else {
                 throw Issue.shortcut
             }
             if registered.contains(where: { $0.key != action && $0.value.chord == chord }) { throw Issue.duplicate }

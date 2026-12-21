@@ -31,6 +31,7 @@ func checkMedia(_ directory: URL) throws {
     try expect(Media.preview(Data([1, 2, 3])) == nil, "invalid image")
     let text = try unwrap(Media.recognize(image))
     try expect(text.uppercased().contains("SAMPLE"), "local Vision recognition")
+    try checkEmptyOCR()
     var p = Preferences()
     var body = Payload([[Flavor(BoardType.png.rawValue, image)]])
     try expect(Media.image(body, prefs: p) == image, "image detection")
@@ -147,4 +148,37 @@ private func checkDelayedScreenshot(_ directory: URL, _ image: Data) throws {
     try image.write(to: path, options: .atomic)
     RunLoop.main.run(until: Date().addingTimeInterval(0.5))
     try expect(captured == 2 && attempts == 4, "stopping the watcher cancels delayed retries")
+}
+
+private func checkEmptyOCR() throws {
+    let bitmap = try unwrap(
+        NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: 1200, pixelsHigh: 300, bitsPerSample: 8, samplesPerPixel: 4,
+            hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
+    let pixels = try unwrap(bitmap.bitmapData)
+    pixels.initialize(repeating: 255, count: bitmap.bytesPerRow * bitmap.pixelsHigh)
+    let data = try unwrap(bitmap.representation(using: .png, properties: [:]))
+    let source = Payload([[Flavor(BoardType.png.rawValue, data)]])
+    let p = Preferences()
+    let images = Media.images(source, prefs: p)
+    let empty = try unwrap(images.recognizeAll())
+    try expect(empty.isEmpty, "successful OCR with no text is different from an error")
+    let broken = Media.Images(entries: [(0, data), (1, Data([1, 2, 3]))], objectCount: 2)
+    try expect(broken.recognizeAll() == nil, "partial failure must not cache an empty result")
+    try expect(Media.Images(entries: [], objectCount: 0).recognizeAll() == nil, "no scan, no result")
+    let vault = try Vault(key: SymmetricKey(size: .bits256))
+    let l = try Library(vault)
+    let revision = try unwrap(images.revision)
+    let id = try unwrap(l.insert(source, prefs: p, revision: revision))
+    try l.recognize(id, text: empty, prefs: p, revision: revision)
+    let restored = try Library(vault)
+    try restored.insert(source, prefs: p, revision: revision)
+    try expect(restored.records.first?.recognized == "", "negative result survives duplicate and reopen")
+    try restored.clearDerived()
+    try expect(restored.records.first?.recognized == nil, "clearing OCR re-enables lookup")
+    let readded = try unwrap(restored.insert(source, prefs: p, revision: revision))
+    try restored.recognize(readded, text: empty, prefs: p, revision: revision)
+    try expect(restored.records.first?.recognized == "", "successful second scan is cached")
+    try restored.insert(source, prefs: p, revision: Data([1]))
+    try expect(restored.records.first?.recognized == nil, "revision change re-enables lookup")
 }

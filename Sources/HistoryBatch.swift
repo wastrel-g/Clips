@@ -5,12 +5,12 @@ enum JoinSeparator: Int, CaseIterable {
 
     var title: String {
         switch self {
-        case .line: return localized("Новая строка", "New line")
-        case .paragraph: return localized("Пустая строка", "Blank line")
-        case .space: return localized("Пробел", "Space")
-        case .comma: return localized("Запятая", "Comma")
-        case .tab: return localized("Табуляция", "Tab")
-        case .none: return localized("Без разделителя", "No separator")
+        case .line: return tr("new.line")
+        case .paragraph: return tr("blank.line")
+        case .space: return tr("space")
+        case .comma: return tr("comma")
+        case .tab: return tr("tab")
+        case .none: return tr("no.separator")
         }
     }
 
@@ -26,20 +26,48 @@ enum JoinSeparator: Int, CaseIterable {
     }
 }
 
-/// Keep capture identities only. Row numbers, sort order and the matching rows may all change.
+/// Manual selections refer to exact captures. Collected copies have independent, ephemeral
+/// identities so replacing a duplicate in history never changes a pending form field.
 struct PasteQueue: Equatable {
-    var remaining: ArraySlice<UUID>
-    let total: Int
+    let id = UUID()
+    private(set) var order: [UUID]
+    private(set) var snapshots = [UUID: Payload]()
+    private(set) var bytes = 0
+    var collecting = false
     var destination: pid_t?
+    var position = 0
+    var prepared = false
+    var total: Int { order.count }
+    var remaining: ArraySlice<UUID> { order.dropFirst(position + (prepared ? 1 : 0)) }
+    var progress: String { "\(position + 1)/\(total)" }
+    var atEnd: Bool { prepared && remaining.isEmpty }
+    var unbound: Bool { !snapshots.isEmpty && destination == nil && !prepared }
+    func changed(_ pid: pid_t?) -> Bool { !unbound && destination != pid }
 
     init(_ copies: [UUID], destination: pid_t?) {
-        remaining = copies[...]
-        total = copies.count
+        order = copies
         self.destination = destination
     }
 
-    var progress: String { "\(total - remaining.count + 1)/\(total)" }
+    mutating func append(_ body: Payload, prefs: Preferences) throws {
+        guard collecting, !body.concealed, !prefs.excludes(body.source), !(prefs.excludeRemote && body.remote) else {
+            return
+        }
+        let size = body.byteCount
+        guard total < 256, size <= prefs.itemSize * mebibyte, bytes + size <= 32 * mebibyte else { throw Issue.tooBusy }
+        let key = UUID()
+        order.append(key)
+        snapshots[key] = body
+        bytes += size
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.id == rhs.id && lhs.position == rhs.position && lhs.prepared == rhs.prepared
+            && lhs.collecting == rhs.collecting && lhs.total == rhs.total && lhs.destination == rhs.destination
+    }
 }
+
+enum QueueStep { case next, back, repeatCurrent, skip }
 
 extension Clip {
     func canGroup(_ prefs: Preferences) -> Bool { !hidden && !prefs.excludes(source) }
@@ -98,7 +126,7 @@ extension Library {
         if preview {
             let start = joined.prefix(16_000)
             if start.endIndex != joined.endIndex {
-                joined = String(start) + localized("\n…  Показано только начало", "\n…  Showing the beginning only")
+                joined = String(start) + tr("showing.the.beginning.only")
             }
         }
         var result = Payload(text: joined)

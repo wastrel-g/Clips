@@ -13,16 +13,13 @@ struct InstallerDesign {
     static let caption = "Created by wstrl"
     #if ARTWORK
         // Finder shows a single background image on every Mac, with a real drag target.
-        static let heading = "Install Clips"
-        static let hint = "Drag Clips to Applications"
+        static let heading = "Clips"
+
     #else
-        static let russian = Bundle.main.preferredLocalizations.first == "ru"
-        static func text(_ en: String, _ ru: String) -> String { russian ? ru : en }
-        static let heading = text("Install Clips", "Установка Clips")
-        static let hint = text(
-            "Drag Clips to Applications or press Return", "Перетащите Clips в «Программы» или нажмите Return")
-        static let reveal = text("Show in Finder", "Показать в Finder")
-        static let success = text("Clips is installed", "Приложение Clips установлено")
+        static let heading = tr("install.clips")
+        static let hint = tr("drag.clips.to.applications.or.press")
+        static let reveal = tr("show.in.finder")
+        static let success = tr("clips.is.installed")
     #endif
 
     #if ARTWORK
@@ -44,7 +41,8 @@ struct InstallerDesign {
                 NSRect(x: 0, y: 0, width: width, height: height).fill()
                 wave(graphics.cgContext)
                 label(heading, y: 33, size: 23, weight: .semibold, ink: 0x102640)
-                label(hint, y: 65, size: 13, weight: .regular, ink: 0x526479)
+                let gesture = NSImage(systemSymbolName: "hand.draw", accessibilityDescription: nil)
+                gesture?.draw(in: NSRect(x: CGFloat(width) / 2 - 12, y: CGFloat(height) - 88, width: 24, height: 22))
                 label(caption, y: CGFloat(height - 34), size: 12, weight: .medium, ink: 0x445C78, trailing: 21)
                 arrow()
                 NSGraphicsContext.restoreGraphicsState()

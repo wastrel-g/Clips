@@ -2,19 +2,6 @@ import CryptoKit
 import Foundation
 import os
 
-enum Language: String, Codable, CaseIterable {
-    case automatic, ru, en
-    private static let state = OSAllocatedUnfairLock(initialState: Language.automatic)
-    static var current: Language {
-        get { state.withLock { $0 } }
-        set { state.withLock { $0 = newValue } }
-    }
-    static var russian: Bool {
-        current == .ru || (current == .automatic && Locale.preferredLanguages.first?.hasPrefix("ru") == true)
-    }
-}
-
-func localized(_ ru: String, _ en: String) -> String { Language.russian ? ru : en }
 let mebibyte = 1_048_576
 
 enum Issue: LocalizedError {
@@ -27,64 +14,49 @@ enum Issue: LocalizedError {
         missing, target, tooBusy, shortcut, privacy, invalidUpdate
     var errorDescription: String? {
         switch self {
-        case .conflict: return localized("Оставьте одну клавишу действия", "Hold only one action key")
-        case .busy: return localized("Дождитесь завершения выбора", "Finishing the previous selection")
+        case .conflict: return tr("hold.only.one.action.key")
+        case .busy: return tr("finishing.the.previous.selection")
         case .pinnedLimit:
-            return localized(
-                "Закреплённым записям нужно место. Увеличьте лимит истории или открепите запись",
-                "Pinned items need more room. Increase the history limits or unpin an item.")
+            return tr("pinned.items.need.more.room.increase")
         case .queueTarget:
-            return localized(
-                "Приложение сменилось. Вернитесь в прежнее окно или выберите «Продолжить здесь» в Clips",
-                "The app changed. Return to the original app or choose “Continue here” in Clips.")
-        case .recovery: return localized("Библиотека открыта только для чтения", "This library is read-only")
+            return tr("queue.target.changed")
+        case .recovery: return tr("this.library.is.read.only")
         case .xml(let reason): return reason
-        case .unavailableFile: return localized("Исходный файл недоступен", "The original file is unavailable")
+        case .unavailableFile: return tr("the.original.file.is.unavailable")
         case .incomplete(let count, let total):
-            return localized(
-                "Группа пропущена. Доступно \(count) из \(total)",
-                "Group skipped. Only \(count) of \(total) items available")
+            return tr("group.skipped.only.of.items.available", count, total)
         case .size(let required, let available):
-            return localized(
-                "Нужно \(required) байт. Лимит \(available) байт", "Needs \(required) bytes. Limit \(available) bytes")
-        case .importFile: return localized("Выберите исходную базу Clipy", "Choose the original Clipy database")
+            return tr("size.required.limit", formatBytes(required), formatBytes(available))
+        case .importFile: return tr("choose.the.original.clipy.database")
         case .importOpen:
-            return localized(
-                "Закройте Clipy и повторите перенос из исходной базы", "Quit Clipy and retry with the original database"
-            )
+            return tr("quit.clipy.and.retry.with.the")
         case .storage:
-            return localized(
-                "Проверьте свободное место и доступ Clips к хранилищу",
-                "Check available space and access to Clips storage")
+            return tr("check.available.space.and.access.to")
         case .key:
-            return localized(
-                "Разблокируйте Связку ключей для доступа к данным Clips", "Unlock Keychain to access Clips data")
-        case .read: return localized("Не удалось прочитать данные Clips", "Couldn’t read Clips data")
-        case .write: return localized("Не удалось записать данные в буфер обмена", "Couldn’t write to the clipboard")
-        case .noText: return localized("В этой записи нет текста", "This item has no plain text")
-        case .noSelection: return localized("Выберите запись", "Select an item")
-        case .changed: return localized("Буфер обмена изменился", "The clipboard changed")
-        case .tooLarge: return localized("Превышен допустимый размер данных", "The data exceeds the size limit")
+            return tr("unlock.keychain.to.access.clips.data")
+        case .read: return tr("couldn.t.read.clips.data")
+        case .write: return tr("couldn.t.write.to.the.clipboard")
+        case .noText: return tr("this.item.has.no.plain.text")
+        case .noSelection: return tr("select.an.item")
+        case .changed: return tr("the.clipboard.changed")
+        case .tooLarge: return tr("the.data.exceeds.the.size.limit")
         case .format:
-            return localized("Выберите файл XML с шаблонами Clips или Clipy", "Choose a Clips or Clipy XML file")
-        case .duplicate: return localized("Это сочетание уже используется", "This shortcut is already in use")
+            return tr("choose.a.clips.or.clipy.xml")
+        case .duplicate: return tr("this.shortcut.is.already.in.use")
         case .expression:
-            return localized(
-                "Проверьте подстановки и наличие текста для шаблона", "Check the placeholders and available text")
+            return tr("check.the.placeholders.and.available.text")
         case .permission:
-            return localized("Автовставка недоступна. Нажмите ⌘V", "Automatic paste unavailable. Press ⌘V.")
-        case .missing: return localized("Запись больше недоступна", "Item is no longer available")
+            return tr("automatic.paste.unavailable.press.v")
+        case .missing: return tr("item.is.no.longer.available")
         case .target:
-            return localized(
-                "Вставка отменена при смене активного приложения", "The active application changed before paste")
-        case .tooBusy: return localized("Очередь заполнена, запись пропущена", "Item skipped because the queue is full")
+            return tr("the.active.application.changed.before.paste")
+        case .tooBusy: return tr("item.skipped.because.the.queue.is")
         case .shortcut:
-            return localized(
-                "Сочетание занято другой программой или системой", "Another app or macOS is using that shortcut")
+            return tr("another.app.or.macos.is.using")
         case .privacy:
-            return localized("Содержимое защищено настройками приватности", "Protected by privacy preferences")
+            return tr("protected.by.privacy.preferences")
         case .invalidUpdate:
-            return localized("Не удалось проверить обновление Clips", "Couldn’t check for Clips updates")
+            return tr("couldn.t.check.for.clips.updates")
         }
     }
 }
@@ -93,13 +65,13 @@ enum Kind: String, CaseIterable, Codable {
     case text, rtf, rtfd, html, url, files, image, pdf
     var name: String {
         switch self {
-        case .text: return localized("Текст", "Text")
+        case .text: return tr("text")
         case .rtf: return "RTF"
         case .rtfd: return "RTFD"
         case .html: return "HTML"
-        case .url: return localized("Ссылка", "Link")
-        case .files: return localized("Файлы", "Files")
-        case .image: return localized("Изображение", "Image")
+        case .url: return tr("link")
+        case .files: return tr("files")
+        case .image: return tr("image")
         case .pdf: return "PDF"
         }
     }
@@ -123,9 +95,9 @@ enum Verb: String, Codable, CaseIterable {
     case plain, remove, pasteRemove
     var name: String {
         switch self {
-        case .plain: return localized("Вставить без форматирования", "Paste as plain text")
-        case .remove: return localized("Удалить из истории", "Delete from history")
-        case .pasteRemove: return localized("Вставить и удалить", "Paste and delete")
+        case .plain: return tr("paste.as.plain.text")
+        case .remove: return tr("delete.from.history")
+        case .pasteRemove: return tr("paste.and.delete")
         }
     }
 }
@@ -133,7 +105,7 @@ enum KeyMod: String, Codable, CaseIterable {
     case none, command, option, control, shift
     var name: String {
         switch self {
-        case .none: return localized("Отключено", "Off")
+        case .none: return tr("modifier.off")
         case .command: return "⌘ Command"
         case .option: return "⌥ Option"
         case .control: return "⌃ Control"
@@ -156,11 +128,11 @@ struct KeyChord: Hashable, Codable {
     }
     static var actions: [(String, String)] {
         [
-            ("main", localized("Главное меню", "Main menu")), ("history", localized("История", "History")),
-            ("snippets", localized("Шаблоны", "Snippets")), ("edit", localized("Редактор шаблонов", "Edit snippets")),
-            ("settings", localized("Настройки", "Settings")), ("clear", localized("Очистить историю", "Clear history")),
-            ("pause", localized("Пауза и продолжение", "Pause and resume")), ("search", localized("Поиск", "Search")),
-            ("nextPaste", localized("Следующая запись из очереди", "Next queued item")),
+            ("main", tr("main.menu")), ("history", tr("history")),
+            ("snippets", tr("snippets")), ("edit", tr("snippet.editor")),
+            ("settings", tr("settings")), ("clear", tr("action.clear.history")),
+            ("pause", tr("pause.and.resume")), ("search", tr("search")),
+            ("nextPaste", tr("next.queued.item")),
         ]
     }
 }
@@ -179,7 +151,28 @@ struct Preferences: Codable, Equatable {
     var clearMenu = true
     var icon = BarStyle.normal
     var theme = Theme.system
-    var language = Language.automatic
+    // 1.0.4 rejects unknown enum values. Preserve its wire field and put new
+    // choices in an optional field ignored by the old synthesized decoder.
+    private var legacyLanguage = Language.automatic
+    private var interfaceLanguage: Language?
+    var language: Language {
+        get { interfaceLanguage ?? legacyLanguage }
+        set {
+            let legacy = [Language.automatic, .ru, .en].contains(newValue)
+            legacyLanguage = legacy ? newValue : .automatic
+            interfaceLanguage = legacy ? nil : newValue
+        }
+    }
+    private enum CodingKeys: String, CodingKey {
+        case legacyLanguage = "language"
+        case interfaceLanguage
+        case maxItems, maxSize, itemSize, sort, duplicates, clearOnQuit, clearEvery, automatic, rememberSnippets,
+            confirmClear, clearMenu, icon, theme, enabled, protect, excludeRemote, screenshots, ocr, excluded,
+            inlineCount, folderSize, titleLength, tooltips, tipLength, icons, menuIconSize, numbers, startZero,
+            numericShortcuts, snippetsFirst, firstSelected, useSearch, thumbnails, thumbWidth, thumbHeight, colors,
+            bareHex, cssNames, modifiers, shortcuts, checkEvery, updateDirectory, lastChecked, pausedUntil, schema,
+            localOnly, skipUnattributedScreenshots
+    }
     var enabled = Set(Kind.allCases)
     var protect = true
     var excludeRemote = false
@@ -379,6 +372,7 @@ struct Clip: Identifiable, Codable, Equatable {
     var address: String?
     var indexedText: String?
     var groupKinds: [Kind]?
+    var formats: [Kind]?
     private(set) var searchIndex: Data?
     private var firstLine: String?
     private(set) var shortTitle: String?
@@ -401,6 +395,8 @@ struct Clip: Identifiable, Codable, Equatable {
         address = info.address
         indexedText = info.other
         groupKinds = info.kinds
+        let all = Set(payload.items.joined().compactMap { BoardType($0.type).kind })
+        formats = all.count > 1 ? Kind.allCases.filter { all.contains($0) } : nil
         let images = Media.candidates(payload)
         imageItems = images.isEmpty ? nil : images
     }
@@ -408,7 +404,7 @@ struct Clip: Identifiable, Codable, Equatable {
         case id, created, lastUse, date, digest, size, title, kind, hidden, source, thumbnail, recognized
         case copiedAt, pinnedAt, copyID, imageRevision, imageItems, scannedImages, objectCount, offersPlain, address,
             indexedText,
-            groupKinds
+            groupKinds, formats
     }
 
     mutating func prepareSearch() {
@@ -425,7 +421,7 @@ struct Clip: Identifiable, Codable, Equatable {
         return line.isEmpty ? nil : String(line)
     }
     var label: String {
-        if hidden { return localized("Конфиденциальная запись", "Confidential item") }
+        if hidden { return tr("confidential.item") }
         if let firstLine { return firstLine }
         if searchIndex != nil { return kind.name }
         return Self.line(title) ?? kind.name
@@ -447,6 +443,8 @@ struct Snippet: Identifiable, Codable, Equatable {
     var text = ""
     var enabled = true
     var macros = false
+    var shortcut: KeyChord?
+    var hotKeyID: String { "snippet." + id.uuidString }
 }
 struct Folder: Identifiable, Codable, Equatable {
     var id = UUID()
@@ -456,7 +454,7 @@ struct Folder: Identifiable, Codable, Equatable {
     var snippets: [Snippet] = []
     var displayName: String {
         guard name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return name }
-        let fallback = localized("Без названия", "Untitled")
+        let fallback = tr("untitled")
         if let item = snippets.first(where: { !$0.name.isEmpty }) {
             return fallback + " (" + item.name.clipped(24) + ")"
         }

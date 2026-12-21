@@ -20,31 +20,28 @@ final class AppUpdater: ObservableObject {
         }
         var detail: String {
             switch self {
-            case .idle: return localized("Обновления с GitHub", "Updates from GitHub")
-            case .checking: return localized("Проверка версии", "Checking for updates")
-            case .current: return localized("Установлена последняя версия", "You’re up to date")
+            case .idle: return tr("updates.from.github")
+            case .checking: return tr("checking.for.updates")
+            case .current: return tr("you.re.up.to.date")
             case .available(let item):
-                return localized("Доступна версия \(item.version)", "Version \(item.version) is available")
-            case .downloading(let version): return localized("Загрузка Clips ", "Downloading Clips ") + version
+                return tr("version.is.available", item.version)
+            case .downloading(let version): return tr("downloading.clips") + version
             case .ready:
-                return localized(
-                    "Закройте поиск и завершите редактирование для установки",
-                    "Close search and finish editing to install")
-            case .installing(let version): return localized("Установка Clips ", "Installing Clips ") + version
-            case .installed(let version): return localized("Установлена версия ", "Updated to version ") + version
+                return tr("close.search.and.finish.editing.to")
+            case .installing(let version): return tr("installing.clips") + version
+            case .installed(let version): return tr("updated.to.version") + version
             case .failed(let reason):
                 switch reason {
-                case .connection: return localized("Не удалось связаться с GitHub", "Couldn’t reach GitHub")
-                case .invalid: return localized("Обновление не прошло проверку", "Couldn’t verify this update")
+                case .connection: return tr("couldn.t.reach.github")
+                case .invalid: return tr("couldn.t.verify.this.update")
                 case .location:
-                    return localized(
-                        "Перенесите Clips в «Программы» через Finder", "Move Clips to Applications in Finder")
+                    return tr("move.clips.to.applications.in.finder")
                 case .unsupported:
-                    return localized("Нужна более новая версия macOS", "A newer version of macOS is required")
-                case .install: return localized("Не удалось заменить Clips", "Couldn’t replace Clips")
-                case .restart: return localized("Не удалось перезапустить Clips", "Couldn’t relaunch Clips")
-                case .notReady: return localized("Установка отложена", "Installation deferred")
-                case .save: return localized("Сначала сохраните изменения", "Save your changes first")
+                    return tr("a.newer.version.of.macos.is")
+                case .install: return tr("couldn.t.replace.clips")
+                case .restart: return tr("couldn.t.relaunch.clips")
+                case .notReady: return tr("installation.deferred")
+                case .save: return tr("save.your.changes.first")
                 }
             }
         }

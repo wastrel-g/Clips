@@ -34,9 +34,8 @@ extension InstallController {
     }
 
     private func exercise(_ output: URL, language: String, action: String) async throws {
-        let russian = language == "ru"
         let personal = action == "personal"
-        let suffix = (russian ? "-ru" : "") + (personal ? "-personal" : "")
+        let suffix = (language == "en" ? "" : "-" + language) + (personal ? "-personal" : "")
         let folder = personal ? home.appendingPathComponent("Applications", isDirectory: true) : destination
         let fs = FileManager.default
         try fs.createDirectory(at: output, withIntermediateDirectories: true)
@@ -48,12 +47,12 @@ extension InstallController {
             !label.isHidden, surface.bounds.insetBy(dx: 10, dy: 10).contains(label.frame),
             label.frame.width >= label.intrinsicContentSize.width
         else { throw InstallIssue.damaged }
-        guard InstallerDesign.russian == russian,
-            window.title == (russian ? "Установка Clips" : "Install Clips"),
+        guard Language.resolved.rawValue == language,
+            window.title == InstallerDesign.heading,
             fields.contains(where: { $0.stringValue == InstallerDesign.hint && $0.stringValue.contains("Return") }),
             fields.allSatisfy({ $0.frame.width >= $0.intrinsicContentSize.width }),
             Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String
-                == (russian ? "Установка Clips" : "Clips Installer")
+                == tr("clips.installer")
         else { throw InstallIssue.damaged }
         try snapshot(output, name: "installer" + suffix)
         let contents = try InstallPayload.packaged()

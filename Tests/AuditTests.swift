@@ -129,7 +129,7 @@ func checkAudit(_ directory: URL) throws {
     let previousLanguage = Language.current
     DispatchQueue.concurrentPerform(iterations: 1000) { i in
         Language.current = i.isMultiple(of: 2) ? .ru : .en
-        precondition(["en", "ru"].contains(localized("ru", "en")))
+        precondition(["Поиск", "Search"].contains(tr("search")))
     }
     Language.current = previousLanguage
     try expect(Language.current == previousLanguage, "switch language while a worker resolves messages")
@@ -270,7 +270,7 @@ private func checkEditingAndSelection() throws {
     }
     let clear = try unwrap(
         buttons(in: unwrap(panel.window.contentView)).first {
-            $0.accessibilityLabel() == localized("Очистить поиск", "Clear search")
+            $0.accessibilityLabel() == tr("clear.search")
         })
     let startCount = board.changeCount
     try expect(panel.window.makeFirstResponder(clear), "clear button accepts focus")
@@ -297,7 +297,7 @@ private func checkEditingAndSelection() throws {
             windowNumber: panel.window.windowNumber, context: nil, characters: "", charactersIgnoringModifiers: "",
             isARepeat: false, keyCode: 58))
     _ = panel.route(event)
-    try expect(panel.actionTitle.contains(localized("Удалить", "Delete")), "footer matches destructive modifier")
+    try expect(panel.actionTitle.contains(tr("delete")), "footer matches destructive modifier")
     _ = try key(36, [.option, .command])
     try expect(panel.visible && board.string(forType: .string) == "B", "conflict preserves panel")
     panel.hide()

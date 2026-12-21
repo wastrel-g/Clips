@@ -26,6 +26,12 @@ enum UpdateFixture {
             let contents = app.appendingPathComponent("Contents")
             try fs.createDirectory(at: contents.appendingPathComponent("MacOS"), withIntermediateDirectories: true)
             try fs.createDirectory(at: contents.appendingPathComponent("Resources"), withIntermediateDirectories: true)
+            let resources = URL(fileURLWithPath: "Resources", isDirectory: true)
+            for directory in try fs.contentsOfDirectory(at: resources, includingPropertiesForKeys: nil)
+            where directory.pathExtension == "lproj" {
+                try fs.copyItem(
+                    at: directory, to: contents.appendingPathComponent("Resources/" + directory.lastPathComponent))
+            }
             let executable = contents.appendingPathComponent("MacOS/Clips")
             try fs.copyItem(at: URL(fileURLWithPath: args[index + 2]), to: executable)
             try fs.copyItem(

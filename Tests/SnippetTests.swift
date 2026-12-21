@@ -20,6 +20,17 @@ func checkSnippets() throws {
     try expect(imported.snippets.first?.enabled == false && imported.snippets.first?.macros == true, "snippet flags")
     try expect(imported.snippets.first?.text == folder.snippets.first?.text, "snippet text")
     try mustFail("untrusted XML") { _ = try SnippetXML.decode(Data("<!DOCTYPE folders><folders/>".utf8)) }
+    for declaration in ["<!DOCTYPE", "<!ENTITY", "<!DoCtYpE", "<!eNTiTy"] {
+        let marker = "<folders><!-- " + declaration + " --></folders>"
+        try mustFail("preserve the declaration restriction") { _ = try SnippetXML.decode(Data(marker.utf8)) }
+    }
+    for byte: UInt8 in [0, 0xff] {
+        let invalid = Data("<folders>".utf8) + Data([byte]) + Data("</folders>".utf8)
+        try mustFail("require UTF-8 and no NUL") { _ = try SnippetXML.decode(invalid) }
+    }
+    let plain = Folder(name: "Быстрый импорт", snippets: [Snippet(name: "✓", text: "Номер ① ✨!")])
+    let again = try SnippetXML.decode(SnippetXML.encode([plain]))
+    try expect(again.first?.equivalent(to: plain) == true, "unescaped UTF-8 round trip")
     try mustFail("wrong root") { _ = try SnippetXML.decode(Data("<items/>".utf8)) }
     try mustFail("malformed XML") { _ = try SnippetXML.decode(Data("<folders><folder>".utf8)) }
     var t = Template()

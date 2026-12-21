@@ -6,8 +6,12 @@ Clips pins the public Ed25519 key in [Info.plist](../Resources/Info.plist). The 
 
 1. Use a Git checkout with the `v1.0.2` tag. Increase both `CFBundleShortVersionString` and `CFBundleVersion`. The client accepts three decimal version components and an increasing integer build number.
 2. Run `make preflight` in a logged-in macOS session with the macOS 27.3 SDK or later, Python 3.11 or later and pip. This runs lint, normal and strict type checking, debug and optimized tests, manifest tests, update and installer checks, universal packaging and a comparison of ten screenshots. Run `make measure` for the larger search and XML workloads.
-3. Review any visual differences in `build/preview` before replacing individual images in `docs`. Check the panel, settings and editor with the keyboard, VoiceOver and both languages. Confirm clipboard access and automatic paste in allowed and unapproved apps using disposable data.
+3. Review any visual differences in `build/preview` before replacing individual images in `docs`. Check the panel, settings and editor with the keyboard and VoiceOver in all eight languages and both appearances. Confirm clipboard access and automatic paste in allowed and unapproved apps using disposable data.
 4. The update fixture compiles the original client and storage code from the 1.0.2 tag, followed by isolated tests of the current updater. It uses a temporary feed key, database and bundle identifiers. It checks manual and automatic updates, deferral, launch failure, a stalled process and recovery with the original database. Keep migrations readable by the retiring binary until the new session acknowledges readiness.
+
+Run `make rollback-check` with the `v1.0.4` tag to test the old decoder against temporary preferences, pinned history and a snippet with a shortcut. Keep this check separate from publishing.
+
+The release targets macOS 13 on Apple silicon and 14 on Intel. `Tools/CheckPlatforms.sh` checks each Mach-O slice against its bundle minimum. To evaluate Intel 13, run `make ventura-check` with a local Xcode selected through `DEVELOPER_DIR` if needed. Both binaries must link with fatal warnings and the required Swift libraries. Before lowering the Intel minimum, align the Makefile, Info.plist, installer and updater checks, then test installation, launch, history, paste, OCR, QR, languages and updating on an Intel Mac running Ventura. Rosetta on a newer system cannot validate this target.
 
 ## Release files
 

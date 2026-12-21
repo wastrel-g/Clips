@@ -136,6 +136,23 @@ func checkBuild(at app: URL, dir: URL) throws {
     try FileManager.default.createDirectory(at: incomplete, withIntermediateDirectories: true)
     let info = try Data(contentsOf: app.appendingPathComponent("Contents/Info.plist"))
     var values = try unwrap(try PropertyListSerialization.propertyList(from: info, format: nil) as? [String: Any])
+    try expect(
+        !InstalledApp.supports("13.6.1", architecture: "x86_64", info: values)
+            && InstalledApp.supports("14.0", architecture: "x86_64", info: values), "Intel update gate")
+    try expect(
+        InstalledApp.supports("13.0", architecture: "arm64", info: values)
+            && !InstalledApp.supports("12.6", architecture: "arm64", info: values), "Apple silicon update gate")
+    try expect(
+        Set(values["CFBundleLocalizations"] as? [String] ?? []) == Set(Language.supported.map(\.rawValue)),
+        "packaged languages")
+    for language in Language.supported {
+        let path = "Contents/Resources/" + language.rawValue + ".lproj/"
+        for file in ["InfoPlist.strings", "Localizable.strings"] {
+            try expect(
+                FileManager.default.fileExists(atPath: candidate.appendingPathComponent(path + file).path),
+                "bundle localization")
+        }
+    }
     values["CFBundleVersion"] = String(latest.build + 1)
     try PropertyListSerialization.data(fromPropertyList: values, format: .xml, options: 0).write(
         to: incomplete.appendingPathComponent("Info.plist"))

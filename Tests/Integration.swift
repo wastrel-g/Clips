@@ -215,7 +215,7 @@ func checkIntegration(_ directory: URL) throws {
     try expect(top.count == 3 && top.map(\.keyEquivalent) == ["1", "2", "3"], "numbered inline history")
     try expect(
         menu.items.contains(where: {
-            $0.title == localized("С 4 по 13", "From 4 to 13") && $0.submenu?.numberOfItems == 10
+            $0.title == tr("menu.range", 4, 13) && $0.submenu?.numberOfItems == 10
         }),
         "menu page boundaries")
     session.prefs.startZero = true

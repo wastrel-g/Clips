@@ -58,6 +58,7 @@ struct Tests {
         try checkAudit(dir)
         try checkHistoryBatches(dir)
         try checkOptimizations(dir)
+        try checkNewFeatures()
         print("PASS \(checks) checks")
     }
 

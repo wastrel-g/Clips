@@ -46,7 +46,7 @@ struct Template {
                 else {
                     warn(
                         open.lowerBound..<window.endIndex,
-                        localized("Закройте подстановку двумя скобками }}", "Close the placeholder with }}"))
+                        tr("close.the.placeholder.with"))
                     break
                 }
                 let span = open.lowerBound..<close.upperBound
@@ -59,11 +59,11 @@ struct Template {
                     !key.hasPrefix("history:"),
                     key.range(of: Template.datePattern, options: .regularExpression) == nil
                 {
-                    warn(span, localized("Неизвестная подстановка", "Unknown placeholder"))
+                    warn(span, tr("unknown.placeholder"))
                 }
                 for filter in parts.dropFirst()
                 where !Template.filters.contains(filter.lowercased()) && !filter.hasPrefix("replace:") {
-                    warn(span, localized("Неизвестное преобразование", "Unknown filter"))
+                    warn(span, tr("unknown.filter"))
                 }
                 tokens.append(Token(full: span, parts: parts))
             }
@@ -71,7 +71,7 @@ struct Template {
         private mutating func warn(_ range: Range<String.Index>, _ reason: String) {
             guard warning == nil else { return }
             let line = input[..<range.lowerBound].reduce(1) { $0 + ($1.isNewline ? 1 : 0) }
-            warning = localized("Строка \(line). ", "Line \(line). ") + reason
+            warning = tr("line", line) + reason
             problemRange = NSRange(range, in: input)
         }
     }

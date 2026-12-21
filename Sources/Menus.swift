@@ -154,7 +154,7 @@ struct SearchSnapshot: Sendable {
                 for item in folder.snippets where item.enabled && !item.text.isEmpty {
                     if Task.isCancelled { return [] }
                     guard needs.isEmpty || item.matches(needs, index: snippetIndex[item.id]) else { continue }
-                    let name = item.name.isEmpty ? localized("Без названия", "Untitled") : item.name
+                    let name = item.name.isEmpty ? tr("untitled") : item.name
                     snippets.append(
                         Row(
                             pick: .snippet(item.id), title: name.clipped(p.titleLength), secondary: title,
@@ -193,7 +193,7 @@ final class Menus: NSObject, NSMenuDelegate {
 
     func update() {
         let p = session.prefs
-        if p.icon == .hidden && session.hotKeys?.isActive("settings") == true {
+        if p.icon == .hidden && session.pasteQueue == nil && session.hotKeys?.isActive("settings") == true {
             if let icon {
                 NSStatusBar.system.removeStatusItem(icon)
                 self.icon = nil
@@ -207,7 +207,9 @@ final class Menus: NSObject, NSMenuDelegate {
             icon?.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
         }
         let name: String
-        if session.blocked {
+        if session.pasteQueue?.collecting == true {
+            name = "record.circle"
+        } else if session.blocked {
             name = "pause.circle"
         } else if session.statusText != nil || !session.keyErrors.isEmpty {
             name = "exclamationmark.circle"
@@ -215,10 +217,13 @@ final class Menus: NSObject, NSMenuDelegate {
             name = p.icon == .normal ? "doc.on.clipboard" : "doc.on.clipboard.fill"
         }
         icon?.button?.image = symbol(name, label: "Clips", size: 15)
-        icon?.button?.title = session.pasteQueue.map { " \($0.remaining.count)" } ?? ""
+        icon?.button?.title = session.pasteQueue.map { $0.collecting ? " \($0.total)" : " " + $0.progress } ?? ""
         icon?.button?.toolTip =
-            session.statusText ?? (session.blocked ? localized("Запись приостановлена", "Recording paused") : "Clips")
-        icon?.button?.setAccessibilityLabel("Clips")
+            session.statusText ?? (session.blocked ? tr("recording.paused") : "Clips")
+        if let queue = session.pasteQueue, queue.collecting {
+            icon?.button?.toolTip = tr("collecting") + " · \(queue.total)"
+        }
+        icon?.button?.setAccessibilityLabel(icon?.button?.toolTip ?? "Clips")
     }
 
     @objc private func showStatus() {
@@ -287,45 +292,52 @@ final class Menus: NSObject, NSMenuDelegate {
         menu.removeAllItems()
         menu.autoenablesItems = false
         if session.capturePending > 0 || session.pendingPaste {
-            header(localized("Подождите", "Please wait"), in: menu)
+            header(tr("please.wait"), in: menu)
             return
         }
         if session.protectedSession {
-            header(localized("Clips приостановлен", "Clips is paused"), in: menu)
+            header(tr("clips.is.paused"), in: menu)
             return
         }
         if scope == .main || scope == .history, let queue = session.pasteQueue {
-            let changed = pid != queue.destination
-            let title = changed ? localized("Продолжить здесь", "Continue here") : localized("Далее", "Next")
-            command(changed ? "continuePaste" : "nextPaste", "\(title)  \(queue.progress)", "forward.end", to: menu)
-            command("cancelQueue", localized("Отменить очередь", "Cancel queue"), "xmark.circle", to: menu)
+            if queue.collecting {
+                command("finishCollection", tr("finish.collecting") + "  \(queue.total)", "stop.circle", to: menu)
+            } else {
+                let changed = queue.changed(pid)
+                let title = changed ? tr("continue.here") : (queue.atEnd ? tr("finish") : tr("next"))
+                command(changed ? "continuePaste" : "nextPaste", "\(title)  \(queue.progress)", "forward.end", to: menu)
+                command("queueBack", tr("back"), "backward.end", to: menu).isEnabled = !changed && queue.position > 0
+                command("queueRepeat", tr("repeat"), "repeat", to: menu).isEnabled = !changed
+                command("queueSkip", tr("skip"), "forward", to: menu).isEnabled = !changed
+            }
+            command("cancelQueue", tr("cancel.queue"), "xmark.circle", to: menu)
             menu.addItem(.separator())
         }
         if scope == .main {
             if session.canUndoDeletion {
                 command(
-                    "undoDeletion", localized("Отменить удаление", "Undo deletion"), "arrow.uturn.backward", to: menu)
+                    "undoDeletion", tr("undo.deletion"), "arrow.uturn.backward", to: menu)
             }
             if session.pendingRemoval != nil {
                 command(
-                    "confirmRemoval", localized("Удалить вставленную запись", "Delete pasted item"), "trash", to: menu)
+                    "confirmRemoval", tr("delete.pasted.item"), "trash", to: menu)
             }
             if session.writeProblem != nil {
-                command("retryCapture", localized("Повторить запись", "Retry saving"), "arrow.clockwise", to: menu)
+                command("retryCapture", tr("retry.saving"), "arrow.clockwise", to: menu)
             }
             if session.denied {
                 command(
-                    "general", localized("Нет доступа к буферу обмена", "Clipboard access denied"), "lock", to: menu)
+                    "general", tr("clipboard.access.denied"), "lock", to: menu)
             } else if let notice = session.statusText {
                 let item = command("dismiss", notice.shortened(54), "exclamationmark.circle", to: menu)
                 item.toolTip = notice
             } else if !session.keyErrors.isEmpty {
                 command(
-                    "keySettings", localized("Проверить сочетания клавиш", "Review shortcuts"), "keyboard", to: menu)
+                    "keySettings", tr("review.shortcuts"), "keyboard", to: menu)
             }
-            command("search", localized("Поиск", "Search"), "magnifyingglass", to: menu)
+            command("search", tr("search"), "magnifyingglass", to: menu)
             if session.recordingPaused {
-                command("pause", localized("Продолжить запись", "Resume recording"), "play", to: menu)
+                command("pause", tr("resume.recording"), "play", to: menu)
             }
             menu.addItem(.separator())
         }
@@ -345,40 +357,43 @@ final class Menus: NSObject, NSMenuDelegate {
             }
         }
         if scope == .main || scope == .snippets {
-            command("edit", localized("Изменить шаблоны", "Edit snippets"), "square.and.pencil", to: menu)
+            command("edit", tr("edit.snippets"), "square.and.pencil", to: menu)
         }
         if scope == .main || scope == .history {
             menu.addItem(.separator())
+            if session.pasteQueue == nil, !session.blocked {
+                command("collect", tr("collect.into.queue"), "record.circle", to: menu)
+            }
             if session.pasteQueue == nil, !session.history.isEmpty {
-                command("selectMany", localized("Выбрать несколько…", "Select multiple…"), "checklist", to: menu)
+                command("selectMany", tr("select.multiple"), "checklist", to: menu)
             }
             if !session.recordingPaused {
                 menu.addItem(pauseItem())
             } else if scope == .history {
-                command("pause", localized("Продолжить запись", "Resume recording"), "play", to: menu)
+                command("pause", tr("resume.recording"), "play", to: menu)
             }
             if p.clearMenu {
-                let clear = command("clear", localized("Очистить историю", "Clear history"), "trash", to: menu)
+                let clear = command("clear", tr("action.clear.history"), "trash", to: menu)
                 clear.isEnabled = !session.history.isEmpty && !session.readOnly
             }
         }
         if scope == .main {
             menu.addItem(.separator())
-            let settings = command("settings", localized("Настройки", "Settings"), "gearshape", to: menu)
+            let settings = command("settings", tr("settings"), "gearshape", to: menu)
             settings.keyEquivalent = ","
-            command("quit", localized("Завершить Clips", "Quit Clips"), "power", to: menu).keyEquivalent = "q"
+            command("quit", tr("quit.clips"), "power", to: menu).keyEquivalent = "q"
         }
     }
     func pauseItem() -> NSMenuItem {
         let item = NSMenuItem(
-            title: localized("Приостановить запись", "Pause recording"), action: nil, keyEquivalent: "")
+            title: tr("pause.recording"), action: nil, keyEquivalent: "")
         if session.prefs.icons { item.show(symbol("pause")) }
         let sub = NSMenu()
-        command("5m", localized("На 5 минут", "For 5 minutes"), nil, to: sub)
-        command("15m", localized("На 15 минут", "For 15 minutes"), nil, to: sub)
-        command("1h", localized("На час", "For one hour"), nil, to: sub)
+        command("5m", tr("for.5.minutes"), nil, to: sub)
+        command("15m", tr("for.15.minutes"), nil, to: sub)
+        command("1h", tr("for.one.hour"), nil, to: sub)
         sub.addItem(.separator())
-        command("pause", localized("До возобновления", "Until resumed"), nil, to: sub)
+        command("pause", tr("until.resumed"), nil, to: sub)
         item.submenu = sub
         return item
     }
@@ -399,12 +414,13 @@ final class Menus: NSObject, NSMenuDelegate {
         let sub = DeferredMenu(title: title)
         sub.autoenablesItems = false
         // AppKit can resolve a numeric key equivalent without ever opening the submenu.
-        let immediate =
-            rows.count <= 10
-            ? rows
-            : rows.prefix {
-                p.numericShortcuts && p.numbers && ($0.number ?? 11) < (p.startZero ? 10 : 11)
-            }
+        // Ten is also the default page size. Building every "small" page eagerly
+        // decodes hundreds of invisible thumbnails in a long history.
+        let numbered = rows.prefix {
+            p.numericShortcuts && p.numbers && ($0.number ?? 11) < (p.startZero ? 10 : 11)
+        }
+        let longHistory = rows.first?.clip != nil && session.history.count > 100
+        let immediate = rows.count <= 10 && (!longHistory || !numbered.isEmpty) ? rows : numbered
         for row in immediate { addRow(row, to: sub) }
         if immediate.count < rows.count {
             sub.pending = rows.dropFirst(immediate.count)
@@ -424,12 +440,12 @@ final class Menus: NSObject, NSMenuDelegate {
         let rows = session.rows(.history)
         let pins = rows.prefix { $0.clip?.isPinned == true }
         if !pins.isEmpty {
-            header(localized("Закреплённые", "Pinned"), in: menu)
+            header(tr("pinned"), in: menu)
             addHistoryRows(pins, to: menu)
             if pins.count == rows.count { return }
         }
         header(
-            rows.isEmpty ? localized("История пуста", "History is empty") : localized("История", "History"), in: menu)
+            rows.isEmpty ? tr("history.is.empty") : tr("history"), in: menu)
         addHistoryRows(rows.dropFirst(pins.count), to: menu)
     }
     private func addHistoryRows(_ rows: ArraySlice<Row>, to menu: NSMenu) {
@@ -439,8 +455,7 @@ final class Menus: NSObject, NSMenuDelegate {
         while start < rows.endIndex {
             let end = min(start + p.folderSize, rows.endIndex)
             let offset = p.startZero ? 0 : 1
-            let title = localized(
-                "С \(start + offset) по \(end - 1 + offset)", "From \(start + offset) to \(end - 1 + offset)")
+            let title = tr("menu.range", start + offset, end - 1 + offset)
             let group = NSMenuItem(title: title, action: nil, keyEquivalent: "")
             if p.icons { group.show(symbol("folder", size: CGFloat(p.menuIconSize))) }
             group.submenu = deferRows(rows[start..<end], title: title)
@@ -455,7 +470,7 @@ final class Menus: NSObject, NSMenuDelegate {
                 .rows(.snippets)
             guard !rows.isEmpty else { continue }
             if !showed {
-                header(localized("Шаблоны", "Snippets"), in: menu)
+                header(tr("snippets"), in: menu)
                 showed = true
             }
             let sub = deferRows(rows[...], title: folder.displayName)
@@ -493,14 +508,17 @@ final class Menus: NSObject, NSMenuDelegate {
         let origin = pid
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            if key == "continuePaste" || key == "nextPaste" {
+            if ["continuePaste", "nextPaste", "queueBack", "queueRepeat", "queueSkip"].contains(key) {
                 guard origin == self.session.target else {
                     self.session.report(Issue.target)
                     return
                 }
                 self.session.updatePermissions()
                 self.session.poll()
-                self.session.nextPaste(pid: origin, confirmSwitch: key == "continuePaste")
+                let steps: [String: QueueStep] = [
+                    "queueBack": .back, "queueRepeat": .repeatCurrent, "queueSkip": .skip,
+                ]
+                self.session.nextPaste(pid: origin, confirmSwitch: key == "continuePaste", step: steps[key] ?? .next)
             } else {
                 self.session.command?(key)
             }

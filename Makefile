@@ -13,7 +13,7 @@ SOURCES := $(sort $(wildcard Sources/*.swift))
 LIB := $(filter-out Sources/Main.swift,$(SOURCES))
 SIGN_IDENTITY ?= -
 export SIGN_IDENTITY NOTARY_PROFILE
-STRINGS := $(wildcard Resources/*.lproj/InfoPlist.strings)
+STRINGS := $(wildcard Resources/*.lproj/InfoPlist.strings Resources/*.lproj/Localizable.strings)
 TIMESTAMP := $(if $(filter -,$(SIGN_IDENTITY)),--timestamp=none,--timestamp)
 
 .PHONY: force measure test-release preflight render-check notarized-update-feed checksums verify-checksums strict app test run check verify preview zip dmg installer installer-check update-check update-feed package clean format lint
@@ -55,14 +55,19 @@ verify: app
 	xcrun lipo $(CONTENT)/MacOS/Clips -verify_arch arm64
 	xcrun lipo $(CONTENT)/MacOS/Clips -verify_arch x86_64
 	plutil -lint -- $(CONTENT)/Info.plist
+	Tools/CheckPlatforms.sh $(APP)
 
-$(BUILD)/tests: $(LIB) $(wildcard Tests/*.swift) Makefile | $(BUILD)
+$(BUILD)/Resources/.ready: $(STRINGS) Makefile | $(BUILD)
+	for file in $(STRINGS); do mkdir -p "$(BUILD)/$$(dirname "$$file")"; cp "$$file" "$(BUILD)/$$file"; done
+	touch $@
+
+$(BUILD)/tests: $(LIB) $(wildcard Tests/*.swift) Makefile $(BUILD)/Resources/.ready | $(BUILD)
 	$(SWIFT) $(FLAGS) $(LIB) Tests/*.swift -o $@
 
 test: $(BUILD)/tests
 	$(BUILD)/tests
 
-$(BUILD)/release-tests: $(LIB) $(wildcard Tests/*.swift) Makefile | $(BUILD)
+$(BUILD)/release-tests: $(LIB) $(wildcard Tests/*.swift) Makefile $(BUILD)/Resources/.ready | $(BUILD)
 	$(SWIFT) $(RELEASE_FLAGS) -target $(ARCH)-apple-macosx$(MIN_$(ARCH)) $(LIB) Tests/*.swift -o $@
 
 measure: $(BUILD)/release-tests
@@ -127,11 +132,12 @@ notarized-update-feed:
 $(BUILD)/preview-bin: $(SOURCES) Tools/Preview.swift Makefile | $(BUILD)
 	$(SWIFT) $(FLAGS) -D PREVIEW $(SOURCES) Tools/Preview.swift -o $@
 
-$(BUILD)/Preview.app/Contents/MacOS/Clips: $(BUILD)/Clips.icns $(BUILD)/preview-bin Resources/Info.plist
+$(BUILD)/Preview.app/Contents/MacOS/Clips: $(BUILD)/Clips.icns $(BUILD)/preview-bin Resources/Info.plist $(STRINGS) Makefile
 	mkdir -p $(BUILD)/Preview.app/Contents/MacOS $(BUILD)/Preview.app/Contents/Resources
 	cp Resources/Info.plist $(BUILD)/Preview.app/Contents/
 	plutil -replace CFBundleIdentifier -string dev.wstrl.Clips.preview $(BUILD)/Preview.app/Contents/Info.plist
 	cp $(BUILD)/Clips.icns $(BUILD)/Preview.app/Contents/Resources/
+	for file in $(STRINGS); do mkdir -p "$(BUILD)/Preview.app/Contents/$$(dirname "$$file")"; cp "$$file" "$(BUILD)/Preview.app/Contents/$$file"; done
 	cp $(BUILD)/preview-bin $(BUILD)/Preview.app/Contents/MacOS/Clips
 	codesign --force --timestamp=none --sign - $(BUILD)/Preview.app
 .PHONY: inspect
@@ -182,3 +188,21 @@ format:
 
 clean:
 	rm -rf $(BUILD)
+
+.PHONY: ventura-check
+ventura-check:
+	Tools/CheckVentura.sh
+
+.PHONY: rollback-check
+$(BUILD)/rollback-current: $(LIB) Tools/RollbackCheck.swift Makefile | $(BUILD)
+	$(SWIFT) $(FLAGS) $(LIB) Tools/RollbackCheck.swift -o $@
+
+$(BUILD)/rollback-104: Tools/RollbackCheck.swift Makefile | $(BUILD)
+	mkdir -p $(BUILD)/rollback-104-src
+	rm -f $(BUILD)/rollback-104-src/Sources/Main.swift
+	git archive v1.0.4 Sources ':!Sources/Main.swift' | tar -xf - -C $(BUILD)/rollback-104-src
+	$(SWIFT) $(FLAGS) -D RETIRING $(BUILD)/rollback-104-src/Sources/*.swift Tools/RollbackCheck.swift -o $@
+
+rollback-check: $(BUILD)/rollback-current $(BUILD)/rollback-104
+	@set -eu; umask 077; stage=$$(mktemp -d "$${TMPDIR:-/tmp}/Clips-rollback.XXXXXXXX"); \
+	trap 'rm -rf "$$stage"' EXIT; $(BUILD)/rollback-current "$$stage"; $(BUILD)/rollback-104 "$$stage"

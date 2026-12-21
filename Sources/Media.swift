@@ -8,6 +8,9 @@ enum Media {
     private static let imageExtensions: Set<String> = [
         "jpg", "jpeg", "png", "bmp", "tiff", "tif", "heic", "heif", "webp", "gif",
     ]
+    static func isImageName(_ name: String) -> Bool {
+        imageExtensions.contains((name as NSString).pathExtension.lowercased())
+    }
     static func candidates(_ payload: Payload) -> [Int] {
         guard payload.items.count > 1, !payload.concealed else { return [] }
         return payload.items.indices.filter { i in
@@ -57,15 +60,22 @@ enum Media {
             return Data(hash.finalize())
         }
         func recognizeAll() -> String? {
+            guard !entries.isEmpty else { return nil }
             var parts = [String]()
+            var complete = true
             for item in entries {
-                guard let value = autoreleasepool(invoking: { Media.recognize(item.data) }), !value.isEmpty else {
+                guard let value = autoreleasepool(invoking: { Media.recognize(item.data) }) else {
+                    complete = false
                     continue
                 }
+                guard !value.isEmpty else { continue }
                 let prefix = objectCount > 1 ? "\(item.index + 1). " : ""
                 parts.append(prefix + value.shortened(max(1, 10000 / entries.count - prefix.count - 2)))
             }
-            return parts.isEmpty ? nil : parts.joined(separator: "\n")
+            // nil means retryable. An empty string records a successful scan with no text
+            // for this image revision. The caller already invalidates it on media changes.
+            if parts.isEmpty && !complete { return nil }
+            return parts.joined(separator: "\n")
         }
     }
 

@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 staging="$(mktemp -d "$PWD/build/installer.XXXXXXXX")"
 trap 'rm -rf "$staging"' EXIT
 mode="$1"
-sourceFiles=(Tools/Installer.swift Tools/InstallerWindow.swift Tools/InstallPayload.swift)
+sourceFiles=(Sources/Localization.swift Tools/Installer.swift Tools/InstallerWindow.swift Tools/InstallPayload.swift)
 name="Clips Installer"
 id=dev.wstrl.Clips.installer
 flags=(-parse-as-library -swift-version 5 -warnings-as-errors)
@@ -33,19 +33,22 @@ plutil -replace CFBundleExecutable -string ClipsInstaller "$info"
 plutil -remove LSUIElement "$info"
 plutil -remove NSPasteboardUsageDescription "$info"
 plutil -remove ClipsUpdatePublicKey "$info"
-for language in en ru; do
+for language in en ru de it ja uk pt-BR zh-Hans; do
     mkdir -p "$content/Resources/$language.lproj"
     plutil -lint -- "Resources/$language.lproj/Installer.strings"
+    cp "Resources/$language.lproj/Localizable.strings" "$content/Resources/$language.lproj/"
     cp "Resources/$language.lproj/Installer.strings" "$content/Resources/$language.lproj/InfoPlist.strings"
 done
 plutil -insert ClipsArchiveSHA256 -string "$(shasum -a 256 build/Clips.zip | cut -d' ' -f1)" "$info"
 plutil -lint -- "$info"
 compile() {
-    xcrun swiftc "$@" -Osize -whole-module-optimization "${flags[@]}" "${sourceFiles[@]}"
+    xcrun swiftc "$@" -Xlinker -fatal_warnings -Osize -whole-module-optimization "${flags[@]}" "${sourceFiles[@]}"
 }
 if [[ "$mode" == release ]]; then
-    compile -target arm64-apple-macosx13.0 -o "$staging/arm"
-    compile -target x86_64-apple-macosx14.0 -o "$staging/intel"
+    armMin="$(plutil -extract LSMinimumSystemVersion raw "$info")"
+    intelMin="$(plutil -extract LSMinimumSystemVersionByArchitecture.x86_64 raw "$info")"
+    compile -target "arm64-apple-macosx$armMin" -o "$staging/arm"
+    compile -target "x86_64-apple-macosx$intelMin" -o "$staging/intel"
     xcrun lipo -create "$staging/arm" "$staging/intel" -output "$content/MacOS/ClipsInstaller"
 else
     compile -o "$content/MacOS/ClipsInstaller"
@@ -56,6 +59,7 @@ codesign --options runtime --force "$timestamp" --sign "${SIGN_IDENTITY:--}" "$b
 codesign --verify --strict --all-architectures --verbose=2 "$bundle"
 case "$mode" in
     release)
+        Tools/CheckPlatforms.sh "$bundle"
         ditto -c -k --sequesterRsrc --keepParent "$bundle" "$staging/Clips-Installer.zip"
         ditto -x -k "$staging/Clips-Installer.zip" "$staging/verify"
         codesign --verify --strict --all-architectures "$staging/verify/$name.app"
@@ -65,7 +69,7 @@ case "$mode" in
         codesign --verify --strict --all-architectures "build/$name.app"
         ;;
     check)
-        for locale in en ru; do
+        for locale in en ru de it ja uk pt-BR zh-Hans; do
             for action in return drag personal; do
                 "$content/MacOS/ClipsInstaller" --check "$PWD/build/preview" "$locale" "$action" -AppleLanguages "($locale)"
             done

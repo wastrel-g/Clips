@@ -46,7 +46,7 @@ private func checkPinnedHistory(_ directory: URL) throws {
     let menus = Menus(session)
     menus.populate(menu, .history)
     try expect(menu.items.compactMap { $0.representedObject as? Pick }.first == .history(first), "pin in native menu")
-    try expect(menu.items.contains { $0.title == localized("С 3 по 3", "From 3 to 3") }, "groups count pins once")
+    try expect(menu.items.contains { $0.title == tr("menu.range", 3, 3) }, "groups count pins once")
     session.prefs.sort = .created
     session.add(Payload(text: "First"))
     try drain(session)
@@ -185,7 +185,9 @@ private func checkSequentialPaste() throws {
     state.startQueue([b, file, a], pid: 101)
     state.nextPaste(pid: 101)
     try drain(state)
-    try expect(board.string(forType: .string) == "B" && state.pasteQueue?.progress == "2/3", "one write per step")
+    try expect(
+        board.string(forType: .string) == "B" && state.pasteQueue?.progress == "1/3"
+            && state.pasteQueue?.prepared == true, "one write per step")
     state.poll(force: true)
     try drain(state)
     try expect(state.history == original, "manual paste does not re-record a queued copy")
@@ -199,7 +201,9 @@ private func checkSequentialPaste() throws {
     try expect(board.data(forType: .pdf) == pdf.bytes && state.pasteQueue?.destination == 102, "confirm new app")
     state.nextPaste(pid: 102)
     try drain(state)
-    try expect(state.pasteQueue == nil && board.string(forType: .string) == "A", "last step ends queue")
+    try expect(state.pasteQueue?.atEnd == true && board.string(forType: .string) == "A", "last step remains available")
+    state.nextPaste(pid: 102)
+    try expect(state.pasteQueue == nil, "explicit finish")
     try expect(state.history == original, "originals and their order remain unchanged")
 
     state.startQueue([broken, b], pid: nil)
@@ -347,7 +351,8 @@ private func checkBatchPanel() throws {
     try expect(session.pasteQueue != nil && panel.visible, "held next key cannot skip items")
     try key(45, .command)
     try drain(session)
-    try expect(session.pasteQueue == nil && board.string(forType: .string) == "Delta", "queue step from panel")
+    try expect(session.pasteQueue?.atEnd == true && board.string(forType: .string) == "Delta", "queue step from panel")
+    session.cancelQueue()
     panel.open(.history, selecting: true)
     try key(49)
     try key(53)
@@ -430,7 +435,7 @@ private func checkBatchControls() throws {
         try unwrap(
             nested(view).compactMap { $0 as? NSButton }.first { $0.accessibilityLabel() == label || $0.title == label })
     }
-    try button(localized("Предпросмотр", "Preview")).performClick(nil)
+    try button(tr("selection.preview")).performClick(nil)
     try drain(session)
     let preview = try unwrap(nested(view).compactMap { $0 as? NSTextView }.first { !$0.isEditable })
     try expect(panel.previewing && preview.string == "Line two, Line one", "preview includes chosen delimiter")
@@ -438,13 +443,13 @@ private func checkBatchControls() throws {
     try drain(session)
     try expect(board.string(forType: .string) == "Line two, Line one" && !panel.visible, "mouse join matches preview")
     panel.open(.history)
-    try button(localized("Выбрать несколько", "Select multiple")).performClick(nil)
+    try button(tr("selection.start")).performClick(nil)
     try context(1, action: "mark")
     try context(0, action: "mark")
     try expect(panel.marked == [pdf, a], "mixed selections permitted")
     let mergeButton = try button(panel.actionTitle)
     try expect(!mergeButton.isEnabled, "plain-text join unavailable for mixed selection")
-    let queued = try button(localized("По очереди  ⌥↩", "One by one  ⌥↩"))
+    let queued = try button(tr("one.by.one"))
     try expect(queued.isEnabled, "mixed items can still be queued")
     queued.performClick(nil)
     try drain(session)
@@ -452,7 +457,7 @@ private func checkBatchControls() throws {
         board.data(forType: .pdf) == Data([3, 5, 7]) && session.pasteQueue?.remaining.first == a,
         "queue preserves PDF and order")
     panel.open(.history)
-    try button(localized("Отменить очередь", "Cancel queue")).performClick(nil)
+    try button(tr("cancel.queue")).performClick(nil)
     try drain(session)
     try expect(panel.visible && session.pasteQueue == nil && session.history.count == 3, "cancel from the panel")
 }

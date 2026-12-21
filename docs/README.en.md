@@ -42,6 +42,8 @@ Expand **Local folder checks** to look for newer copies of Clips in a trusted fo
 
 ## Shortcuts
 
+In General, choose **Language** to switch immediately or select **System**. Clips and its installer support English, Russian, German, Italian, Japanese, Ukrainian, Brazilian Portuguese and Simplified Chinese. System uses the first supported language in macOS preferences and defaults to English. A manual selection is saved in Clips. The installer and system permission dialogs follow macOS.
+
 Change global shortcuts in **Shortcuts**. Clips identifies inactive shortcuts. Free the combination in the other app and retry, or choose another key. Disabling a folder releases its shortcut. To use the standard menu with folders, turn off **Show search in shortcut menus** in General.
 
 | Shortcut | Action |
@@ -63,6 +65,16 @@ Change global shortcuts in **Shortcuts**. Clips identifies inactive shortcuts. F
 Right-click a result to see its actions. Named links offer separate commands for the label and the address. If a local file has moved, you can copy its old path, choose a new file or delete the entry. Number shortcuts select only fully visible numbered rows. When numbers are hidden you can type digits into search.
 
 **Paste and delete** keeps the entry until you confirm deletion for an external app. Check the paste first, then choose **Delete pasted item** in the Clips menu or the search panel’s actions menu. An accepted text replacement in the Clips editor can be verified directly. For ten seconds after deletion you can restore an ordinary item that fits within 16 MiB and the current history limits. Confidential or larger entries require confirmation before permanent deletion.
+
+## Search and copy actions
+
+In Clips 1.1, press **⌘F** in search or history to open **History filters**. Combine the source app (including unknown sources), format, date and pinned status. The last seven days include today. A custom range includes both dates in local time. Click the active conditions to reset a single filter or choose **Reset all**. Items hidden by a filter keep their selection order.
+
+If the original query has no matches, Clips checks the same keys on English, Russian and Ukrainian layouts. For example, `руддщ` can find `hello`. The entered query stays intact. Suggestions pause during marked text input.
+
+Choose **Edit before pasting** from a text item's context menu. The editable copy uses plain text. Return inserts a line break, ⌘Z undoes an edit and Esc cancels. Choose **Copy** or **Paste** (⌘Return). The original item and pin stay intact.
+
+Right-click an image and choose **Read QR code**. Select the image within a group if needed. Recognition runs locally on demand. Pick a code from the list if there are several, then use **Copy** or ⌘Return. Clips never opens a decoded link automatically. If the clipboard changes while the window is open, start the action again.
 
 ## Working with several items
 
@@ -96,6 +108,12 @@ Choose a new line, blank line, space, comma and space, tab or no separator. The 
 
 You can assign a global shortcut for **Next queued item** in settings. It is unassigned by default. After switching apps, choose **Continue here** or return to the original app. **Cancel queue** keeps all original items. The queue lives in memory and stops on session lock, cleanup or removal or replacement of a pending item. Verify each field before submitting a form.
 
+Choose **Collect into queue** in the Clips menu. The indicator shows the count. Copy a city twice and a street once. All three steps remain available even if history merges duplicates. Choose **Finish collecting**, focus the first field and choose **Next**. For existing entries, use ⌘L and ⌥Return as before.
+
+The counter shows the current step. In manual mode a prepared clipboard cannot confirm a completed field. Use **Back**, **Repeat** or **Skip** and choose **Finish** after checking the last field. You move between fields and submit the form yourself. The app switch check cannot distinguish windows of the same app.
+
+Collection allows up to 256 copies and 32 MiB total, subject to your per-item limit. Pausing, locking and canceling clear the queue. Copies saved in history follow your retention settings.
+
 ## Import from Clipy
 
 Quit Clipy. Open **General** in Clips, find **Import from Clipy** and click **Choose database**. For Clipy 1.4.2, the usual database path is
@@ -125,6 +143,8 @@ Choose **Edit snippets** from the menu bar and create a snippet. Clips creates t
 | `{{history:1..3}}` | The first three entries on separate lines |
 | `{{cursor}}` | Cursor position after automatic paste in supported fields |
 | `{{uuid}}` | A new identifier |
+
+Select a snippet and click the keyboard icon below the text to assign, change or remove its shortcut. Disabling a snippet or its folder releases the shortcut. Duplicates start without a shortcut. Review imported substitutions and shortcuts before enabling them. Conflicting shortcuts are skipped.
 
 Preview uses sample text. The editor flags incomplete and unknown expressions. Search in the editor covers the selected folder. Disabling a snippet or folder hides it from menus and search, and keeps it available in the editor.
 
@@ -157,6 +177,8 @@ Use Command Line Tools with the macOS 27.3 SDK or later to build Clips. Building
 | `make test-release` | Repeat the suite with production compiler optimizations |
 | `make measure` | Measure large searches, rapid typing and XML work |
 | `make update-check` | Exercise v1.0.2 from the Git tag, the current updater and recovery after failed launches |
+| `make rollback-check` | Read a new sample library and preferences with v1.0.4 |
+| `make ventura-check` | Probe Intel macOS 13 compilation and linking in a temporary directory |
 | `make verify` | Build Clips and check both architectures and the code signature |
 | `make preview` | Run interface checks with sample data and save screenshots |
 | `make installer` | Build the standalone installer |

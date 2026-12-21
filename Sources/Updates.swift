@@ -51,7 +51,7 @@ extension Session {
         picker.canChooseFiles = false
         picker.canChooseDirectories = true
         picker.allowsMultipleSelection = false
-        picker.prompt = localized("Выбрать", "Choose")
+        picker.prompt = tr("choose")
         guard picker.runModal() == .OK, let url = picker.url else { return }
         prefs.updateDirectory = url
         prefs.lastChecked = nil
@@ -76,25 +76,20 @@ extension Session {
                     let skipped =
                         scan.skipped == 0
                         ? ""
-                        : localized(
-                            "\nПропущено непригодных сборок   \(scan.skipped)",
-                            "\nSkipped invalid builds   \(scan.skipped)")
+                        : tr("skipped.invalid.builds", scan.skipped)
                     guard let release = scan.best else {
                         self.updateSummary =
-                            localized(
-                                "В папке нет более новой версии", "No newer version in this folder") + skipped
+                            tr("no.newer.version.in.this.folder") + skipped
                         return
                     }
-                    let summary = localized("Доступна версия ", "New version available ") + release.version + skipped
+                    let summary = tr("new.version.available") + release.version + skipped
                     self.updateSummary = summary
                     if manual {
                         let dialog = NSAlert()
                         dialog.messageText = summary
-                        dialog.informativeText = localized(
-                            "Устанавливайте только сборки из доверенного источника",
-                            "Only install builds from a trusted source")
-                        dialog.addButton(withTitle: localized("Показать в Finder", "Show in Finder"))
-                        dialog.addButton(withTitle: localized("Позже", "Later"))
+                        dialog.informativeText = tr("only.install.builds.from.a.trusted")
+                        dialog.addButton(withTitle: tr("show.in.finder"))
+                        dialog.addButton(withTitle: tr("later"))
                         if dialog.runModal() == .alertFirstButtonReturn {
                             NSWorkspace.shared.activateFileViewerSelecting([release.url])
                         }

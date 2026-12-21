@@ -8,6 +8,12 @@ struct InstalledApp: Equatable, Sendable {
     let build: Int
     let key: Data
 
+    static func supports(_ system: String, architecture: String, info: [String: Any]) -> Bool {
+        let platforms = info["LSMinimumSystemVersionByArchitecture"] as? [String: String]
+        guard let minimum = platforms?[architecture] ?? info["LSMinimumSystemVersion"] as? String else { return true }
+        return system.compare(minimum, options: .numeric) != .orderedAscending
+    }
+
     init(at url: URL) throws {
         let properties = try url.resourceValues(forKeys: [.isSymbolicLinkKey, .isDirectoryKey])
         guard properties.isSymbolicLink == false, properties.isDirectory == true else { throw UpdateError.location }
@@ -26,12 +32,9 @@ struct InstalledApp: Equatable, Sendable {
         #else
             let architecture = "x86_64"
         #endif
-        let platforms = values["LSMinimumSystemVersionByArchitecture"] as? [String: String]
-        if let minimum = platforms?[architecture] ?? values["LSMinimumSystemVersion"] as? String {
-            let os = ProcessInfo.processInfo.operatingSystemVersion
-            let system = "\(os.majorVersion).\(os.minorVersion).\(os.patchVersion)"
-            guard system.compare(minimum, options: .numeric) != .orderedAscending else { throw UpdateError.unsupported }
-        }
+        let os = ProcessInfo.processInfo.operatingSystemVersion
+        let system = "\(os.majorVersion).\(os.minorVersion).\(os.patchVersion)"
+        guard Self.supports(system, architecture: architecture, info: values) else { throw UpdateError.unsupported }
         self.url = url
         self.identifier = identifier
         self.version = version

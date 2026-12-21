@@ -106,7 +106,8 @@ final class AppController: NSObject, NSApplicationDelegate {
             session.updater.canRestart = { [weak self, weak session] background in
                 guard let self, let session else { return false }
                 return !self.quitting && !self.restarting && !session.transferring && !session.pendingPaste
-                    && !session.xmlBusy && !session.readOnly && !session.installing && !session.applyingPolicy
+                    && !session.xmlBusy && session.copyPanel == nil && !session.readOnly && !session.installing
+                    && !session.applyingPolicy
                     && !session.clearing && session.capturePending == 0 && !session.snippetError
                     && !session.policyFailed && !session.clearFailed
                     && session.writeProblem == nil && self.menus?.isTracking != true
@@ -147,7 +148,7 @@ final class AppController: NSObject, NSApplicationDelegate {
                 }
                 if self.menuLanguage != Language.current {
                     self.installEditMenu()
-                    self.editor?.window.title = localized("Шаблоны", "Snippets")
+                    self.editor?.window.title = tr("snippets")
                 }
                 if self.session?.protectedSession == true {
                     self.batchFeedback?.update(nil)
@@ -184,10 +185,10 @@ final class AppController: NSObject, NSApplicationDelegate {
             NSApp.bringClipsForward()
             let alert = NSAlert()
             alert.alertStyle = .warning
-            alert.messageText = localized("Не удалось запустить Clips", "Couldn’t open Clips")
+            alert.messageText = tr("couldn.t.open.clips")
             alert.informativeText = (error as? Issue ?? .storage).localizedDescription
-            alert.addButton(withTitle: localized("Повторить", "Retry"))
-            alert.addButton(withTitle: localized("Выйти", "Quit"))
+            alert.addButton(withTitle: tr("retry"))
+            alert.addButton(withTitle: tr("quit"))
             if alert.runModal() == .alertFirstButtonReturn {
                 DispatchQueue.main.async { self.load() }
             } else {
@@ -230,31 +231,31 @@ final class AppController: NSObject, NSApplicationDelegate {
         let main = NSMenu()
         bar.addItem(NSMenuItem())
         bar.items[0].submenu = main
-        main.addItem(withTitle: localized("Настройки", "Settings"), action: #selector(openSettings), keyEquivalent: ",")
+        main.addItem(withTitle: tr("settings"), action: #selector(openSettings), keyEquivalent: ",")
             .target = self
         main.addItem(
-            withTitle: localized("Завершить Clips", "Quit Clips"), action: #selector(NSApplication.terminate(_:)),
+            withTitle: tr("quit.clips"), action: #selector(NSApplication.terminate(_:)),
             keyEquivalent: "q")
-        let edit = NSMenu(title: localized("Правка", "Edit"))
+        let edit = NSMenu(title: tr("edit"))
         bar.addItem(NSMenuItem())
         bar.items[1].submenu = edit
-        edit.addItem(withTitle: localized("Отменить", "Undo"), action: Selector(("undo:")), keyEquivalent: "z")
-        edit.addItem(withTitle: localized("Повторить", "Redo"), action: Selector(("redo:")), keyEquivalent: "Z")
+        edit.addItem(withTitle: tr("undo"), action: Selector(("undo:")), keyEquivalent: "z")
+        edit.addItem(withTitle: tr("redo"), action: Selector(("redo:")), keyEquivalent: "Z")
         edit.addItem(.separator())
-        edit.addItem(withTitle: localized("Вырезать", "Cut"), action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        edit.addItem(withTitle: tr("cut"), action: #selector(NSText.cut(_:)), keyEquivalent: "x")
         edit.addItem(
-            withTitle: localized("Скопировать", "Copy"), action: #selector(NSText.copy(_:)), keyEquivalent: "c")
-        edit.addItem(withTitle: localized("Вставить", "Paste"), action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+            withTitle: tr("copy"), action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        edit.addItem(withTitle: tr("paste"), action: #selector(NSText.paste(_:)), keyEquivalent: "v")
         edit.addItem(
-            withTitle: localized("Выбрать всё", "Select All"), action: #selector(NSText.selectAll(_:)),
+            withTitle: tr("select.all"), action: #selector(NSText.selectAll(_:)),
             keyEquivalent: "a")
-        let window = NSMenu(title: localized("Окно", "Window"))
+        let window = NSMenu(title: tr("window"))
         bar.addItem(NSMenuItem())
         bar.items[2].submenu = window
         window.addItem(
-            withTitle: localized("Закрыть", "Close"), action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+            withTitle: tr("close"), action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         window.addItem(
-            withTitle: localized("Свернуть", "Minimize"), action: #selector(NSWindow.performMiniaturize(_:)),
+            withTitle: tr("minimize"), action: #selector(NSWindow.performMiniaturize(_:)),
             keyEquivalent: "m"
         )
         NSApp.windowsMenu = window
@@ -302,6 +303,8 @@ final class AppController: NSObject, NSApplicationDelegate {
             session.updatePermissions()
             session.poll()
             session.nextPaste(pid: pid)
+        case "collect": session.beginCollection()
+        case "finishCollection": session.finishCollection()
         case "cancelQueue": session.cancelQueue()
         case "snippets": show(.snippets, key: action)
         case "pause": session.togglePause()
@@ -323,6 +326,25 @@ final class AppController: NSObject, NSApplicationDelegate {
             session.refreshUI?()
         case "quit": NSApp.terminate(nil)
         default:
+            if action.hasPrefix("snippet."), let id = UUID(uuidString: String(action.dropFirst(8))),
+                session.snippet(id) != nil
+            {
+                let origin = session.target
+                session.updatePermissions()
+                session.poll()
+                session.select(.snippet(id), pid: origin)
+                return
+            }
+            if action.hasPrefix("editSnippet."), let id = UUID(uuidString: String(action.dropFirst(12))),
+                let folder = session.folders.first(where: { $0.snippets.contains(where: { $0.id == id }) })
+            {
+                if editor == nil { editor = EditorWindow(session) }
+                editor?.state.select(folder.id)
+                editor?.state.query = ""
+                editor?.state.itemID = id
+                editor?.show()
+                return
+            }
             if action.hasPrefix("edit."), let id = UUID(uuidString: String(action.dropFirst(5))) {
                 if editor == nil { editor = EditorWindow(session) }
                 editor?.state.select(id)
@@ -341,15 +363,13 @@ final class AppController: NSObject, NSApplicationDelegate {
         let pins = session.pinnedCount
         if pins > 0 {
             let dialog = NSAlert()
-            dialog.messageText = localized("Очистить историю?", "Clear history?")
-            dialog.informativeText = localized(
-                "Закреплено записей — \(pins). Очистку нельзя отменить. Шаблоны и буфер обмена сохранятся.",
-                "\(pins) pinned. Clearing history can’t be undone. Snippets and the clipboard will be kept.")
-            dialog.addButton(withTitle: localized("Отмена", "Cancel")).keyEquivalent = "\u{1B}"
-            let others = dialog.addButton(withTitle: localized("Очистить, кроме закреплённых", "Clear unpinned items"))
+            dialog.messageText = tr("clear.history")
+            dialog.informativeText = tr("clear.confirm.pins", pins)
+            dialog.addButton(withTitle: tr("cancel")).keyEquivalent = "\u{1B}"
+            let others = dialog.addButton(withTitle: tr("clear.unpinned.items"))
             others.isEnabled = pins < session.history.count
             dialog.addButton(
-                withTitle: localized("Удалить всё, включая закреплённые", "Clear all, including pinned items")
+                withTitle: tr("clear.all.including.pinned.items")
             )
             .hasDestructiveAction = true
             NSApp.bringClipsForward()
@@ -361,12 +381,10 @@ final class AppController: NSObject, NSApplicationDelegate {
         }
         if session.prefs.confirmClear {
             let dialog = NSAlert()
-            dialog.messageText = localized("Очистка истории", "Clear clipboard history")
-            dialog.informativeText = localized(
-                "Шаблоны и буфер обмена сохранятся\nВосстановить историю после очистки нельзя",
-                "Snippets and the clipboard will be kept\nCleared history cannot be restored")
-            dialog.addButton(withTitle: localized("Очистить", "Clear")).hasDestructiveAction = true
-            dialog.addButton(withTitle: localized("Отмена", "Cancel")).keyEquivalent = "\u{1B}"
+            dialog.messageText = tr("clear.clipboard.history")
+            dialog.informativeText = tr("snippets.and.the.clipboard.will.be")
+            dialog.addButton(withTitle: tr("clear")).hasDestructiveAction = true
+            dialog.addButton(withTitle: tr("cancel")).keyEquivalent = "\u{1B}"
             dialog.showsSuppressionButton = true
             NSApp.bringClipsForward()
             guard dialog.runModal() == .alertFirstButtonReturn else { return }
@@ -392,12 +410,10 @@ final class AppController: NSObject, NSApplicationDelegate {
             return .terminateNow
         } catch {
             let alert = NSAlert()
-            alert.messageText = localized("Изменения не сохранены", "Changes weren’t saved")
-            alert.informativeText = localized(
-                "Если закрыть Clips сейчас, последние изменения могут потеряться",
-                "Quitting now may discard recent changes")
-            alert.addButton(withTitle: localized("Остаться", "Stay"))
-            alert.addButton(withTitle: localized("Выйти", "Quit")).hasDestructiveAction = true
+            alert.messageText = tr("changes.weren.t.saved")
+            alert.informativeText = tr("quitting.now.may.discard.recent.changes")
+            alert.addButton(withTitle: tr("stay"))
+            alert.addButton(withTitle: tr("quit")).hasDestructiveAction = true
             return alert.runModal() == .alertFirstButtonReturn ? .terminateCancel : .terminateNow
         }
     }

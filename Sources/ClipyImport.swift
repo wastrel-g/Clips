@@ -247,7 +247,7 @@ extension Folder {
         else { return false }
         return zip(snippets, other.snippets).allSatisfy {
             $0.name.utf8.elementsEqual($1.name.utf8) && $0.enabled == $1.enabled
-                && $0.text.utf8.elementsEqual($1.text.utf8) && $0.macros == $1.macros
+                && $0.text.utf8.elementsEqual($1.text.utf8) && $0.macros == $1.macros && $0.shortcut == $1.shortcut
         }
     }
 }

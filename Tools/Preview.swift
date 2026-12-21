@@ -318,6 +318,48 @@ enum Preview {
             try snapshot(englishEditor.window, theme.rawValue + "-editor-en")
             englishEditor.window.orderOut(nil)
         }
+        let localizedSettings = SettingsWindow(english)
+        guard Language.catalogs.count == 8 else { throw Issue.read }
+        for language in Language.supported {
+            english.prefs.language = language
+            localizedSettings.refreshLanguage()
+            for theme in [Theme.light, Theme.dark] {
+                english.prefs.theme = theme
+                let prefix = "qa-" + language.rawValue + "-" + theme.rawValue + "-"
+                let editCopy = CopyPanel(.edit)
+                editCopy.show(Payload(text: "Clips\n123"), prefs: english.prefs)
+                try snapshot(editCopy.window, prefix + "edit-copy")
+                editCopy.close()
+                let qr = CopyPanel(.qr(0))
+                qr.show(Payload(text: "invalid"), prefs: english.prefs)
+                try snapshot(qr.window, prefix + "qr-error")
+                qr.close()
+                englishPanel.open(.main)
+                englishPanel.setFilter(HistoryFilter(kind: .text, period: .today))
+                try snapshot(englishPanel.window, prefix + "filter", content: true)
+                try key(125, in: englishPanel)
+                try key(126, in: englishPanel)
+                try key(53, in: englishPanel)
+                guard !englishPanel.visible else { throw Issue.noSelection }
+                englishPanel.open(.history, selecting: true)
+                try key(49, in: englishPanel)
+                try snapshot(englishPanel.window, prefix + "selection", content: true)
+                englishPanel.hide()
+                english.beginCollection()
+                englishPanel.open(.history)
+                try snapshot(englishPanel.window, prefix + "collect", content: true)
+                englishPanel.hide()
+                english.cancelQueue()
+                englishEditor.show()
+                try snapshot(englishEditor.window, prefix + "editor")
+                englishEditor.window.orderOut(nil)
+                for pane in SettingsPane.allCases {
+                    localizedSettings.show(pane)
+                    try snapshot(localizedSettings.window, prefix + pane.rawValue)
+                }
+                localizedSettings.window.orderOut(nil)
+            }
+        }
         try english.finish()
         print("Rendered both appearances in isolated sessions")
     }

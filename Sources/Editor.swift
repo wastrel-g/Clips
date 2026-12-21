@@ -69,7 +69,7 @@ final class EditorState: ObservableObject {
     }
     func appendFolder() {
         var next = session.folders
-        let folder = Folder(name: localized("Новая папка", "New folder"))
+        let folder = Folder(name: tr("new.folder"))
         next.append(folder)
         session.updateFolders(next)
         select(folder.id)
@@ -79,7 +79,7 @@ final class EditorState: ObservableObject {
     func appendSnippet() {
         if folder == nil { appendFolder() }
         guard let id = folderID else { return }
-        let snippet = Snippet(name: localized("Новый шаблон", "New snippet"))
+        let snippet = Snippet(name: tr("new.snippet"))
         changeFolder(id) { $0.snippets.append(snippet) }
         query = ""
         itemID = snippet.id
@@ -112,7 +112,8 @@ final class EditorState: ObservableObject {
         guard let folder, let idx = folder.snippets.firstIndex(where: { $0.id == id }) else { return }
         var copy = folder.snippets[idx]
         copy.id = UUID()
-        copy.name += localized(" копия", " copy")
+        copy.shortcut = nil
+        copy.name += tr("duplicate.suffix")
         changeFolder(folder.id) { $0.snippets.insert(copy, at: idx + 1) }
         query = ""
         itemID = copy.id
@@ -145,14 +146,13 @@ final class EditorState: ObservableObject {
     func askRemoval(folder: Folder? = nil, item: Snippet? = nil) {
         guard let name = folder?.displayName ?? item?.name else { return }
         let alert = NSAlert()
-        alert.messageText = localized("Удаление «\(name.shortened(60))»", "Deleting “\(name.shortened(60))”")
+        alert.messageText = tr("deleting", name.shortened(60))
         alert.informativeText =
             folder == nil
-            ? localized("Отменить это действие нельзя", "This can’t be undone")
-            : localized(
-                "Все шаблоны этой папки также будут удалены", "All snippets in this folder will also be deleted")
-        alert.addButton(withTitle: localized("Удалить", "Delete")).hasDestructiveAction = true
-        alert.addButton(withTitle: localized("Отмена", "Cancel")).keyEquivalent = "\u{1B}"
+            ? tr("delete.irreversible")
+            : tr("all.snippets.in.this.folder.will")
+        alert.addButton(withTitle: tr("delete")).hasDestructiveAction = true
+        alert.addButton(withTitle: tr("cancel")).keyEquivalent = "\u{1B}"
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         if let folder { removeFolder(folder.id) }
         if let item { removeItem(item.id) }
@@ -177,8 +177,8 @@ final class EditorState: ObservableObject {
                     let plan = try Template.Plan(item.text)
                     if let warning = plan.warning { return (warning, plan.problemRange) }
                     var sample = Template()
-                    sample.clipboard = { localized("Пример", "Example") }
-                    sample.history = { "Example \($0)" }
+                    sample.clipboard = { tr("example") }
+                    sample.history = { tr("entry", $0) }
                     _ = try sample.render(plan)
                     return (nil, nil)
                 } catch { return (error.localizedDescription, nil) }
@@ -191,11 +191,11 @@ final class EditorState: ObservableObject {
     func previewTemplate() {
         guard let item else { return }
         var sample = Template()
-        sample.clipboard = { localized("Пример", "Example") }
-        sample.history = { localized("Запись \($0)", "Entry \($0)") }
+        sample.clipboard = { tr("example") }
+        sample.history = { tr("entry", $0) }
         do {
             let alert = NSAlert()
-            alert.messageText = localized("Предпросмотр на примерах", "Preview with sample data")
+            alert.messageText = tr("preview.with.sample.data")
             alert.informativeText = try sample.render(item.text).text.clipped(1800)
             alert.runModal()
         } catch { self.error = error.localizedDescription }
@@ -232,28 +232,29 @@ final class EditorState: ObservableObject {
         let dialog = NSOpenPanel()
         dialog.allowedContentTypes = [.xml]
         dialog.allowsMultipleSelection = true
-        dialog.prompt = localized("Импортировать", "Import")
-        dialog.message = localized(
-            "Выберите один XML или все части одной выгрузки", "Choose a single XML file or all parts of an export")
+        dialog.prompt = tr("import")
+        dialog.message = tr("choose.a.single.xml.file.or")
         guard dialog.runModal() == .OK else { return }
         let urls = dialog.urls
-        run(localized("Проверка XML", "Checking XML")) { [self] in
+        run(tr("checking.xml")) { [self] in
             var loaded = try await background { try SnippetXML.read(urls) }
-            if loaded.contains(where: { $0.shortcut != nil || $0.snippets.contains(where: \.macros) }) {
+            if loaded.contains(where: {
+                $0.shortcut != nil || $0.snippets.contains(where: { $0.macros || $0.shortcut != nil })
+            }) {
                 let question = NSAlert()
-                question.messageText = localized(
-                    "Подстановки и клавиши из файла", "Imported substitutions and shortcuts")
-                question.informativeText = localized(
-                    "Подстановки могут читать буфер и историю. Включайте их только для проверенных файлов",
-                    "Substitutions may read the clipboard and history. Only enable them for trusted files.")
-                question.addButton(withTitle: localized("Только текст", "Text only"))
-                question.addButton(withTitle: localized("Включить", "Enable"))
-                question.addButton(withTitle: localized("Отмена", "Cancel")).keyEquivalent = "\u{1B}"
+                question.messageText = tr("imported.substitutions.and.shortcuts")
+                question.informativeText = tr("substitutions.may.read.the.clipboard.and")
+                question.addButton(withTitle: tr("text.only"))
+                question.addButton(withTitle: tr("enable"))
+                question.addButton(withTitle: tr("cancel")).keyEquivalent = "\u{1B}"
                 let answer = question.runModal()
                 if answer == .alertFirstButtonReturn {
                     for i in loaded.indices {
                         loaded[i].shortcut = nil
-                        for j in loaded[i].snippets.indices { loaded[i].snippets[j].macros = false }
+                        for j in loaded[i].snippets.indices {
+                            loaded[i].snippets[j].macros = false
+                            loaded[i].snippets[j].shortcut = nil
+                        }
                     }
                 } else if answer != .alertSecondButtonReturn {
                     return
@@ -264,16 +265,14 @@ final class EditorState: ObservableObject {
             let keys = session.prefs.shortcuts
             let plan = try await background { FolderMerge(existing: existing, incoming: input, shortcuts: keys) }
             let alert = NSAlert()
-            alert.messageText = localized("Импорт папок", "Import folders")
-            alert.informativeText = localized(
-                "Новые  \(plan.added)\nПовторы  \(plan.duplicates)\nОдноимённые с другим текстом  \(plan.conflicts)\nСуществующие папки сохранятся",
-                "New  \(plan.added)\nDuplicates  \(plan.duplicates)\nSame name with changes  \(plan.conflicts)\nExisting folders will be kept."
-            )
+            alert.messageText = tr("import.folders")
+            alert.informativeText = tr(
+                "new.duplicates.same.name.with.changes", plan.added, plan.duplicates, plan.conflicts)
             alert.addButton(
                 withTitle: plan.duplicates == 0
-                    ? localized("Добавить", "Add") : localized("Пропустить повторы", "Skip duplicates"))
-            if plan.duplicates > 0 { alert.addButton(withTitle: localized("Сохранить копии", "Keep copies")) }
-            let cancel = alert.addButton(withTitle: localized("Отмена", "Cancel"))
+                    ? tr("add") : tr("skip.duplicates"))
+            if plan.duplicates > 0 { alert.addButton(withTitle: tr("keep.copies")) }
+            let cancel = alert.addButton(withTitle: tr("cancel"))
             cancel.keyEquivalent = "\u{1B}"
             let result = alert.runModal()
             guard result == .alertFirstButtonReturn || (result == .alertSecondButtonReturn && plan.duplicates > 0)
@@ -288,12 +287,11 @@ final class EditorState: ObservableObject {
             }
             if !merge.omitted.isEmpty {
                 let note = NSAlert()
-                note.messageText = localized(
-                    "Занятые сочетания будут пропущены", "Conflicting shortcuts will be skipped")
+                note.messageText = tr("conflicting.shortcuts.will.be.skipped")
                 note.informativeText =
                     merge.omitted.prefix(12).joined(separator: "\n") + (merge.omitted.count > 12 ? "\n…" : "")
-                note.addButton(withTitle: localized("Продолжить", "Continue"))
-                note.addButton(withTitle: localized("Отмена", "Cancel")).keyEquivalent = "\u{1B}"
+                note.addButton(withTitle: tr("continue"))
+                note.addButton(withTitle: tr("cancel")).keyEquivalent = "\u{1B}"
                 guard note.runModal() == .alertFirstButtonReturn else { return }
             }
             try Task.checkCancellation()
@@ -305,12 +303,10 @@ final class EditorState: ObservableObject {
 
     func exportXML() {
         let snapshot = session.folders
-        run(localized("Подготовка XML", "Preparing XML")) { [self] in
+        run(tr("preparing.xml")) { [self] in
             let parts = try await background { try SnippetXML.encodeParts(snapshot) }
             let destination: URL
-            let notice = localized(
-                "XML содержит все шаблоны в открытом виде, включая отключённые",
-                "XML contains all snippets in plain text, including disabled ones.")
+            let notice = tr("xml.contains.all.snippets.in.plain")
             if parts.count == 1 {
                 let dialog = NSSavePanel()
                 dialog.allowedContentTypes = [.xml]
@@ -322,11 +318,9 @@ final class EditorState: ObservableObject {
                 let dialog = NSOpenPanel()
                 dialog.canChooseDirectories = true
                 dialog.canChooseFiles = false
-                dialog.prompt = localized("Сохранить", "Save")
+                dialog.prompt = tr("save")
                 dialog.message =
-                    localized(
-                        "Будет создана папка с \(parts.count) файлами.\n",
-                        "A folder with \(parts.count) files will be created.\n") + notice
+                    tr("export.multiple.files", parts.count) + notice
                 guard dialog.runModal() == .OK, let url = dialog.url else { return }
                 destination = url.appendingPathComponent("Snippets-" + UUID().uuidString.prefix(8), isDirectory: true)
             }
@@ -357,7 +351,7 @@ private struct SnippetText: NSViewRepresentable {
             text.isAutomaticTextReplacementEnabled = false
             text.isAutomaticSpellingCorrectionEnabled = false
             text.drawsBackground = false
-            text.setAccessibilityLabel(localized("Текст шаблона", "Snippet text"))
+            text.setAccessibilityLabel(tr("snippet.text"))
             text.delegate = context.coordinator
             editor.textView = text
         }
@@ -365,7 +359,7 @@ private struct SnippetText: NSViewRepresentable {
     }
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         guard let text = scroll.documentView as? NSTextView else { return }
-        text.setAccessibilityLabel(localized("Текст шаблона", "Snippet text"))
+        text.setAccessibilityLabel(tr("snippet.text"))
         if text.string != item.text, !text.hasMarkedText() { text.string = item.text }
         if let layout = text.layoutManager {
             layout.removeTemporaryAttribute(
@@ -416,7 +410,7 @@ final class EditorWindow {
             styleMask: [.titled, .closable, .resizable, .miniaturizable], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.contentMinSize = NSSize(width: 760, height: 370)
-        window.title = localized("Шаблоны", "Snippets")
+        window.title = tr("snippets")
         let host = NSHostingView(rootView: EditorView(session: session, editor: state))
         host.sizingOptions = []
         window.contentView = host
@@ -424,7 +418,7 @@ final class EditorWindow {
         if !session.demo { window.setFrameAutosaveName("ClipsEditorWindow") }
     }
     func show() {
-        window.title = localized("Шаблоны", "Snippets")
+        window.title = tr("snippets")
         if !state.session.demo { NSApp.bringClipsForward() }
         window.makeKeyAndOrderFront(nil)
     }
@@ -433,26 +427,27 @@ final class EditorWindow {
 private struct EditorView: View {
     @ObservedObject var session: Session
     @ObservedObject var editor: EditorState
+    @LocalState private var shortcutEditor: UUID?
     @FocusState private var nameFocus: UUID?
     var body: some View {
         VStack(spacing: 0) {
             if session.snippetError {
                 HStack {
                     Label(
-                        localized("Изменения не сохранены", "Unsaved changes"), systemImage: "exclamationmark.triangle")
+                        tr("unsaved.changes"), systemImage: "exclamationmark.triangle")
                     Spacer()
-                    Button(localized("Повторить", "Retry")) { session.saveFolders() }
+                    Button(tr("retry")) { session.saveFolders() }
                 }.padding(9)
                 Divider()
             }
             if session.folders.isEmpty {
                 VStack(spacing: 16) {
-                    Text(localized("Нет шаблонов", "No snippets")).font(.title2.weight(.semibold))
+                    Text(tr("no.snippets")).font(.title2.weight(.semibold))
                     HStack(spacing: 10) {
-                        Button(localized("Импортировать XML", "Import XML")) { editor.importXML() }
-                        Button(localized("Новая папка", "New folder")) { editor.appendFolder() }
+                        Button(tr("import.xml")) { editor.importXML() }
+                        Button(tr("new.folder")) { editor.appendFolder() }
                             .keyboardShortcut("n", modifiers: [.command, .shift])
-                        Button(localized("Создать шаблон", "New snippet")) { editor.appendSnippet() }
+                        Button(tr("action.create.snippet")) { editor.appendSnippet() }
                             .keyboardShortcut("n", modifiers: .command)
                             .buttonStyle(.borderedProminent)
                     }
@@ -475,28 +470,28 @@ private struct EditorView: View {
                 HStack(spacing: 12) {
                     ProgressView().controlSize(.small)
                     Text(message)
-                    Button(localized("Отменить", "Cancel")) { editor.cancel() }.keyboardShortcut(.cancelAction)
+                    Button(tr("action.cancel")) { editor.cancel() }.keyboardShortcut(.cancelAction)
                 }.padding().background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
             }
         }
         .task(id: session.prefs.language) { editor.updateDiagnostic() }
         .alert(
-            localized("Шаблоны", "Snippets"),
+            tr("snippets"),
             isPresented: Binding(get: { editor.error != nil }, set: { if !$0 { editor.error = nil } })
         ) {
             Button("OK") { editor.error = nil }
         } message: {
             Text(editor.error ?? "")
         }
-        .environment(\.locale, Locale(identifier: Language.russian ? "ru_RU" : "en_US"))
+        .environment(\.locale, Language.locale)
     }
     private var folderList: some View {
         VStack(spacing: 0) {
             List(selection: Binding(get: { editor.folderID }, set: { id in if let id { editor.select(id) } })) {
-                Section(localized("Папки", "Folders")) {
+                Section(tr("folders")) {
                     ForEach(session.folders) { folder in
                         Label(
-                            folder.enabled ? folder.displayName : folder.displayName + localized(" (выкл.)", " (off)"),
+                            folder.enabled ? folder.displayName : folder.displayName + tr("off"),
                             systemImage: "folder"
                         )
                         .lineLimit(1).opacity(folder.enabled ? 1 : 0.55)
@@ -526,52 +521,52 @@ private struct EditorView: View {
                 Button {
                     editor.appendFolder()
                 } label: {
-                    Label(localized("Новая папка", "New folder"), systemImage: "folder.badge.plus")
+                    Label(tr("new.folder"), systemImage: "folder.badge.plus")
                 }
                 .fixedSize()
                 .keyboardShortcut("n", modifiers: [.command, .shift])
                 Spacer(minLength: 0)
                 Menu {
-                    Button(localized("Импортировать XML", "Import XML")) { editor.importXML() }
-                    Button(localized("Экспортировать XML", "Export XML")) { editor.exportXML() }.disabled(
+                    Button(tr("import.xml")) { editor.importXML() }
+                    Button(tr("export.xml")) { editor.exportXML() }.disabled(
                         session.folders.isEmpty)
                 } label: {
                     Image(systemName: "arrow.up.arrow.down")
                 }
-                .menuStyle(.borderlessButton).fixedSize().help(localized("Импорт и экспорт", "Import and export"))
-                .accessibilityLabel(localized("Импорт и экспорт", "Import and export"))
+                .menuStyle(.borderlessButton).fixedSize().help(tr("import.and.export"))
+                .accessibilityLabel(tr("import.and.export"))
             }.buttonStyle(.borderless).padding(.horizontal, 12).frame(height: 38)
         }
     }
 
     @ViewBuilder private func folderCommands(_ folder: Folder) -> some View {
-        Button(localized("Переименовать папку", "Rename folder")) {
+        Button(tr("rename.folder")) {
             editor.select(folder.id)
             editor.query = ""
             editor.itemID = nil
             editor.requestNameFocus.send(folder.id)
         }
-        Button(localized("Свойства папки", "Folder settings")) {
+        Button(tr("folder.settings")) {
             editor.select(folder.id)
             editor.query = ""
             editor.itemID = nil
         }
-        Button(folder.enabled ? localized("Отключить", "Disable") : localized("Включить", "Enable")) {
+        Button(folder.enabled ? tr("disable") : tr("enable")) {
             editor.changeFolder(folder.id) { $0.enabled.toggle() }
         }
-        Button(localized("Удалить папку", "Delete folder"), role: .destructive) { editor.askRemoval(folder: folder) }
+        Button(tr("delete.folder"), role: .destructive) { editor.askRemoval(folder: folder) }
     }
     private var snippetList: some View {
         VStack(spacing: 0) {
             HStack {
                 Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                TextField(localized("Поиск", "Search"), text: $editor.query).textFieldStyle(.plain)
+                TextField(tr("search"), text: $editor.query).textFieldStyle(.plain)
                 if !editor.query.isEmpty {
                     Button {
                         editor.query = ""
                     } label: {
                         Image(systemName: "xmark.circle.fill")
-                    }.buttonStyle(.plain).accessibilityLabel(localized("Очистить поиск", "Clear search"))
+                    }.buttonStyle(.plain).accessibilityLabel(tr("clear.search"))
                 }
                 if let folder = editor.folder {
                     Button {
@@ -580,8 +575,8 @@ private struct EditorView: View {
                     } label: {
                         Image(systemName: "info.circle")
                     }
-                    .buttonStyle(.borderless).help(localized("Свойства папки", "Folder settings"))
-                    .accessibilityLabel(localized("Свойства папки", "Folder settings"))
+                    .buttonStyle(.borderless).help(tr("folder.settings"))
+                    .accessibilityLabel(tr("folder.settings"))
                     .contextMenu { folderCommands(folder) }
                 }
             }.padding(.horizontal, 12).frame(height: 40)
@@ -590,15 +585,15 @@ private struct EditorView: View {
                 ForEach(editor.visibleSnippets) { item in
                     VStack(alignment: .leading, spacing: 4) {
                         HStack {
-                            Text(item.name.isEmpty ? localized("Без названия", "Untitled") : item.name)
+                            Text(item.name.isEmpty ? tr("untitled") : item.name)
                                 .fontWeight(.medium).lineLimit(1)
                             if !item.enabled {
-                                Text(localized("Выключен", "Off")).font(.caption).foregroundStyle(.secondary)
+                                Text(tr("snippet.off")).font(.caption).foregroundStyle(.secondary)
                             }
                         }
                         Text(
                             item.text.isEmpty
-                                ? localized("Нет текста", "Empty")
+                                ? tr("empty")
                                 : String(item.text.prefix(100).prefix { !$0.isNewline })
                         )
                         .font(.callout).foregroundStyle(.secondary).lineLimit(1)
@@ -618,7 +613,7 @@ private struct EditorView: View {
                 if editor.visibleSnippets.isEmpty {
                     Text(
                         editor.query.isEmpty
-                            ? localized("Нет шаблонов", "No snippets") : localized("Ничего не найдено", "No results")
+                            ? tr("no.snippets") : tr("no.results")
                     )
                     .foregroundStyle(.secondary)
                 }
@@ -628,7 +623,7 @@ private struct EditorView: View {
                 Button {
                     editor.appendSnippet()
                 } label: {
-                    Label(localized("Новый шаблон", "New snippet"), systemImage: "plus")
+                    Label(tr("new.snippet"), systemImage: "plus")
                 }
                 .keyboardShortcut("n", modifiers: .command)
                 Spacer()
@@ -638,24 +633,24 @@ private struct EditorView: View {
                     } label: {
                         Image(systemName: "trash")
                     }
-                    .accessibilityLabel(localized("Удалить шаблон", "Delete snippet"))
+                    .accessibilityLabel(tr("delete.snippet"))
                 }
             }.buttonStyle(.borderless).padding(.horizontal, 12).frame(height: 38)
         }
     }
     @ViewBuilder private func snippetCommands(_ item: Snippet) -> some View {
-        Button(localized("Дублировать", "Duplicate")) { editor.duplicate(item.id) }
-        Button(item.enabled ? localized("Отключить", "Disable") : localized("Включить", "Enable")) {
+        Button(tr("duplicate")) { editor.duplicate(item.id) }
+        Button(item.enabled ? tr("disable") : tr("enable")) {
             editor.changeItem(item.id) { $0.enabled.toggle() }
         }
         if session.folders.count > 1 {
-            Menu(localized("Переместить в", "Move to")) {
+            Menu(tr("move.to")) {
                 ForEach(session.folders.filter { $0.id != editor.folderID }) { folder in
                     Button(folder.displayName) { editor.move(item.id, to: folder.id) }
                 }
             }
         }
-        Button(localized("Удалить", "Delete"), role: .destructive) { editor.askRemoval(item: item) }
+        Button(tr("delete"), role: .destructive) { editor.askRemoval(item: item) }
     }
 
     @ViewBuilder private var detail: some View {
@@ -663,7 +658,7 @@ private struct EditorView: View {
             VStack(spacing: 0) {
                 HStack {
                     TextField(
-                        localized("Название шаблона", "Snippet name"),
+                        tr("snippet.name"),
                         text: Binding(
                             get: { item.name },
                             set: { value in
@@ -673,7 +668,7 @@ private struct EditorView: View {
                     .font(.title3.weight(.semibold)).textFieldStyle(.plain)
                     .focused($nameFocus, equals: item.id)
                     Toggle(
-                        localized("Шаблон активен", "Snippet enabled"),
+                        tr("snippet.enabled"),
                         isOn: Binding(
                             get: { item.enabled },
                             set: { value in
@@ -681,13 +676,11 @@ private struct EditorView: View {
                             })
                     ).toggleStyle(.switch).controlSize(.small).fixedSize()
                         .help(
-                            localized(
-                                "Отключённый шаблон скрыт из меню и поиска",
-                                "Disabled snippets stay out of menus and search"))
+                            tr("disabled.snippets.stay.out.of.menus"))
                 }.padding(.horizontal, 18).frame(height: 49)
                 Divider()
                 if item.name.count >= 235 {
-                    Text(localized("Название   \(item.name.count) из 255", "Name   \(item.name.count) of 255")).font(
+                    Text(tr("name.of.255", item.name.count)).font(
                         .caption
                     ).foregroundStyle(.secondary)
                 }
@@ -695,7 +688,7 @@ private struct EditorView: View {
                     .background(Color(nsColor: .textBackgroundColor))
                     .overlay(alignment: .topLeading) {
                         if item.text.isEmpty {
-                            Text(localized("Текст шаблона", "Snippet text")).foregroundStyle(.tertiary)
+                            Text(tr("snippet.text")).foregroundStyle(.tertiary)
                                 .padding(.top, 14).padding(.leading, 18).allowsHitTesting(false)
                         }
                     }
@@ -706,60 +699,75 @@ private struct EditorView: View {
                 }
                 if item.text.utf8.count >= mebibyte * 3 / 4 {
                     Text(
-                        localized(
-                            "Осталось байт   \(mebibyte-item.text.utf8.count)",
-                            "Bytes left   \(mebibyte-item.text.utf8.count)")
+                        tr("bytes.left", mebibyte - item.text.utf8.count)
                     ).font(.caption).foregroundStyle(.secondary).padding(.vertical, 4)
                 }
                 Divider()
                 HStack {
                     Toggle(
-                        localized("Подстановки", "Substitutions"),
+                        tr("substitutions"),
                         isOn: Binding(
                             get: { item.macros },
                             set: { value in
                                 editor.changeItem(item.id) { $0.macros = value }
                             }))
                     Spacer()
+                    Button {
+                        shortcutEditor = item.id
+                    } label: {
+                        Image(
+                            systemName: session.keyErrors[item.hotKeyID] == nil
+                                ? "keyboard" : "exclamationmark.triangle")
+                    }
+                    .buttonStyle(.borderless)
+                    .help(tr("keyboard.shortcut") + (item.shortcut.map { "  " + $0.label } ?? ""))
+                    .accessibilityLabel(tr("keyboard.shortcut"))
+                    .popover(
+                        isPresented: Binding(
+                            get: { shortcutEditor == item.id }, set: { shortcutEditor = $0 ? item.id : nil })
+                    ) {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text(tr("keyboard.shortcut")).font(.headline)
+                            ShortcutControl(session: session, id: item.hotKeyID, label: item.name).id(item.id)
+                        }.padding().frame(width: 245)
+                    }
                     if item.macros {
                         Button {
                             editor.previewTemplate()
                         } label: {
                             Image(systemName: "eye")
                         }
-                        .accessibilityLabel(localized("Предпросмотр на примерах", "Preview with sample data"))
-                        .help(localized("Предпросмотр без чтения буфера", "Preview without reading the clipboard"))
+                        .accessibilityLabel(tr("preview.with.sample.data"))
+                        .help(tr("preview.without.reading.the.clipboard"))
                         Menu {
                             ForEach(Template.examples, id: \.self) { token in
                                 Button(verbatimToken(token)) { editor.insertToken(token) }
                             }
                             Divider()
-                            Menu(localized("Преобразования", "Conversions")) {
+                            Menu(tr("conversions")) {
                                 ForEach(Template.filters, id: \.self) { filter in
                                     Button(filter) { editor.insertToken("clipboard|" + filter) }
                                 }
                             }
                         } label: {
-                            Label(localized("Вставить", "Insert"), systemImage: "curlybraces")
+                            Label(tr("insert"), systemImage: "curlybraces")
                         }
                         .fixedSize()
                     } else {
-                        Text(localized("\(item.text.utf8.count) байт", "\(item.text.utf8.count) bytes"))
+                        Text(formatBytes(item.text.utf8.count))
                             .foregroundStyle(.secondary).monospacedDigit()
                             .help(
-                                localized(
-                                    "Осталось байт   \(mebibyte-item.text.utf8.count)",
-                                    "Bytes left   \(mebibyte-item.text.utf8.count)"))
+                                tr("bytes.left", mebibyte - item.text.utf8.count))
                     }
                 }.padding(.horizontal, 14).frame(height: 38)
             }
         } else if !editor.query.isEmpty {
-            Text(localized("Выберите найденный шаблон", "Select a matching snippet")).foregroundStyle(.secondary)
+            Text(tr("select.a.matching.snippet")).foregroundStyle(.secondary)
         } else if let folder = editor.folder {
             Form {
-                Section(localized("Свойства папки", "Folder settings")) {
+                Section(tr("folder.settings")) {
                     TextField(
-                        localized("Название", "Name"),
+                        tr("name"),
                         text: Binding(
                             get: { folder.name },
                             set: { value in
@@ -768,52 +776,50 @@ private struct EditorView: View {
                     )
                     .focused($nameFocus, equals: folder.id)
                     Toggle(
-                        localized("Папка активна", "Folder enabled"),
+                        tr("folder.enabled"),
                         isOn: Binding(
                             get: { folder.enabled },
                             set: { value in
                                 editor.changeFolder(folder.id) { $0.enabled = value }
                             }))
                     Text(
-                        localized(
-                            "Отключённая папка скрыта из поиска и меню. Её сочетание свободно",
-                            "Disabled folders are hidden from search and menus. Their shortcut is released.")
+                        tr("disabled.folders.are.hidden.from.search")
                     ).font(.caption).foregroundStyle(.secondary)
                     if folder.name.count >= 235 {
-                        Text(localized("Название   \(folder.name.count) из 255", "Name   \(folder.name.count) of 255"))
+                        Text(tr("name.of.255", folder.name.count))
                             .font(.caption)
                     }
-                    LabeledContent(localized("Клавиши", "Shortcut")) {
+                    LabeledContent(tr("shortcut")) {
                         ShortcutControl(session: session, id: folder.hotKeyID, label: folder.displayName)
                     }
                 }
                 if let issue = session.keyErrors[folder.hotKeyID] { Text(issue).foregroundStyle(.secondary) }
-                Button(localized("Удалить папку", "Delete folder"), role: .destructive) {
+                Button(tr("delete.folder"), role: .destructive) {
                     editor.askRemoval(folder: folder)
                 }
             }.formStyle(.grouped)
         } else {
-            Text(localized("Выберите папку", "Select a folder")).foregroundStyle(.secondary)
+            Text(tr("select.a.folder")).foregroundStyle(.secondary)
         }
     }
 
     private func verbatimToken(_ key: String) -> String {
         switch key {
-        case "clipboard": return localized("Буфер обмена", "Clipboard")
-        case "history:1": return localized("Последняя запись", "Latest history item")
-        case "history:1..3": return localized("Три последние записи", "Last three items")
-        case "cursor": return localized("Положение курсора", "Cursor position")
-        case "date": return localized("Сегодня", "Today")
-        case "time": return localized("Текущее время", "Current time")
-        case "datetime": return localized("Дата и время", "Date and time")
-        case "weekday": return localized("День недели", "Weekday")
-        case "date:dd.MM.yyyy": return localized("Дата цифрами", "Numeric date")
-        case "date+1d": return localized("Завтра", "Tomorrow")
-        case "date:endOfMonth": return localized("Последний день месяца", "Last day of the month")
-        case "timestamp": return localized("Время Unix", "Unix time")
-        case "random:1..100": return localized("Число от 1 до 100", "Number from 1 to 100")
-        case "random:A,B,C": return localized("Случайный вариант", "Random choice")
-        case "uuid": return localized("Идентификатор UUID", "UUID")
+        case "clipboard": return tr("clipboard")
+        case "history:1": return tr("latest.history.item")
+        case "history:1..3": return tr("last.three.items")
+        case "cursor": return tr("cursor.position")
+        case "date": return tr("today")
+        case "time": return tr("current.time")
+        case "datetime": return tr("date.and.time")
+        case "weekday": return tr("weekday")
+        case "date:dd.MM.yyyy": return tr("numeric.date")
+        case "date+1d": return tr("tomorrow")
+        case "date:endOfMonth": return tr("last.day.of.the.month")
+        case "timestamp": return tr("unix.time")
+        case "random:1..100": return tr("number.from.1.to.100")
+        case "random:A,B,C": return tr("random.choice")
+        case "uuid": return tr("uuid")
         default: return key
         }
     }

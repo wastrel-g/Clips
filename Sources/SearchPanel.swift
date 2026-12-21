@@ -56,7 +56,7 @@ final class ActionNotice {
     }
 }
 
-private final class PickerPanel: NSPanel {
+final class PickerPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
     var route: ((NSEvent) -> Bool)?
@@ -194,13 +194,13 @@ private final class ResultCell: NSTableCellView {
         numberWidth.constant = selecting || value != nil ? ((value ?? 0) > 99 ? 30 : 19) : 0
         recolor()
         toolTip = row.tip
-        let type = row.clip?.typeLabel ?? localized("Шаблон", "Snippet")
+        let type = row.clip?.typeLabel ?? tr("snippet")
         var labels = [type, displayTitle, row.secondary].compactMap { $0 }
-        if pinned { labels.append(localized("Закреплено", "Pinned")) }
+        if pinned { labels.append(tr("accessibility.pinned")) }
         if let rank {
-            labels.append(localized("Выбрано, номер \(rank)", "Selected, number \(rank)"))
+            labels.append(tr("selected.number", rank))
         } else if selecting {
-            labels.append(localized("Не выбрано", "Not selected"))
+            labels.append(tr("not.selected"))
         }
         setAccessibilityLabel(labels.joined(separator: ", "))
     }
@@ -227,6 +227,9 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
     private let preview = NSButton()
     private let sequential = NSButton()
     private let next = NSButton()
+    private let back = NSButton()
+    private let again = NSButton()
+    private let skip = NSButton()
     private let cancel = NSButton()
     private let previewScroll = NSScrollView()
     private let previewText = NSTextView()
@@ -247,7 +250,12 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
     private var userMoved = false
     private var activeMods = Set<KeyMod>()
     private var listVersion = -1
-    private var queryTask: Task<[Row], Never>?
+    private var queryTask: Task<SearchResult, Never>?
+    private var filter = HistoryFilter()
+    private let conditions = NSButton()
+    private var headerHeight: NSLayoutConstraint!
+    private var panelLanguage: Language?
+    private var suggestion: String?
     private var searchRevision = 0
     private var deferredKeys: Set<KeyMod>?
     private var emptyAction: String?
@@ -307,25 +315,25 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
         (search.cell as? NSTextFieldCell)?.isScrollable = true
         glass.image = symbol("magnifyingglass", size: 16)
         glass.contentTintColor = .secondaryLabelColor
-        clearButton.image = symbol("xmark.circle.fill", label: localized("Очистить поиск", "Clear search"), size: 13)
+        clearButton.image = symbol("xmark.circle.fill", label: tr("clear.search"), size: 13)
         clearButton.isBordered = false
         clearButton.contentTintColor = .tertiaryLabelColor
         clearButton.target = self
         clearButton.action = #selector(resetSearch)
-        clearButton.setAccessibilityLabel(localized("Очистить поиск", "Clear search"))
+        clearButton.setAccessibilityLabel(tr("clear.search"))
         multiple.image = symbol("checklist", size: 16)
         multiple.isBordered = false
         multiple.bezelStyle = .accessoryBarAction
         multiple.target = self
         multiple.action = #selector(toggleSelectionMode)
         multipleWidth = multiple.widthAnchor.constraint(equalToConstant: 28)
-        search.setAccessibilityLabel(localized("Поиск", "Search"))
-        more.image = symbol("gearshape", label: localized("Действия", "Actions"), size: 16)
+        search.setAccessibilityLabel(tr("search"))
+        more.image = symbol("gearshape", label: tr("actions"), size: 16)
         more.isBordered = false
         more.bezelStyle = .accessoryBarAction
         more.target = self
         more.action = #selector(menu)
-        more.setAccessibilityLabel(localized("Действия", "Actions"))
+        more.setAccessibilityLabel(tr("actions"))
         more.contentTintColor = .secondaryLabelColor
         empty.alignment = .center
         empty.textColor = .secondaryLabelColor
@@ -346,9 +354,17 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
         topRule.boxType = .separator
         bottomRule.boxType = .separator
         configureBatchBar()
+        conditions.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        conditions.isBordered = false
+        conditions.font = .systemFont(ofSize: 11, weight: .medium)
+        conditions.contentTintColor = .controlAccentColor
+        conditions.lineBreakMode = .byTruncatingMiddle
+        conditions.target = self
+        conditions.action = #selector(showFilters)
+        headerHeight = topRule.topAnchor.constraint(equalTo: box.topAnchor, constant: 50)
         for v in [
             glass, search, clearButton, multiple, more, scroll, empty, previewScroll, batchBar, footer, footerAction,
-            topRule, bottomRule,
+            topRule, bottomRule, conditions,
         ]
             as [NSView]
         {
@@ -373,7 +389,7 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
         table.target = self
         table.action = #selector(clicked(_:))
         table.context = { [weak self] row in self?.contextual(row) }
-        table.setAccessibilityLabel(localized("Результаты", "Results"))
+        table.setAccessibilityLabel(tr("results"))
         scroll.drawsBackground = false
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
@@ -398,7 +414,11 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
             more.widthAnchor.constraint(equalToConstant: 28),
             more.heightAnchor.constraint(equalToConstant: 28),
             more.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -11),
-            topRule.topAnchor.constraint(equalTo: box.topAnchor, constant: 50),
+            headerHeight,
+            conditions.topAnchor.constraint(equalTo: box.topAnchor, constant: 46),
+            conditions.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 16),
+            conditions.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -16),
+            conditions.heightAnchor.constraint(equalToConstant: 24),
             topRule.leadingAnchor.constraint(equalTo: box.leadingAnchor),
             topRule.trailingAnchor.constraint(equalTo: box.trailingAnchor),
             scroll.topAnchor.constraint(equalTo: topRule.bottomAnchor, constant: 6),
@@ -449,6 +469,7 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
             hide()
             return
         }
+        filter = HistoryFilter()
         self.scope = scope
         self.selecting = selecting && session.pasteQueue == nil && (scope == .main || scope == .history)
         marked = []
@@ -459,10 +480,10 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
         deferredKeys = nil
         held = NSEvent.modifierFlags.intersection(shortcut?.modifiers ?? [])
         search.stringValue = ""
-        search.setAccessibilityLabel(localized("Поиск", "Search"))
-        more.setAccessibilityLabel(localized("Действия", "Actions"))
-        clearButton.setAccessibilityLabel(localized("Очистить поиск", "Clear search"))
-        table.setAccessibilityLabel(localized("Результаты", "Results"))
+        search.setAccessibilityLabel(tr("search"))
+        more.setAccessibilityLabel(tr("actions"))
+        clearButton.setAccessibilityLabel(tr("clear.search"))
+        table.setAccessibilityLabel(tr("results"))
         joinSeparator.removeAllItems()
         joinSeparator.addItems(withTitles: JoinSeparator.allCases.map(\.title))
         updatePlaceholder()
@@ -506,6 +527,10 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
         selecting = false
         marked = []
         closePreview()
+        filter = HistoryFilter()
+        suggestion = nil
+        conditions.title = ""
+        conditions.toolTip = nil
         results.removeAll()
         search.stringValue = ""
         table.reloadData()
@@ -551,13 +576,21 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
     func tableViewSelectionDidChange(_ notification: Notification) { updateFooter() }
     private func refresh(keep: Bool) {
         closePreview()
+        if panelLanguage != Language.current {
+            panelLanguage = Language.current
+            let currentSeparator = separator
+            joinSeparator.removeAllItems()
+            joinSeparator.addItems(withTitles: JoinSeparator.allCases.map(\.title))
+            joinSeparator.selectItem(at: currentSeparator.rawValue)
+            updatePlaceholder()
+        }
         let term = search.stringValue
         listVersion = session.listVersion
         clearButton.isHidden = term.isEmpty
-        search.setAccessibilityLabel(localized("Поиск", "Search"))
-        more.setAccessibilityLabel(localized("Действия", "Actions"))
-        clearButton.setAccessibilityLabel(localized("Очистить поиск", "Clear search"))
-        table.setAccessibilityLabel(localized("Результаты", "Results"))
+        search.setAccessibilityLabel(tr("search"))
+        more.setAccessibilityLabel(tr("actions"))
+        clearButton.setAccessibilityLabel(tr("clear.search"))
+        table.setAccessibilityLabel(tr("results"))
         searchRevision += 1
         let revision = searchRevision
         queryTask?.cancel()
@@ -569,13 +602,19 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
         }
         let snapshot = session.snapshot
         let currentScope = selecting ? .history : scope
+        let filter = self.filter
+        let batch = selecting
+        let composing = (search.currentEditor() as? NSTextView)?.hasMarkedText() == true
+        @Sendable func find() -> SearchResult {
+            snapshot.search(currentScope, query: term, filter: filter, composing: composing, selecting: batch)
+        }
         let largeSnippets =
             currentScope != .history
             && (snapshot.snippetIndex.count > 30
                 || snapshot.folders.count > 60 || snapshot.folders.contains(where: { $0.snippets.count > 100 })
                 || snapshot.folders.reduce(0) { $0 + ($1.enabled ? $1.snippets.count : 0) } > 200)
         if (snapshot.history.count > 100 || largeSnippets) && !term.isEmpty {
-            let job = Task.detached(priority: .userInitiated) { snapshot.rows(currentScope, matching: term) }
+            let job = Task.detached(priority: .userInitiated) { find() }
             queryTask = job
             updateFooter()
             Task { [weak self] in
@@ -587,18 +626,27 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
                 self.present(rows, keep: keep)
             }
         } else {
-            present(snapshot.rows(currentScope, matching: term), keep: keep)
+            present(find(), keep: keep)
         }
     }
 
-    private func present(_ rows: [Row], keep: Bool) {
+    private func present(_ response: SearchResult, keep: Bool) {
+        let rows = response.rows
+        suggestion = response.suggestion
+        let summary = [filter.active ? filter.title : nil, suggestion.map { value in tr("other.layout", value) }]
+            .compactMap { $0 }.joined(separator: "  ·  ")
+        conditions.isHidden = summary.isEmpty
+        conditions.title = summary
+        conditions.toolTip = summary
+        conditions.isEnabled = scope == .main || scope == .history
+        headerHeight.constant = summary.isEmpty ? 50 : 74
         let current = keep && userMoved ? selectedItem : nil
         let index = selection
         if selecting {
             let eligible = Set(session.history.filter { $0.canGroup(session.prefs) }.map(\.captureID))
             if !marked.allSatisfy(eligible.contains) {
                 marked.removeAll { !eligible.contains($0) }
-                session.notify(localized("Выбор изменился. Проверьте записи", "Selection changed. Review the items."))
+                session.notify(tr("selection.changed.review.the.items"))
             }
             results = rows.filter { $0.clip.map { eligible.contains($0.captureID) } == true }
         } else {
@@ -608,7 +656,10 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
         let controls = selecting || session.pasteQueue != nil
         let height = min(
             maximumHeight,
-            max(controls ? 246 : 0, (blank ? 190 : CGFloat(117 + min(results.count, 9) * 32)) + (controls ? 36 : 0)))
+            max(
+                controls ? 246 : 0,
+                (blank ? 190 : CGFloat(117 + min(results.count, 9) * 32)) + (controls ? 36 : 0)
+                    + (summary.isEmpty ? 0 : 24)))
         if abs(height - panel.frame.height) > 0.1 {
             var frame = panel.frame
             frame.origin.y = frame.maxY - height
@@ -616,38 +667,38 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
             panel.setFrame(frame, display: visible, animate: false)
         }
         emptyAction = nil
-        if !search.stringValue.isEmpty {
-            empty.stringValue = localized("Ничего не найдено", "No results")
+        if filter.active {
+            empty.stringValue = tr("no.items.match.these.filters")
+            emptyAction = "resetFilters"
+        } else if !search.stringValue.isEmpty {
+            empty.stringValue = tr("no.results")
             emptyAction = "resetSearch"
         } else if selecting && !session.history.isEmpty {
-            empty.stringValue = localized("Нет доступных для выбора записей", "No items available for selection")
+            empty.stringValue = tr("no.items.available.for.selection")
         } else if scope != .main && scope != .history {
             let any = session.folders.contains { !$0.snippets.isEmpty }
             empty.stringValue =
                 any
-                ? localized("Нет активных шаблонов", "No enabled snippets")
-                : localized("Шаблонов пока нет", "No snippets yet")
+                ? tr("no.enabled.snippets")
+                : tr("no.snippets.yet")
             emptyAction = "edit"
         } else if session.readOnly {
             empty.stringValue = Issue.recovery.localizedDescription
             emptyAction = "general"
         } else if session.denied {
-            empty.stringValue = localized(
-                "Для записи истории разрешите доступ к буферу", "Allow clipboard access to record history")
+            empty.stringValue = tr("allow.clipboard.access.to.record.history")
             emptyAction = "general"
         } else if session.recordingPaused {
-            empty.stringValue = localized("Запись истории приостановлена", "Recording paused")
+            empty.stringValue = tr("history.paused")
             emptyAction = "pause"
         } else if session.prefs.enabled.isEmpty {
-            empty.stringValue = localized("Все форматы отключены", "All formats are off")
+            empty.stringValue = tr("all.formats.are.off")
             emptyAction = "formats"
         } else if !session.prefs.enabled.contains(.text) {
-            empty.stringValue = localized(
-                "История пуста. Запись текста выключена", "History is empty. Text recording is off")
+            empty.stringValue = tr("history.is.empty.text.recording.is")
             emptyAction = "formats"
         } else {
-            empty.stringValue = localized(
-                "Скопируйте текст, чтобы он появился в истории", "Copy something to start your history")
+            empty.stringValue = tr("copy.something.to.start.your.history")
         }
         empty.isHidden = !blank
         scroll.isHidden = blank
@@ -676,8 +727,8 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
         if loading || session.pendingPaste {
             footer.stringValue =
                 session.pendingPaste
-                ? localized("Завершаю предыдущий выбор", "Finishing previous selection")
-                : localized("Обновление списка", "Updating results")
+                ? tr("finishing.previous.selection")
+                : tr("updating.results")
             footerAction.isEnabled = false
             footerAction.isHidden = true
             return
@@ -687,21 +738,19 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
             let plain = canJoin
             footerAction.title =
                 canPaste
-                ? localized("Вставить вместе  ↩", "Paste together  ↩")
-                : localized("Скопировать  ↩", "Copy  ↩")
+                ? tr("paste.together")
+                : tr("selection.copy")
             footerAction.isEnabled = plain && !session.denied
             footerAction.isHidden = count == 0
             let tip: String
             if count == 0 {
-                tip = localized("Отмечайте записи мышью или пробелом", "Click items or press Space to select")
+                tip = tr("click.items.or.press.space.to")
             } else if !plain {
-                tip = localized(
-                    "Выбрано \(count). Для разных форматов — по очереди",
-                    "\(count) selected. Use the queue for mixed formats.")
+                tip = tr("selected.use.the.queue.for.mixed", count)
             } else if previewing {
-                tip = localized("Предпросмотр  ·  Esc к списку", "Preview  ·  Esc to go back")
+                tip = tr("preview.esc.to.go.back")
             } else {
-                tip = localized("Выбрано \(count)  ·  ⌘↑ ↓ порядок", "\(count) selected  ·  ⌘↑ ↓ reorder")
+                tip = tr("selected.reorder", count)
             }
             footer.stringValue = session.statusText ?? tip
             footer.toolTip = footer.stringValue
@@ -712,16 +761,16 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
                 let verb = try session.resolve(results[selection].pick, keys: activeMods)
                 let label: String
                 switch verb {
-                case .remove: label = localized("Удалить", "Delete")
+                case .remove: label = tr("delete")
                 case .pasteRemove:
                     label =
                         canPaste
-                        ? localized("Вставить и удалить", "Paste and delete") : localized("Скопировать", "Copy")
+                        ? tr("paste.and.delete") : tr("copy")
                 case .plain:
                     label =
                         canPaste
-                        ? localized("Вставить текст", "Paste text") : localized("Скопировать текст", "Copy text")
-                case nil: label = canPaste ? localized("Вставить", "Paste") : localized("Скопировать", "Copy")
+                        ? tr("paste.text") : tr("copy.text")
+                case nil: label = canPaste ? tr("paste") : tr("copy")
                 }
                 if verb == .remove || (verb == .pasteRemove && canPaste) { footerAction.contentTintColor = .systemRed }
                 footerAction.title = label + "  ↩"
@@ -736,42 +785,41 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
             footerAction.isHidden = !results.isEmpty || emptyAction == nil
             footerAction.isEnabled = !footerAction.isHidden
             switch emptyAction {
-            case "resetSearch": footerAction.title = localized("Очистить поиск", "Clear search")
-            case "formats": footerAction.title = localized("Форматы", "Formats")
-            case "pause": footerAction.title = localized("Продолжить запись", "Resume")
-            case "edit": footerAction.title = localized("Редактор шаблонов", "Edit snippets")
-            default: footerAction.title = localized("Настройки", "Settings")
+            case "resetFilters": footerAction.title = tr("reset.all")
+            case "resetSearch": footerAction.title = tr("clear.search")
+            case "formats": footerAction.title = tr("formats")
+            case "pause": footerAction.title = tr("resume")
+            case "edit": footerAction.title = tr("snippet.editor")
+            default: footerAction.title = tr("settings")
             }
         }
         if let message = session.statusText {
             footer.stringValue = message
             footer.toolTip = message
         } else if session.canUndoDeletion {
-            footer.stringValue = localized("Отменить удаление  ⌘Z", "Undo deletion  ⌘Z")
+            footer.stringValue = tr("undo.deletion.z")
             footer.toolTip = nil
         } else if session.denied {
-            footer.stringValue = localized("Нет доступа к буферу обмена", "Clipboard access denied")
+            footer.stringValue = tr("clipboard.access.denied")
             footer.toolTip = nil
         } else if session.blocked {
-            footer.stringValue = localized("Запись приостановлена", "Recording paused")
+            footer.stringValue = tr("recording.paused")
             footer.toolTip = nil
         } else if isSelected, let clip = results[selection].clip {
             let stamp = DateFormatter()
-            stamp.locale = Locale(identifier: Language.russian ? "ru_RU" : "en_US")
+            stamp.locale = Language.locale
             let copied = clip.copiedAt ?? clip.date
-            stamp.dateFormat =
-                Calendar.current.isDateInToday(copied)
-                ? "HH:mm" : (Language.russian ? "d MMMM  HH:mm" : "MMMM d  HH:mm")
+            stamp.setLocalizedDateFormatFromTemplate(Calendar.current.isDateInToday(copied) ? "jm" : "MMMMdjm")
             footer.stringValue =
-                clip.typeLabel + localized("    Скопировано ", "    Copied ") + stamp.string(from: copied)
+                clip.typeLabel + tr("copied") + stamp.string(from: copied)
             footer.toolTip = nil
         } else if results.isEmpty {
             footer.stringValue =
                 search.stringValue.isEmpty
-                ? localized("Esc  Закрыть", "Esc  Close") : localized("Esc  Сбросить поиск", "Esc  Clear search")
+                ? tr("esc.close") : tr("esc.clear.search")
             footer.toolTip = nil
         } else {
-            footer.stringValue = isSelected ? localized("Шаблон", "Snippet") : localized("↑ ↓  Выбрать", "↑ ↓  Select")
+            footer.stringValue = isSelected ? tr("snippet") : tr("select")
             footer.toolTip = nil
         }
     }
@@ -814,7 +862,9 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
         if selecting {
             merge(copyOnly: false)
         } else if results.isEmpty, let emptyAction {
-            if emptyAction == "resetSearch" {
+            if emptyAction == "resetFilters" {
+                setFilter(HistoryFilter())
+            } else if emptyAction == "resetSearch" {
                 resetSearch()
             } else {
                 hide()
@@ -893,12 +943,15 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
             } else {
                 hide()
             }
+        case 3 where mods == [.command] && (scope == .main || scope == .history): if !event.isARepeat { showFilters() }
         case 37 where mods == [.command]:
             if !event.isARepeat { toggleSelectionMode() }
         case 35 where mods == [.command]:
             if !event.isARepeat { togglePin() }
         case 45 where mods == [.command] && session.pasteQueue != nil:
-            if !event.isARepeat, target == session.pasteQueue?.destination { advance() }
+            if !event.isARepeat, session.pasteQueue?.changed(target) == false, session.pasteQueue?.collecting == false {
+                advance()
+            }
         case 125: move(to: selection + 1, manual: true)
         case 126: move(to: selection <= 0 ? results.count - 1 : selection - 1, manual: true)
         case 116: move(to: max(0, selection - 9), manual: true)
@@ -944,17 +997,15 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
         let preview = NSAlert()
         preview.messageText = selected.clip?.typeLabel ?? selected.title
         let full = [selected.content, selected.clip?.address, selected.clip?.indexedText, selected.clip?.recognized]
-            .compactMap { $0 }.joined(separator: "\n")
+            .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n")
         preview.informativeText = full.isEmpty ? selected.title : full.clipped(1600)
         if let clip = selected.clip, let count = clip.imageItems?.count, let scanned = clip.scannedImages,
             scanned < count
         {
             preview.informativeText =
-                localized(
-                    "Для распознавания выбрано изображений   \(scanned) из \(count)",
-                    "Images selected for recognition   \(scanned) of \(count)") + "\n\n" + preview.informativeText
+                tr("images.selected.for.recognition.of", scanned, count) + "\n\n" + preview.informativeText
         }
-        preview.addButton(withTitle: localized("Закрыть", "Close")).keyEquivalent = "\u{1B}"
+        preview.addButton(withTitle: tr("close")).keyEquivalent = "\u{1B}"
         menuOpen = true
         defer { menuOpen = false }
         preview.runModal()
@@ -970,27 +1021,35 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
         }
         if let text = session.statusText { add("details", text, "info.circle") }
         if session.writeProblem != nil {
-            add("retryCapture", localized("Повторить запись", "Retry saving"), "arrow.clockwise")
+            add("retryCapture", tr("retry.saving"), "arrow.clockwise")
         }
         if session.canUndoDeletion {
-            add("undoDeletion", localized("Отменить удаление", "Undo deletion"), "arrow.uturn.backward")
+            add("undoDeletion", tr("undo.deletion"), "arrow.uturn.backward")
         }
         if session.pendingRemoval != nil {
-            add("confirmRemoval", localized("Удалить вставленную запись", "Delete pasted item"), "trash")
+            add("confirmRemoval", tr("delete.pasted.item"), "trash")
         }
-        add("main", localized("Все записи", "All items"), "square.stack")
-        add("history", localized("История", "History"), "clock")
-        add("snippets", localized("Шаблоны", "Snippets"), "doc.text")
+        if scope == .main || scope == .history {
+            let filters = NSMenuItem(title: tr("history.filters") + "  ⌘F", action: nil, keyEquivalent: "")
+            filters.submenu = filterMenu()
+            menu.addItem(filters)
+            if session.pasteQueue == nil && !session.blocked {
+                add("collect", tr("collect.into.queue"), "record.circle")
+            }
+        }
+        add("main", tr("all.items"), "square.stack")
+        add("history", tr("history"), "clock")
+        add("snippets", tr("snippets"), "doc.text")
         menu.addItem(.separator())
-        add("edit", localized("Изменить шаблоны", "Edit snippets"), "square.and.pencil")
+        add("edit", tr("edit.snippets"), "square.and.pencil")
         add(
             "pause",
             session.recordingPaused
-                ? localized("Продолжить запись", "Resume recording")
-                : localized("Приостановить запись", "Pause recording"),
+                ? tr("resume.recording")
+                : tr("pause.recording"),
             session.recordingPaused ? "play" : "pause")
-        if session.prefs.clearMenu { add("clear", localized("Очистить историю", "Clear history"), "trash") }
-        add("settings", localized("Настройки", "Settings"), "gearshape")
+        if session.prefs.clearMenu { add("clear", tr("action.clear.history"), "trash") }
+        add("settings", tr("settings"), "gearshape")
         menu.delegate = self
         menu.popUp(positioning: nil, at: .init(x: 0, y: more.bounds.height), in: more)
     }
@@ -999,11 +1058,13 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
         menuOpen = false
         DispatchQueue.main.async { [weak self] in
             guard let self, self.visible else { return }
-            self.refresh(keep: true)
-            self.panel.makeFirstResponder(self.search)
+            if !self.menuOpen {
+                self.refresh(keep: true)
+                self.panel.makeFirstResponder(self.search)
+            }
         }
     }
-    private func contextual(_ index: Int) -> NSMenu? {
+    func contextual(_ index: Int) -> NSMenu? {
         guard !loading, results.indices.contains(index) else { return nil }
         let menu = NSMenu()
         menu.delegate = self
@@ -1018,58 +1079,82 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
         if let clip = results[index].clip, !clip.hidden {
             if !session.readOnly, clip.isPinned || clip.canGroup(session.prefs) {
                 add(
-                    "pin", clip.isPinned ? localized("Открепить", "Unpin") : localized("Закрепить", "Pin"),
+                    "pin", clip.isPinned ? tr("unpin") : tr("pin"),
                     clip.isPinned ? "pin.slash" : "pin")
             }
             if clip.canGroup(session.prefs), session.pasteQueue == nil {
                 if selecting {
                     let marked = ranks[clip.captureID] != nil
                     add(
-                        "mark", marked ? localized("Снять отметку", "Deselect") : localized("Отметить", "Select"),
+                        "mark", marked ? tr("deselect") : tr("selection.mark"),
                         marked ? "minus.circle" : "checkmark.circle")
                     if marked {
-                        add("earlier", localized("Переместить раньше", "Move earlier"), "arrow.up")
-                        add("later", localized("Переместить позже", "Move later"), "arrow.down")
+                        add("earlier", tr("move.earlier"), "arrow.up")
+                        add("later", tr("move.later"), "arrow.down")
                     }
                     return menu
                 }
-                add("mark", localized("Выбрать несколько…", "Select multiple…"), "checklist")
+                add("mark", tr("select.multiple"), "checklist")
             }
             if !menu.items.isEmpty { menu.addItem(.separator()) }
         }
         let canPaste = self.canPaste
         if canPaste {
-            add("choose", localized("Вставить", "Paste"), "doc.on.clipboard")
+            add("choose", tr("paste"), "doc.on.clipboard")
         }
-        add("copy", localized("Скопировать", "Copy"), "doc.on.doc")
+        add("copy", tr("copy"), "doc.on.doc")
         if let clip = results[index].clip {
-            if !clip.hidden { add("preview", localized("Просмотреть", "Preview"), "eye") }
-            if clip.address != nil { add("address", localized("Скопировать адрес", "Copy address"), "link") }
+            if !session.blocked, clip.canGroup(session.prefs) {
+                if clip.supportsPlain { add("editCopy", CopyAction.edit.title, "pencil") }
+                if session.prefs.enabled.contains(.image) {
+                    let images =
+                        clip.imageItems
+                        ?? (clip.kind == .image || clip.formats?.contains(.image) == true
+                            || (clip.kind == .files && Media.isImageName(clip.title)) ? [0] : [])
+                    if !images.isEmpty {
+                        let title = CopyAction.qr(0).title
+                        let parent = images.count > 1 ? NSMenu(title: title) : menu
+                        for index in images {
+                            let name = images.count > 1 ? tr("image.number", index + 1) : title
+                            let child = parent.addItem(
+                                withTitle: name, action: #selector(readCode(_:)), keyEquivalent: "")
+                            child.target = self
+                            child.tag = index
+                            child.representedObject = clip.captureID
+                        }
+                        if parent !== menu {
+                            menu.addItem(withTitle: title, action: nil, keyEquivalent: "").submenu = parent
+                        }
+                    }
+                }
+            }
+            if !clip.hidden { add("preview", tr("preview"), "eye") }
+            if clip.address != nil { add("address", tr("copy.address"), "link") }
             if clip.kind == .files && !clip.hidden {
-                add("paths", localized("Скопировать путь", "Copy path"), "doc.on.doc")
+                add("paths", tr("copy.path"), "doc.on.doc")
             }
             if clip.address != nil && clip.supportsPlain {
-                add("label", localized("Скопировать текст", "Copy text"), "textformat")
+                add("label", tr("copy.text"), "textformat")
             } else if clip.supportsPlain {
                 add(
                     "plain",
                     canPaste
-                        ? localized("Вставить без форматирования", "Paste as Plain Text")
-                        : localized("Скопировать без форматирования", "Copy as Plain Text"), "textformat")
+                        ? tr("action.paste.plain")
+                        : tr("copy.as.plain.text"), "textformat")
             }
             if let text = clip.recognized, !text.isEmpty {
-                add("ocr", localized("Взять текст с изображения", "Use text from image"), "text.viewfinder")
+                add("ocr", tr("use.text.from.image"), "text.viewfinder")
             }
             menu.addItem(.separator())
             if let images = clip.imageItems, !images.isEmpty, session.prefs.ocr, session.prefs.enabled.contains(.image),
                 !session.blocked
             {
-                let title = localized("Скопировать текст с изображения", "Copy text from image")
+                let title = tr("copy.text.from.image")
                 let group = NSMenuItem(title: title, action: nil, keyEquivalent: "")
                 let sub = NSMenu(title: title)
                 for index in images {
                     let child = NSMenuItem(
-                        title: localized("Изображение \(index+1)", "Image \(index+1)"),
+                        title: tr("image.number", index + 1),
                         action: #selector(copyImage(_:)), keyEquivalent: "")
                     child.target = self
                     child.tag = index
@@ -1079,11 +1164,17 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
                 group.submenu = sub
                 menu.addItem(group)
             }
-            if !session.readOnly { add("remove", localized("Удалить из истории", "Delete from history"), "trash") }
+            if !session.readOnly { add("remove", tr("delete.from.history"), "trash") }
         } else {
-            add("edit", localized("Изменить шаблоны", "Edit snippets"), "square.and.pencil")
+            add("edit", tr("edit.snippets"), "square.and.pencil")
         }
         return menu
+    }
+    @objc private func readCode(_ item: NSMenuItem) {
+        guard let id = item.representedObject as? UUID, let clip = session.history.first(where: { $0.captureID == id })
+        else { return }
+        hide()
+        session.openCopy(clip, action: .qr(item.tag), pid: target)
     }
     @objc private func copyImage(_ item: NSMenuItem) {
         guard let id = item.representedObject as? UUID else { return }
@@ -1094,6 +1185,10 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
     @objc private func performAction(_ item: NSMenuItem) {
         guard let action = item.representedObject as? String else { return }
         switch action {
+        case "editCopy":
+            guard results.indices.contains(selection), let clip = results[selection].clip else { return }
+            hide()
+            session.openCopy(clip, action: .edit, pid: target)
         case "pin": togglePin()
         case "mark":
             if !selecting {
@@ -1132,6 +1227,7 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
         case "main", "history", "snippets":
             selecting = false
             marked = []
+            filter = HistoryFilter()
             scope = action == "history" ? .history : (action == "snippets" ? .snippets : .main)
             search.placeholderString = item.title
             searchFor("")
@@ -1161,6 +1257,7 @@ extension SearchPanel {
         joinSeparator.action = #selector(changeSeparator)
         for (button, action) in [
             (reverse, #selector(reverseOrder)), (preview, #selector(togglePreview)), (sequential, #selector(enqueue)),
+            (back, #selector(queueAction(_:))), (again, #selector(queueAction(_:))), (skip, #selector(queueAction(_:))),
             (next, #selector(advance)), (cancel, #selector(cancelSequence)),
         ] {
             button.controlSize = .small
@@ -1169,7 +1266,7 @@ extension SearchPanel {
             button.target = self
             button.action = action
         }
-        for button in [reverse, preview] {
+        for button in [reverse, preview, back, again, skip] {
             button.bezelStyle = .accessoryBarAction
             button.isBordered = false
             button.imagePosition = .imageOnly
@@ -1178,8 +1275,9 @@ extension SearchPanel {
         }
         reverse.image = symbol("arrow.up.arrow.down", size: 14)
         preview.image = symbol("eye", size: 15)
-        batchBar.setViews([joinSeparator, reverse, preview, cancel], in: .leading)
+        batchBar.setViews([joinSeparator, reverse, preview, cancel, back, again, skip], in: .leading)
         batchBar.setViews([sequential, next], in: .trailing)
+        for view in batchBar.views { view.isHidden = true }
         previewScroll.isHidden = true
         previewScroll.drawsBackground = false
         previewScroll.hasVerticalScroller = true
@@ -1204,42 +1302,62 @@ extension SearchPanel {
         multiple.contentTintColor = selecting ? .controlAccentColor : .secondaryLabelColor
         let label =
             selecting
-            ? localized("Завершить выбор", "End selection") : localized("Выбрать несколько", "Select multiple")
+            ? tr("end.selection") : tr("selection.start")
         multiple.toolTip = label + "  ⌘L"
         multiple.setAccessibilityLabel(label)
         let busy = session.pendingPaste || loading
         let expanded = selecting || queue != nil
         batchBar.isHidden = !expanded
         footerHeight.constant = expanded ? -72 : -36
-        guard expanded else { return }
+        guard expanded else {
+            // Hidden stack views can still impose the combined intrinsic width
+            // of selection controls and queue controls on the panel.
+            for view in batchBar.views { view.isHidden = true }
+            return
+        }
+        for (button, title, icon) in [
+            (back, tr("back"), "backward.end"), (again, tr("repeat"), "repeat"), (skip, tr("skip"), "forward"),
+        ] {
+            button.isHidden = selecting || queue?.collecting == true || queue?.changed(target) == true
+            button.isEnabled =
+                !busy && queue?.changed(target) == false && (button !== back || (queue?.position ?? 0) > 0)
+            button.image = symbol(icon, size: 14)
+            button.toolTip = title
+            button.setAccessibilityLabel(title)
+        }
         for control in [joinSeparator, reverse, preview, sequential] as [NSControl] { control.isHidden = !selecting }
         cancel.isHidden = selecting
         next.isHidden = selecting
         if selecting {
             let join = canJoin
             reverse.isEnabled = !busy && marked.count > 1
-            let reverseTitle = localized("Обратный порядок", "Reverse order")
+            let reverseTitle = tr("reverse.order")
             reverse.toolTip = reverseTitle + "  ⌘R"
             reverse.setAccessibilityLabel(reverseTitle)
             preview.isEnabled = !busy && join
             let previewTitle =
-                previewing ? localized("Вернуться к записям", "Back to items") : localized("Предпросмотр", "Preview")
+                previewing ? tr("back.to.items") : tr("selection.preview")
             preview.toolTip = previewTitle + "  ⌘I"
             preview.setAccessibilityLabel(previewTitle)
             preview.contentTintColor = previewing ? .controlAccentColor : .secondaryLabelColor
             joinSeparator.isEnabled = !busy && (marked.isEmpty || join)
-            joinSeparator.setAccessibilityLabel(localized("Разделитель", "Separator"))
-            sequential.title = localized("По очереди  ⌥↩", "One by one  ⌥↩")
-            sequential.toolTip = localized(
-                "Начать с первой отметки. Далее — по команде", "Start with the first selection. Advance manually.")
+            joinSeparator.setAccessibilityLabel(tr("separator"))
+            sequential.title = tr("one.by.one")
+            sequential.toolTip = tr("start.with.the.first.selection.advance")
             sequential.isEnabled = !busy && !marked.isEmpty && !session.denied
         } else if let queue {
-            cancel.title = localized("Отменить очередь", "Cancel queue")
-            let title =
-                target == queue.destination
-                ? localized("Далее", "Next") : localized("Продолжить здесь", "Continue here")
-            next.title = "\(title)  \(queue.progress)" + (target == queue.destination ? "  ⌘N" : "")
+            cancel.title = tr("cancel.queue")
+            let title = queue.changed(target) ? tr("continue.here") : (queue.atEnd ? tr("finish") : tr("next"))
+            next.title =
+                queue.collecting
+                ? tr("finish.collecting") + "  \(queue.total)"
+                : "\(title)  \(queue.progress)" + (!queue.changed(target) ? "  ⌘N" : "")
             next.isEnabled = !busy
+            cancel.toolTip = tr("cancel.queue")
+            cancel.setAccessibilityLabel(tr("cancel.queue"))
+            if cancel.intrinsicContentSize.width + next.intrinsicContentSize.width + (back.isHidden ? 12 : 113) > 425 {
+                cancel.title = tr("cancel")
+            }
         }
     }
 
@@ -1256,9 +1374,9 @@ extension SearchPanel {
 
     private func updatePlaceholder() {
         switch selecting ? .history : scope {
-        case .main: search.placeholderString = localized("История и шаблоны", "History and snippets")
-        case .history: search.placeholderString = localized("Поиск в истории", "Search history")
-        case .snippets: search.placeholderString = localized("Поиск в шаблонах", "Search snippets")
+        case .main: search.placeholderString = tr("history.and.snippets")
+        case .history: search.placeholderString = tr("search.history")
+        case .snippets: search.placeholderString = tr("search.snippets")
         case .folder(let id): search.placeholderString = session.folders.first(where: { $0.id == id })?.displayName
         }
     }
@@ -1334,7 +1452,7 @@ extension SearchPanel {
             self.scroll.isHidden = true
             self.empty.isHidden = true
             self.previewScroll.isHidden = false
-            self.previewText.setAccessibilityLabel(localized("Предпросмотр", "Preview"))
+            self.previewText.setAccessibilityLabel(tr("selection.preview"))
             self.previewText.string = text
             self.previewText.scrollToBeginningOfDocument(nil)
             self.updateFooter()
@@ -1365,12 +1483,126 @@ extension SearchPanel {
     @objc private func advance() {
         guard !loading, !session.pendingPaste, session.pasteQueue != nil else { return }
         hide()
+        if session.pasteQueue?.collecting == true {
+            session.finishCollection()
+            return
+        }
         session.nextPaste(pid: target, confirmSwitch: true)
+    }
+
+    @objc private func queueAction(_ button: NSButton) {
+        guard !loading, !session.pendingPaste else { return }
+        hide()
+        session.nextPaste(pid: target, step: button === back ? .back : (button === skip ? .skip : .repeatCurrent))
     }
 
     @objc private func cancelSequence() {
         session.cancelQueue()
         panel.makeFirstResponder(search)
         refresh(keep: true)
+    }
+}
+
+extension SearchPanel {
+    func setFilter(_ value: HistoryFilter) {
+        filter = value
+        deferredKeys = nil
+        refresh(keep: true)
+        panel.makeFirstResponder(search)
+    }
+    @objc private func showFilters() {
+        let menu = filterMenu()
+        menu.delegate = self
+        menu.popUp(positioning: nil, at: .init(x: 0, y: more.bounds.height), in: more)
+    }
+    private func filterMenu() -> NSMenu {
+        let root = NSMenu()
+        func submenu(_ title: String) -> NSMenu {
+            let item = root.addItem(withTitle: title, action: nil, keyEquivalent: "")
+            let menu = NSMenu(title: title)
+            item.submenu = menu
+            return menu
+        }
+        func option(_ menu: NSMenu, _ title: String, _ value: HistoryFilter) {
+            let item = menu.addItem(withTitle: title, action: #selector(applyCondition(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = value
+            item.state = value == filter ? .on : .off
+        }
+        let reset = tr("reset")
+        let source = submenu(tr("application"))
+        var state = filter
+        state.source = nil
+        option(source, reset, state)
+        let sources = Set(session.history.filter { !$0.hidden }.map { $0.source ?? "" })
+        for id in sources.sorted() {
+            state.source = id
+            var title = HistoryFilter.sourceTitle(id)
+            if !id.isEmpty, let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) {
+                title = url.deletingPathExtension().lastPathComponent + "  ·  " + id
+            }
+            option(source, title, state)
+        }
+        let kinds = submenu(tr("data.type"))
+        state = filter
+        state.kind = nil
+        option(kinds, reset, state)
+        for kind in Kind.allCases {
+            state.kind = kind
+            option(kinds, kind.name, state)
+        }
+        let dates = submenu(tr("copy.date"))
+        state = filter
+        state.period = nil
+        option(dates, reset, state)
+        for period in [CopyPeriod.today, .yesterday, .week] {
+            state.period = period
+            option(dates, period.title, state)
+        }
+        let custom = dates.addItem(withTitle: tr("date.range"), action: #selector(customDates), keyEquivalent: "")
+        custom.target = self
+        if case .custom = filter.period { custom.state = .on }
+        state = filter
+        state.pinnedOnly.toggle()
+        option(root, tr("pinned.only"), state)
+        root.items.last?.state = filter.pinnedOnly ? .on : .off
+        root.addItem(.separator())
+        option(root, tr("reset.all"), HistoryFilter())
+        return root
+    }
+    @objc private func applyCondition(_ item: NSMenuItem) {
+        if let value = item.representedObject as? HistoryFilter { setFilter(value) }
+    }
+    @objc private func customDates() {
+        let alert = NSAlert()
+        alert.messageText = tr("copy.date")
+        let first = NSDatePicker()
+        let last = NSDatePicker()
+        for picker in [first, last] {
+            picker.locale = Language.locale
+            picker.datePickerElements = .yearMonthDay
+            picker.dateValue = Date()
+            picker.sizeToFit()
+        }
+        first.setAccessibilityLabel(tr("start"))
+        last.setAccessibilityLabel(tr("end"))
+        if case .custom(let a, let b) = filter.period {
+            first.dateValue = a
+            last.dateValue = b
+        }
+        let dates = NSStackView(views: [first, NSTextField(labelWithString: "–"), last])
+        dates.frame.size = dates.fittingSize
+        alert.accessoryView = dates
+        alert.addButton(withTitle: tr("apply"))
+        alert.addButton(withTitle: tr("cancel")).keyEquivalent = "\u{1B}"
+        menuOpen = true
+        defer { menuOpen = false }
+        let result = alert.runModal()
+        guard visible, !session.protectedSession else { return }
+        panel.makeKeyAndOrderFront(nil)
+        if result == .alertFirstButtonReturn {
+            filter.period = .custom(first.dateValue, last.dateValue)
+            setFilter(filter)
+        }
     }
 }

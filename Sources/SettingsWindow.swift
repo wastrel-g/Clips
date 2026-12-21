@@ -14,13 +14,13 @@ enum SettingsPane: String, CaseIterable {
     case general, history, menu, types, privacy, shortcuts, about
     var title: String {
         switch self {
-        case .general: return localized("Основные", "General")
-        case .history: return localized("История", "History")
-        case .menu: return localized("Меню", "Menu")
-        case .types: return localized("Форматы", "Formats")
-        case .privacy: return localized("Приватность", "Privacy")
-        case .shortcuts: return localized("Клавиши", "Shortcuts")
-        case .about: return localized("О Clips", "About")
+        case .general: return tr("general")
+        case .history: return tr("history")
+        case .menu: return tr("menu")
+        case .types: return tr("formats")
+        case .privacy: return tr("privacy")
+        case .shortcuts: return tr("shortcuts")
+        case .about: return tr("about")
         }
     }
     var symbolName: String {
@@ -73,6 +73,7 @@ final class SettingsWindow: NSObject, NSToolbarDelegate {
         language = session.prefs.language
         for item in toolbar.items {
             if let p = SettingsPane(rawValue: item.itemIdentifier.rawValue) {
+                item.image = symbol(p.symbolName, label: p.title, size: 19)
                 item.label = p.title
                 item.toolTip = p.title
             }
@@ -157,7 +158,7 @@ private final class RecordButton: NSButton {
             stop()
             return
         }
-        title = localized("Нажмите клавиши", "Press shortcut")
+        title = tr("press.shortcut")
         hotKeys?.duringRecording = { [weak self] chord in
             self?.stop()
             self?.capture?(chord)
@@ -219,11 +220,11 @@ struct ShortcutControl: View {
     let label: String
     @LocalState private var problem: String?
     var body: some View {
-        let chord = session.prefs.shortcuts[id] ?? session.folders.first(where: { $0.hotKeyID == id })?.shortcut
+        let chord = session.shortcut(for: id)
         VStack(alignment: .trailing, spacing: 4) {
             HStack(spacing: 5) {
                 KeyRecord(
-                    label: chord?.label ?? localized("Назначить", "Record"), purpose: label, capture: { assign($0) },
+                    label: chord?.label ?? tr("record"), purpose: label, capture: { assign($0) },
                     hotKeys: session.hotKeys
                 )
                 .frame(width: 153, height: 25)
@@ -244,12 +245,12 @@ struct ShortcutControl: View {
                 )
                 .accessibilityLabel(
                     (id == "settings"
-                        ? localized("Восстановить", "Reset") : localized("Убрать сочетание", "Clear shortcut")) + " "
+                        ? tr("shortcut.reset") : tr("clear.shortcut")) + " "
                         + label
                 )
                 .help(
                     id == "settings"
-                        ? localized("Восстановить", "Reset") : localized("Убрать сочетание", "Clear shortcut"))
+                        ? tr("shortcut.reset") : tr("clear.shortcut"))
             }
             if let error = problem ?? session.keyErrors[id] {
                 Text(error).font(.caption).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
@@ -262,7 +263,7 @@ struct ShortcutControl: View {
             problem = nil
         } catch {
             if let value, let owner = session.shortcutOwner(value, except: id) {
-                problem = localized("Сочетание занято. \(owner)", "Shortcut in use by \(owner)")
+                problem = tr("shortcut.in.use.by", owner)
             } else {
                 problem = error.localizedDescription
             }

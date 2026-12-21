@@ -1,7 +1,6 @@
 import AppKit
 
 private typealias Design = InstallerDesign
-private func text(_ en: String, _ ru: String) -> String { Design.text(en, ru) }
 
 // The drag is internal to this window. No temporary file or pasteboard contents are exposed.
 private final class AppTile: NSImageView {
@@ -108,7 +107,7 @@ final class InstallController: NSObject, NSApplicationDelegate, NSWindowDelegate
     private let source = AppTile()
     private let target = FolderTarget()
     private let sourceTitle = NSTextField(labelWithString: "Clips")
-    private let targetTitle = NSTextField(labelWithString: text("Applications", "Программы"))
+    private let targetTitle = NSTextField(labelWithString: tr("applications"))
     private let spinner = NSProgressIndicator()
     private let launch = NSButton()
     private let reveal = NSButton()
@@ -138,12 +137,12 @@ final class InstallController: NSObject, NSApplicationDelegate, NSWindowDelegate
     func applicationDidFinishLaunching(_ notification: Notification) {
         let bar = NSMenu()
         let main = NSMenu()
-        let section = bar.addItem(withTitle: text("Clips Installer", "Установка Clips"), action: nil, keyEquivalent: "")
+        let section = bar.addItem(withTitle: tr("clips.installer"), action: nil, keyEquivalent: "")
         section.submenu = main
         main.addItem(
-            withTitle: text("Close", "Закрыть"), action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+            withTitle: tr("close"), action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         main.addItem(
-            withTitle: text("Quit Clips Installer", "Завершить установку Clips"),
+            withTitle: tr("quit.clips.installer"),
             action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         NSApp.mainMenu = bar
         window = CompactWindow(
@@ -208,7 +207,7 @@ final class InstallController: NSObject, NSApplicationDelegate, NSWindowDelegate
         target.title = ""
         target.isBordered = false
         target.bezelStyle = .regularSquare
-        target.toolTip = text("Install Clips", "Установить Clips")
+        target.toolTip = tr("installer.install")
         target.target = self
         target.action = #selector(begin)
         target.keyEquivalent = "\r"
@@ -216,7 +215,7 @@ final class InstallController: NSObject, NSApplicationDelegate, NSWindowDelegate
         target.layer?.cornerRadius = 16
         source.folder = target
         (window as? CompactWindow)?.tile = source
-        target.setAccessibilityLabel(text("Install Clips in Applications", "Установить Clips в папку «Программы»"))
+        target.setAccessibilityLabel(tr("install.clips.in.applications"))
         surface.addSubview(target)
         label(sourceTitle, y: 194, font: .systemFont(ofSize: 13, weight: .medium), ink: 0x202B38, x: left)
         label(targetTitle, y: 194, font: .systemFont(ofSize: 13, weight: .medium), ink: 0x202B38, x: right)
@@ -225,7 +224,7 @@ final class InstallController: NSObject, NSApplicationDelegate, NSWindowDelegate
         spinner.style = .spinning
         spinner.isDisplayedWhenStopped = false
         surface.addSubview(spinner)
-        launch.title = text("Open Clips", "Открыть Clips")
+        launch.title = tr("open.clips")
         launch.action = #selector(openClips)
         reveal.title = Design.reveal
         reveal.action = #selector(showInFinder)
@@ -250,7 +249,7 @@ final class InstallController: NSObject, NSApplicationDelegate, NSWindowDelegate
         source.cancelDrag()
         target.isEnabled = false
         window.invalidateCursorRects(for: source)
-        hint.stringValue = text("Copying to Applications", "Копирование в папку «Программы»")
+        hint.stringValue = tr("copying.to.applications")
         surface.showArrow = false
         spinner.startAnimation(nil)
         DispatchQueue.global(qos: .userInitiated).async {
@@ -293,31 +292,25 @@ final class InstallController: NSObject, NSApplicationDelegate, NSWindowDelegate
         let message = NSAlert()
         switch issue {
         case .damaged:
-            message.messageText = text("Check the installer", "Проверьте установщик")
-            message.informativeText = text(
-                "The installer could not verify the app. Download a fresh copy.",
-                "Не удалось проверить целостность Clips")
+            message.messageText = tr("check.the.installer")
+            message.informativeText = tr("the.installer.could.not.verify.the")
         case .occupied:
-            message.messageText = text("Clips is already installed", "Clips уже есть в папке")
-            message.informativeText = text("The existing copy has been kept.", "Существующая копия сохранена")
+            message.messageText = tr("clips.is.already.installed")
+            message.informativeText = tr("the.existing.copy.has.been.kept")
             message.addButton(withTitle: Design.reveal)
         case .permission:
-            message.messageText = text("Can’t write to Applications", "Нет доступа к папке «Программы»")
-            message.informativeText = text(
-                "Install Clips for your account only?", "Установить Clips только для вашей учётной записи?")
+            message.messageText = tr("can.t.write.to.applications")
+            message.informativeText = tr("install.clips.for.your.account.only")
             if directory == destination {
-                message.addButton(withTitle: text("Install for Me", "Установить для меня"))
+                message.addButton(withTitle: tr("install.for.me"))
             } else {
-                message.informativeText = text(
-                    "Check the permissions for your Applications folder.",
-                    "Проверьте разрешения своей папки «Программы»")
+                message.informativeText = tr("check.the.permissions.for.your.applications")
             }
         case .copy:
-            message.messageText = text("Couldn’t install Clips", "Не удалось установить Clips")
-            message.informativeText = text(
-                "Check the available storage and folder permissions.", "Проверьте свободное место и доступ к папке")
+            message.messageText = tr("couldn.t.install.clips")
+            message.informativeText = tr("check.the.available.storage.and.folder")
         }
-        let dismiss = message.addButton(withTitle: text("Close", "Закрыть"))
+        let dismiss = message.addButton(withTitle: tr("close"))
         dismiss.keyEquivalent = "\u{1B}"
         message.beginSheetModal(for: window) { [weak self] response in
             guard let self, response == .alertFirstButtonReturn else { return }

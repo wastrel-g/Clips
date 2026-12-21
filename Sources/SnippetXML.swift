@@ -19,12 +19,11 @@ enum SnippetXML {
             })
         else {
             throw Issue.xml(
-                localized(
-                    "В тексте есть недопустимый для XML символ", "Text contains a character that XML cannot represent"))
+                tr("text.contains.a.character.that.xml"))
         }
+        if !value.utf8.contains(where: { $0 == 38 || $0 == 60 || $0 == 62 || $0 == 13 }) { return value }
         // Avoid millions of one-character XMLParser callbacks on large snippets with markup.
-        if value.utf8.count >= 4096, value.utf8.contains(where: { $0 == 38 || $0 == 60 || $0 == 62 }),
-            !value.utf8.contains(13), !value.contains("]]>"),
+        if value.utf8.count >= 4096, !value.utf8.contains(13), !value.contains("]]>"),
             value.range(of: "<!DOCTYPE", options: .caseInsensitive) == nil,
             value.range(of: "<!ENTITY", options: .caseInsensitive) == nil
         {
@@ -47,7 +46,10 @@ enum SnippetXML {
         let budget = maxBytes - 512
         for folder in folders {
             try Task.checkCancellation()
-            let key = folder.shortcut.map { " code=\"\($0.code)\" modifiers=\"\($0.flags)\"" } ?? ""
+            func attributes(_ chord: KeyChord?) -> String {
+                chord.map { " code=\"\($0.code)\" modifiers=\"\($0.flags)\"" } ?? ""
+            }
+            let key = attributes(folder.shortcut)
             let head = try
                 "<folder enabled=\"\(folder.enabled)\"\(key)><title>\(escaped(folder.name))</title><snippets>\n"
             guard head.utf8.count < budget else { throw Issue.tooLarge }
@@ -56,12 +58,10 @@ enum SnippetXML {
                 try Task.checkCancellation()
                 guard item.text.utf8.count <= mebibyte else {
                     throw Issue.xml(
-                        localized(
-                            "Слишком большой шаблон «\(item.name.clipped(60))»",
-                            "Snippet “\(item.name.clipped(60))” is too large"))
+                        tr("snippet.is.too.large", item.name.clipped(60)))
                 }
                 let row = try
-                    "<snippet enabled=\"\(item.enabled)\" macros=\"\(item.macros)\"><title>\(escaped(item.name))</title><content>\(escaped(item.text))</content></snippet>\n"
+                    "<snippet enabled=\"\(item.enabled)\" macros=\"\(item.macros)\"\(attributes(item.shortcut))><title>\(escaped(item.name))</title><content>\(escaped(item.text))</content></snippet>\n"
                 guard head.utf8.count + row.utf8.count <= budget else { throw Issue.tooLarge }
                 if part.itemCount == maxItems || (!opened && part.folderCount == maxFolders)
                     || part.body.utf8.count + (opened ? 0 : head.utf8.count) + row.utf8.count > budget
@@ -107,9 +107,7 @@ enum SnippetXML {
             zip(folders, decoded).allSatisfy({ $0.shortcut == $1.shortcut && $0.equivalent(to: $1) })
         else {
             throw Issue.xml(
-                localized(
-                    "После проверки XML данные отличаются. Файл не изменён",
-                    "XML didn’t round-trip. The existing file is unchanged"))
+                tr("xml.didn.t.round.trip.the"))
         }
         return files
     }
@@ -118,10 +116,16 @@ enum SnippetXML {
     private static func parse(_ data: Data) throws -> Reader {
         try Task.checkCancellation()
         guard data.count <= maxBytes else { throw Issue.tooLarge }
-        guard let source = String(data: data, encoding: .utf8), !source.contains("\0"),
-            source.range(of: "<!DOCTYPE", options: .caseInsensitive) == nil,
-            source.range(of: "<!ENTITY", options: .caseInsensitive) == nil
-        else { throw Issue.format }
+        guard data.range(of: Data([0])) == nil, let source = String(data: data, encoding: .utf8) else {
+            throw Issue.format
+        }
+        // Both declarations require the same literal ASCII delimiter in valid UTF-8.
+        // Leave the original case-insensitive checks intact for comments and CDATA too.
+        if data.range(of: Data("<!".utf8)) != nil {
+            guard source.range(of: "<!DOCTYPE", options: .caseInsensitive) == nil,
+                source.range(of: "<!ENTITY", options: .caseInsensitive) == nil
+            else { throw Issue.format }
+        }
         let reader = Reader()
         let parser = XMLParser(data: data)
         parser.shouldResolveExternalEntities = false
@@ -139,7 +143,7 @@ enum SnippetXML {
         let parts = try data.map(parse).sorted { $0.position < $1.position }
         if parts.count == 1, let first = parts.first, first.batch == nil { return first.folders }
         let problem = Issue.xml(
-            localized("Выберите все части одной выгрузки XML", "Select every part of one XML export"))
+            tr("select.every.part.of.one.xml"))
         guard let batch = parts.first?.batch else { throw problem }
         var result = [Folder]()
         for (i, part) in parts.enumerated() {
@@ -215,9 +219,7 @@ enum SnippetXML {
             if failure == nil {
                 let name = element.clipped(64)
                 failure = Issue.xml(
-                    localized(
-                        "Строка \(parser.lineNumber). Проверьте элемент «\(name)»",
-                        "Line \(parser.lineNumber). Check the \(name) element"))
+                    tr("xml.invalid.element", parser.lineNumber, name))
             }
             parser.abortParsing()
         }
@@ -228,6 +230,16 @@ enum SnippetXML {
             if Task.isCancelled {
                 parser.abortParsing()
                 return
+            }
+            func shortcut() throws -> KeyChord? {
+                if attrs["code"] != nil || attrs["modifiers"] != nil {
+                    guard let c = UInt32(attrs["code"] ?? ""), let flags = UInt32(attrs["modifiers"] ?? ""),
+                        c < 128, flags & (KeyChord.cmd | KeyChord.opt | KeyChord.ctrl) != 0,
+                        flags & ~(KeyChord.cmd | KeyChord.opt | KeyChord.ctrl | KeyChord.shift) == 0
+                    else { throw Issue.format }
+                    return KeyChord(code: c, flags: flags)
+                }
+                return nil
             }
             func flag(_ name: String, _ fallback: Bool) throws -> Bool {
                 switch attrs[name] {
@@ -258,19 +270,14 @@ enum SnippetXML {
                 case ("folders", "folder"):
                     guard folders.count < maxFolders else { throw Issue.tooLarge }
                     var f = Folder(name: "", enabled: try flag("enabled", true))
-                    if attrs["code"] != nil || attrs["modifiers"] != nil {
-                        guard let c = UInt32(attrs["code"] ?? ""), let flags = UInt32(attrs["modifiers"] ?? ""),
-                            c < 128, flags & (KeyChord.cmd | KeyChord.opt | KeyChord.ctrl) != 0,
-                            flags & ~(KeyChord.cmd | KeyChord.opt | KeyChord.ctrl | KeyChord.shift) == 0
-                        else { throw Issue.format }
-                        f.shortcut = KeyChord(code: c, flags: flags)
-                    }
+                    f.shortcut = try shortcut()
                     folder = f
                 case ("folder", "snippets"): break
                 case ("snippets", "snippet"):
                     count += 1
                     guard count <= maxItems else { throw Issue.tooLarge }
-                    snippet = try Snippet(name: "", enabled: flag("enabled", true), macros: flag("macros", false))
+                    snippet = try Snippet(
+                        name: "", enabled: flag("enabled", true), macros: flag("macros", false), shortcut: shortcut())
                 case ("folder", "title"), ("snippet", "title"), ("snippet", "content"): value = ""
                 default: throw Issue.format
                 }
@@ -344,6 +351,9 @@ struct FolderMerge: Sendable {
     init(existing: [Folder], incoming: [Folder], shortcuts: [String: KeyChord], keepDuplicates: Bool = false) {
         folders = existing
         var assigned = Set(shortcuts.values).union(existing.filter(\.enabled).compactMap(\.shortcut))
+        for folder in existing where folder.enabled {
+            assigned.formUnion(folder.snippets.filter(\.enabled).compactMap(\.shortcut))
+        }
         var previous = Set<UUID>()
         for var folder in incoming {
             if let same = existing.first(where: {
@@ -362,6 +372,14 @@ struct FolderMerge: Sendable {
             if folder.enabled, let shortcut = folder.shortcut, !assigned.insert(shortcut).inserted {
                 omitted.append(folder.displayName + "  " + shortcut.label)
                 folder.shortcut = nil
+            }
+            if folder.enabled {
+                for i in folder.snippets.indices where folder.snippets[i].enabled {
+                    if let key = folder.snippets[i].shortcut, !assigned.insert(key).inserted {
+                        omitted.append(folder.snippets[i].name + "  " + key.label)
+                        folder.snippets[i].shortcut = nil
+                    }
+                }
             }
             if existing.contains(where: { $0.id == folder.id }) {
                 folder.id = UUID()
