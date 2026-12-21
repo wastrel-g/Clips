@@ -11,10 +11,13 @@ FLAGS := $(BASE_FLAGS) -target $(ARCH)-apple-macosx$(MIN_$(ARCH))
 RELEASE_FLAGS := $(BASE_FLAGS) -Osize -whole-module-optimization -Xlinker -fatal_warnings
 SOURCES := $(sort $(wildcard Sources/*.swift))
 LIB := $(filter-out Sources/Main.swift,$(SOURCES))
+# The public certificate fingerprint keeps the Keychain identity stable across local releases.
+# Development builds stay ad hoc. The update signing key is separate.
+RELEASE_IDENTITY := 10B4DC4404F22684E58B84ADECE9BDFE9D98261F
 SIGN_IDENTITY ?= -
-export SIGN_IDENTITY NOTARY_PROFILE
+export SIGN_IDENTITY RELEASE_IDENTITY NOTARY_PROFILE
 STRINGS := $(wildcard Resources/*.lproj/InfoPlist.strings Resources/*.lproj/Localizable.strings)
-TIMESTAMP := $(if $(filter -,$(SIGN_IDENTITY)),--timestamp=none,--timestamp)
+TIMESTAMP := $(if $(filter - $(RELEASE_IDENTITY),$(SIGN_IDENTITY)),--timestamp=none,--timestamp)
 
 .PHONY: force measure test-release preflight render-check notarized-update-feed checksums verify-checksums strict app test run check verify preview zip dmg installer installer-check update-check update-feed package clean format lint
 app: $(CONTENT)/_CodeSignature/CodeResources
@@ -99,6 +102,11 @@ $(BUILD)/update-110: Tools/UpdateChecks.swift Makefile | $(BUILD)
 	git archive v1.1.0 Sources | tar -xf - -C $(BUILD)/from-110
 	$(SWIFT) $(FLAGS) -D UPDATE_CHECK -D PREVIOUS_110 $(BUILD)/from-110/Sources/*.swift Tools/UpdateChecks.swift -o $@
 
+$(BUILD)/update-111: Tools/UpdateChecks.swift Makefile | $(BUILD)
+	mkdir -p $(BUILD)/from-111
+	git archive v1.1.1 Sources | tar -xf - -C $(BUILD)/from-111
+	$(SWIFT) $(FLAGS) -D UPDATE_CHECK -D PREVIOUS_111 $(BUILD)/from-111/Sources/*.swift Tools/UpdateChecks.swift -o $@
+
 $(BUILD)/update-old: $(SOURCES) Tools/UpdateChecks.swift Makefile | $(BUILD)
 	$(SWIFT) $(FLAGS) -D UPDATE_CHECK $(SOURCES) Tools/UpdateChecks.swift -o $@
 
@@ -108,7 +116,7 @@ $(BUILD)/update-new: $(SOURCES) Tools/UpdateChecks.swift Makefile | $(BUILD)
 $(BUILD)/update-fixture: Sources/Release.swift Sources/UpdateInstallation.swift Tools/UpdateFixture.swift Makefile | $(BUILD)
 	$(SWIFT) $(FLAGS) Sources/Release.swift Sources/UpdateInstallation.swift Tools/UpdateFixture.swift -o $@
 
-update-check: $(BUILD)/update-legacy $(BUILD)/update-110 $(BUILD)/update-old $(BUILD)/update-new $(BUILD)/update-fixture $(BUILD)/Clips.icns
+update-check: $(BUILD)/update-legacy $(BUILD)/update-110 $(BUILD)/update-111 $(BUILD)/update-old $(BUILD)/update-new $(BUILD)/update-fixture $(BUILD)/Clips.icns
 	Tools/UpdateCheck.sh
 
 $(BUILD)/sign-update: Sources/Release.swift Tools/SignUpdate.swift | $(BUILD)
@@ -133,7 +141,14 @@ preflight:
 	$(MAKE) rollback-check update-check
 	$(MAKE) render-check
 
-update-feed: preflight $(BUILD)/sign-update
+# Check each shipped bundle against the expected identity before signing the feed.
+.PHONY: verify-release-identity
+verify-release-identity:
+	Tools/VerifyReleaseIdentity.sh "$(RELEASE_IDENTITY)"
+
+update-feed: $(BUILD)/sign-update
+	$(MAKE) SIGN_IDENTITY="$(RELEASE_IDENTITY)" preflight
+	$(MAKE) verify-release-identity
 	$(BUILD)/sign-update $(CONTENT)/Info.plist $(BUILD)/Clips.zip $(BUILD)/Clips-update.json
 	$(MAKE) checksums
 

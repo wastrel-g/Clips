@@ -81,8 +81,10 @@ else
 fi
 xcrun strip -S -x "$content/MacOS/ClipsInstaller"
 timestamp=--timestamp=none
-if [[ "${SIGN_IDENTITY:--}" != - ]]; then timestamp=--timestamp; fi
-codesign --options runtime --force "$timestamp" --sign "${SIGN_IDENTITY:--}" "$bundle"
+identity="${SIGN_IDENTITY:--}"
+if [[ "$mode" != release ]]; then identity=-; fi
+if [[ "$identity" != - && "$identity" != "${RELEASE_IDENTITY:-}" ]]; then timestamp=--timestamp; fi
+codesign --options runtime --force "$timestamp" --sign "$identity" "$bundle"
 codesign --verify --strict --all-architectures --verbose=2 "$bundle"
 case "$mode" in
     release)

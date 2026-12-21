@@ -5,6 +5,15 @@ dest=build/measure
 mkdir -p "$dest"
 work=$(mktemp -d "$dest/.run.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
+# Record the active source and mode, never battery charge, time remaining or device IDs.
+power_profile() {
+    LC_ALL=C pmset -g batt | awk -F"'" 'NR == 1 { source = $2 }
+        END { print "power_source=" (source == "" ? "unknown" : source) }'
+    LC_ALL=C pmset -g | awk '$1 == "lowpowermode" || $1 == "powermode" || $1 == "highpowermode" {
+        print $1 "=" $2
+    }' | LC_ALL=C sort
+}
+power_profile > "$work/.power-start"
 {
     sysctl -n hw.model
     sw_vers -productVersion
@@ -12,6 +21,7 @@ trap 'rm -rf "$work"' EXIT
     uname -m
     xcrun --sdk macosx --show-sdk-version
     xcrun swiftc -version
+    cat "$work/.power-start"
 } > "$work/$1-system.txt"
 run() {
     echo "Measuring $1"
@@ -36,13 +46,20 @@ measure() {
             ;;
     esac
 
-    # Compare only successful runs on the same host class, OS, SDK and compiler.
+    # Never use a mixed power profile as the baseline for the next run.
+    power_profile > "$work/.power-end"
+    if ! cmp -s "$work/.power-start" "$work/.power-end" || grep -qx 'power_source=unknown' "$work/.power-start"; then
+        echo 'power_profile=unavailable_or_changed' >> "$work/$1-system.txt"
+        sed 's/^/end_/' "$work/.power-end" >> "$work/$1-system.txt"
+    fi
     # A median beyond both the old p95 and +15% is a reason to repeat the run.
     # Correctness and operation counts are enforced in the executable itself.
     if [ "$1" = quick ]; then
         table="$work/trends.tsv"
         printf 'scenario\tprevious_ms\tcurrent_ms\tchange_percent\trecheck\n' > "$table"
-        if cmp -s "$work/quick-system.txt" "$dest/quick-system.txt"; then
+        if grep -q '^power_profile=' "$work/quick-system.txt"; then
+            echo "Skipping trends because the power profile changed or could not be determined."
+        elif cmp -s "$work/quick-system.txt" "$dest/quick-system.txt"; then
             for mode in search boot actions writes images; do
                 [ -s "$dest/$mode.tsv" ] || continue
                 LC_ALL=C awk -F '\t' '
@@ -56,6 +73,8 @@ measure() {
                     }' "$dest/$mode.tsv" "$work/$mode.tsv" >> "$table"
             done
             cat "$table"
+        elif [ -f "$dest/quick-system.txt" ]; then
+            echo "Skipping trends because the Mac, system, tools or power settings differ from the previous run."
         fi
     fi
     mv "$work"/* "$dest/"

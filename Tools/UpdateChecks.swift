@@ -31,11 +31,13 @@ private final class FixtureProtocol: URLProtocol {
 
 enum UpdateChecks {
     static let root = Bundle.main.bundleURL.deletingLastPathComponent().deletingLastPathComponent()
-    static let transition = root.lastPathComponent.hasSuffix("110")
-    static let prior = transition ? "1.1.0" : "1.0.2"
-    static let next = transition ? "1.1.1" : "1.0.3"
-    static let fault = ["crash", "database", "hang", "late", "rollback110"].contains(root.lastPathComponent)
-    static let automatic = !["manual", "interactive"].contains(root.lastPathComponent)
+    static let from110 = root.lastPathComponent.hasSuffix("110")
+    static let from111 = root.lastPathComponent.hasSuffix("111")
+    static let prior = from111 ? "1.1.1" : (from110 ? "1.1.0" : "1.0.2")
+    static let next = from111 ? "1.1.2" : (from110 ? "1.1.1" : "1.0.3")
+    static let fault = ["crash", "database", "hang", "late", "rollback110", "rollback111"].contains(
+        root.lastPathComponent)
+    static let automatic = !["manual", "manual111", "interactive"].contains(root.lastPathComponent)
     static let interactive = root.lastPathComponent == "interactive"
     static let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
 
@@ -49,7 +51,7 @@ enum UpdateChecks {
         guard Bundle.main.bundleIdentifier?.hasPrefix("dev.wstrl.Clips.updatecheck.") == true,
             [
                 "automatic", "manual", "interactive", "legacy", "crash", "database", "hang", "late", "delayed", "later",
-                "from110", "rollback110",
+                "from110", "rollback110", "auto111", "manual111", "rollback111",
             ]
             .contains(root.lastPathComponent)
         else { throw UpdateError.location }
@@ -69,7 +71,7 @@ enum UpdateChecks {
             guard version == prior else { throw UpdateError.invalid }
             defaults.set(automatic, forKey: "updates.automatic")
             try library.insert(Payload(text: "example"), prefs: Preferences())
-            #if PREVIOUS_110
+            #if PREVIOUS_110 || PREVIOUS_111
                 var greeting = Snippet(name: "Greeting", text: "hello")
                 greeting.shortcut = KeyChord(code: 16, flags: KeyChord.ctrl | KeyChord.opt)
                 guard let first = library.records.first else { throw Issue.read }
@@ -108,7 +110,7 @@ enum UpdateChecks {
 
     @MainActor static func beforeAcknowledgement() throws {
         #if UPDATED_FIXTURE
-            if ["late", "rollback110"].contains(root.lastPathComponent) { throw UpdateError.restart }
+            if ["late", "rollback110", "rollback111"].contains(root.lastPathComponent) { throw UpdateError.restart }
         #endif
     }
 
@@ -161,7 +163,7 @@ enum UpdateChecks {
                     finish("FAIL relaunch or stored data")
                     return
                 }
-                if transition {
+                if from110 || from111 {
                     do {
                         let file = root.appendingPathComponent("test.sqlite")
                         let key = try storageKey()
@@ -172,7 +174,7 @@ enum UpdateChecks {
                             try reopened.folders() == session.folders, try !vault.keys().contains("folders")
                         else { throw Issue.read }
                     } catch {
-                        finish("FAIL migrated library")
+                        finish("FAIL reopened library")
                         return
                     }
                 }

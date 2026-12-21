@@ -17,7 +17,8 @@ enum UpdateFixture {
         let args = CommandLine.arguments
         let fs = FileManager.default
         let root = URL(fileURLWithPath: args[1], isDirectory: true)
-        let transition = root.lastPathComponent.hasSuffix("110")
+        let from110 = root.lastPathComponent.hasSuffix("110")
+        let from111 = root.lastPathComponent.hasSuffix("111")
         let key = Curve25519.Signing.PrivateKey()
         // The retiring and replacement test processes share a disposable
         // storage key for this fixture only. Never consult the user's Keychain.
@@ -50,8 +51,8 @@ enum UpdateFixture {
                 to: contents.appendingPathComponent("Resources/Clips.icns"))
             guard var values = try PropertyListSerialization.propertyList(from: template, format: nil) as? [String: Any]
             else { throw UpdateError.invalid }
-            let version = transition ? "1.1.\(index)" : "1.0.\(index + 2)"
-            let build = index + (transition ? 6 : 3)
+            let version = from110 || from111 ? "1.1.\(index + (from111 ? 1 : 0))" : "1.0.\(index + 2)"
+            let build = index + (from111 ? 7 : (from110 ? 6 : 3))
             values["CFBundleIdentifier"] = id
             values["CFBundleName"] = "Clips Update Check"
             values["CFBundleDisplayName"] = "Clips Update Check"

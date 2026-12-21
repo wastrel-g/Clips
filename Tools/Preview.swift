@@ -157,7 +157,8 @@ enum Preview {
             let picker = SearchPanel(client)
             let json = #"{"status":"готово","values":[7,12.5,false],"data":{"name":"Clips","date":null}}"#
             let link = "https://example.org/article?chapter=2&utm_source=news&chapter=3#intro"
-            let mark = try LocalQR.generate("Clips • Пример 1.1.1")
+            let example = "Clips • Пример " + SettingsView.aboutVersion(Bundle.main.infoDictionary).label
+            let mark = try LocalQR.generate(example)
             func preview(_ command: SmartAction, _ payload: Payload, _ name: String) throws {
                 let sheet = CopyPanel(.smart(command, 0))
                 defer { sheet.close() }
@@ -201,7 +202,7 @@ enum Preview {
                 try preview(.cleanURL, Payload(text: link), prefix + "link")
                 try preview(.layout(.en, .uk), Payload(text: "Vbcnj vhbq"), prefix + "layout")
                 try preview(.color(.hsl), Payload(text: "#076DF2C0"), prefix + "color")
-                try preview(.qr(link: false), Payload(text: "Clips • Пример 1.1.1"), prefix + "qr")
+                try preview(.qr(link: false), Payload(text: example), prefix + "qr")
                 try preview(.image, mark.payload, prefix + "image")
             }
             client.prefs.language = .de

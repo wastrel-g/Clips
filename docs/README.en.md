@@ -1,6 +1,6 @@
 # Using Clips on macOS
 
-[Download Clips](https://github.com/wastrel-g/Clips/releases/download/v1.1.1/Clips-Installer.zip) &nbsp; [Back to the README](../README.md) &nbsp; [Руководство на русском](guide.md)
+[Download Clips](https://github.com/wastrel-g/Clips/releases/download/v1.1.2/Clips-Installer.zip) &nbsp; [Back to the README](../README.md) &nbsp; [Руководство на русском](guide.md)
 
 ## First launch
 
@@ -10,7 +10,7 @@ Unzip the download, open **Clips Installer** and drag Clips onto the blue folder
   <img src="installer.png" width="496" alt="The Clips installer. Drag the app on the left onto the folder on the right.">
 </p>
 
-To install with Finder, open [Clips.dmg](https://github.com/wastrel-g/Clips/releases/download/v1.1.1/Clips.dmg), drag Clips to Applications and eject the disk image. You can also unzip [Clips.zip](https://github.com/wastrel-g/Clips/releases/download/v1.1.1/Clips.zip) directly into Applications.
+To install with Finder, open [Clips.dmg](https://github.com/wastrel-g/Clips/releases/download/v1.1.2/Clips.dmg), drag Clips to Applications and eject the disk image. You can also unzip [Clips.zip](https://github.com/wastrel-g/Clips/releases/download/v1.1.2/Clips.zip) directly into Applications.
 
 Open Clips from Applications and copy a few sample lines. Clips starts recording with the next copy. If macOS denies clipboard reading, recording pauses. In **General**, open **Clipboard access settings** and allow Clips under **Paste from Other Apps**. Selecting an item replaces the contents of the clipboard.
 
@@ -26,9 +26,13 @@ In an app without permission, select a result in Clips and press <kbd>⌘V</kbd>
 
 ## Updating Clips
 
-**Clips 1.1.1 is available through the signed in-app update.** The standalone installer leaves existing copies untouched. For manual replacement, use the DMG instructions below.
+**Clips 1.1.2 is available through the signed in-app update.** The standalone installer leaves existing copies untouched. For manual replacement, use the DMG instructions below.
 
-If you might need to go back, save a copy of the closed [library folder](#local-storage) and keep its original Keychain key before launching the new app. Clips moves existing snippets to a new storage format after confirming startup. An empty library switches when you save snippets. Older versions can’t open the migrated database. If migration fails, the original data remains available. Check free space and Keychain access before retrying.
+**Why macOS might ask for a password.** In a writable folder, Clips can replace its app without administrator privileges. After restarting, it asks Keychain for the key that decrypts your history and snippets. macOS checks the password. Clips never receives it.
+
+Starting with 1.1.2, releases use a stable local signing certificate. When upgrading from 1.1.1 or earlier, macOS may [ask for permission again](https://support.apple.com/guide/keychain-access/kyca1331/mac). If you initiated an update from a trusted source and the system dialog specifically asks for Clips to access the **Clips** item, [Always Allow](https://support.apple.com/guide/keychain-access/kyca1243/mac) remembers access for that signing identity. Allowing access once or locking Keychain may result in another prompt. Cancel unexpected prompts and keep the original key.
+
+**Upgrading from 1.1.0 or earlier.** If you may need to go back, save a copy of the closed [library folder](#local-storage) and keep its original Keychain key before launching the new app. Clips moves existing snippets to the 1.1.1 storage format after confirming startup. An empty library switches when you save snippets. Versions before 1.1.1 can’t open the migrated database. Updating from 1.1.1 to 1.1.2 keeps the same storage format. If migration fails, the original data remains available. Check free space and Keychain access before retrying.
 
 **In Clips 1.0.2 or later**, open **About** and click **Check for Updates**. Choose **Download Update** in 1.0.2 or **Install and Restart** in newer versions. Clips downloads and verifies the archive, installs it and reopens About with the new version. Click **Copy version** to include the build number in a support request. If you have the latest release, Clips says **You’re up to date**.
 
@@ -36,11 +40,11 @@ If you might need to go back, save a copy of the closed [library folder](#local-
 
 Starting with updates initiated by 1.0.3, the previous copy stays available until the new process opens the library and confirms that it is ready. If startup fails or times out, Clips attempts to restore the previous version.
 
-**Manual replacement, including 1.0.1**. To keep your history, first turn off **Clear on quit** in **History**. Then choose **Quit Clips** in the menu bar. Open the latest [Clips.dmg](https://github.com/wastrel-g/Clips/releases/download/v1.1.1/Clips.dmg), drag Clips to the same Applications folder and choose **Replace**. Eject the disk image and reopen Clips. If you chose **Install for Me**, use the Applications folder in your home directory.
+**Manual replacement, including 1.0.1**. To keep your history, first turn off **Clear on quit** in **History**. Then choose **Quit Clips** in the menu bar. Open the latest [Clips.dmg](https://github.com/wastrel-g/Clips/releases/download/v1.1.2/Clips.dmg), drag Clips to the same Applications folder and choose **Replace**. Eject the disk image and reopen Clips. If you chose **Install for Me**, use the Applications folder in your home directory.
 
 Clips requests a signed release file from GitHub and checks the archive against it before unpacking. The request sends no clipboard entries, snippets or account credentials. Automatic updates are off by default.
 
-Keep the app named `Clips.app` in a writable Applications folder. If macOS runs it from a [temporary read-only location](https://developer.apple.com/documentation/fileprovider/nsfileprovidererror/providertranslocated), install it from the DMG with Finder. macOS may ask you to approve the app or allow Keychain access again.
+Keep the app named `Clips.app` in a writable Applications folder. If macOS runs it from a [temporary read-only location](https://developer.apple.com/documentation/fileprovider/nsfileprovidererror/providertranslocated), install it from the DMG with Finder. macOS may ask you to approve the app again after manual installation.
 
 Expand **Local folder checks** to look for newer copies of Clips in a trusted folder and reveal them in Finder.
 
@@ -225,7 +229,7 @@ Use Command Line Tools with the macOS 27.3 SDK or later to build Clips. Building
 | `make test-release` | Repeat the suite with production compiler optimizations |
 | `make measure` | Measure startup, opening the panel and libraries, search, typing, saves, paste, XML and images. TSV files go in `build/measure` |
 | `make measure-long` | Run capture trials and a 30-minute alternating idle and active test. Avoid concurrent builds |
-| `make update-check` | Exercise updates from the v1.0.2 and v1.1.0 tags, restart and recovery after failed launches |
+| `make update-check` | Exercise updates from the v1.0.2, v1.1.0 and v1.1.1 tags, restart and recovery after failed launches |
 | `make rollback-check` | Read a sample library before migration and preferences with v1.0.4 |
 | `make ventura-check` | Probe Intel macOS 13 compilation and linking in a temporary directory |
 | `make verify` | Build Clips and check both architectures and the code signature |

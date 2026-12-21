@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 # Keep test databases outside user folders that require a Documents permission prompt.
 staging="$(mktemp -d "${TMPDIR:-/tmp}/Clips-test-update.XXXXXXXX")"
 trap 'rm -rf "$staging"' EXIT
-for mode in legacy automatic manual delayed later crash database late hang from110 rollback110; do
+for mode in legacy automatic manual delayed later crash database late hang from110 rollback110 auto111 manual111 rollback111; do
     base="$staging/$mode"
     old=build/update-old
     prior=1.0.2
@@ -14,6 +14,10 @@ for mode in legacy automatic manual delayed later crash database late hang from1
         old=build/update-110
         prior=1.1.0
         next=1.1.1
+    elif [[ "$mode" == *111 ]]; then
+        old=build/update-111
+        prior=1.1.1
+        next=1.1.2
     fi
     if [[ "$mode" == legacy ]]; then old=build/update-legacy; fi
     build/update-fixture "$base" "$old" build/update-new
@@ -29,7 +33,7 @@ for mode in legacy automatic manual delayed later crash database late hang from1
     [[ "$(<"$base/result")" == PASS* ]]
     codesign --verify --strict --all-architectures "$installed"
     case "$mode" in
-        later|crash|database|late|hang|rollback110)
+        later|crash|database|late|hang|rollback110|rollback111)
             test "$(plutil -extract CFBundleShortVersionString raw "$installed/Contents/Info.plist")" = "$prior"
             cmp "$installed/Contents/MacOS/Clips" "$base/old-signed"
             ;;
@@ -38,8 +42,8 @@ for mode in legacy automatic manual delayed later crash database late hang from1
             test "$(plutil -extract CFBundleShortVersionString raw "$installed/Contents/Info.plist")" = "$next"
             ;;
     esac
-    if [[ "$mode" == manual ]]; then
+    if [[ "$mode" == manual || "$mode" == manual111 ]]; then
         mkdir -p build/preview
-        cp "$base/updated.png" build/preview/after-update.png
+        cp "$base/updated.png" "build/preview/after-update${mode#manual}.png"
     fi
 done
