@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 
 func symbol(_ name: String, label: String? = nil, size: CGFloat = 14) -> NSImage? {
     NSImage(systemSymbolName: name, accessibilityDescription: label)?
@@ -91,8 +92,15 @@ struct Row: Sendable {
 extension String {
     func clipped(_ length: Int) -> String {
         guard length > 0 else { return "" }
+        guard utf8.count > length else { return self }
         let piece = prefix(length)
-        return piece.endIndex == endIndex ? self : String(piece.dropLast()) + "…"
+        if piece.endIndex == endIndex { return self }
+        let visible = piece.dropLast()
+        var result = String()
+        result.reserveCapacity(visible.utf8.count + 3)
+        result.append(contentsOf: visible)
+        result.append("…")
+        return result
     }
 }
 
@@ -139,16 +147,23 @@ struct SearchSnapshot: Sendable {
             }
             let fullMatch = extended.isEmpty ? nil : tr("search.full.match")
             var kinds = [Kind: [SearchWords.Word]]()
+            var lastKind: Kind?
+            var terms: [SearchWords.Word] = []
             clips.reserveCapacity(ordered.count)
             for clip in ordered {
                 if Task.isCancelled { return [] }
-                let inTail = fullMatch != nil && extended.contains(clip.id)
-                guard inTail || clip.matches(words, kinds: &kinds) else { continue }
-                let label = p.titleLength < 160 ? (clip.shortTitle ?? clip.label) : clip.label
+                let inTail = fullMatch != nil && !clip.hidden && extended.contains(clip.id)
+                if !inTail && !words.parts.isEmpty {
+                    if clip.kind != lastKind {
+                        lastKind = clip.kind
+                        terms = words.terms(for: clip.kind, cache: &kinds)
+                    }
+                    guard clip.matchesTerms(terms) else { continue }
+                }
                 let text = clip.hidden ? nil : clip.title
                 clips.append(
                     Row(
-                        pick: .history(clip.id), title: label.clipped(p.titleLength),
+                        pick: .history(clip.id), title: clip.displayTitle(p.titleLength),
                         secondary: inTail ? fullMatch : ((clip.objectCount ?? 0) > 1 ? clip.typeLabel : nil),
                         content: text, clip: clip,
                         number: clips.count + (p.startZero ? 0 : 1), tipLength: tips, words: words))
@@ -198,6 +213,8 @@ final class Menus: NSObject, NSMenuDelegate {
     private var tracking: NSMenu?
     var isTracking: Bool { tracking != nil }
     private let statusMenu = NSMenu()
+    private var historyMenu: NSMenu?
+    private var changes: AnyCancellable?
     init(_ session: Session) {
         self.session = session
         super.init()
@@ -292,13 +309,32 @@ final class Menus: NSObject, NSMenuDelegate {
             held = []
             tracking = nil
         }
-        let menu = NSMenu()
-        populate(menu, scope)
+        let menu = commandMenu(scope)
         tracking = menu
         let first =
             session.prefs.firstSelected
             ? menu.items.first(where: { $0.isEnabled && ($0.representedObject is Pick || $0.submenu != nil) }) : nil
         menu.popUp(positioning: first, at: NSEvent.mouseLocation, in: nil)
+    }
+
+    // Reuse a short, unchanged history only while its session is active.
+    // Invalidate before any published mutation, including a lock, policy
+    // change, asynchronous thumbnail or switch to temporary history.
+    func commandMenu(_ scope: Scope) -> NSMenu {
+        let eligible =
+            scope == .history && session.pasteQueue == nil && !session.blocked && !session.pendingPaste
+            && session.capturePending == 0 && !session.memoryOnly && session.history.count <= 100
+            && !session.history.contains(where: { $0.hidden })
+        if eligible, let historyMenu { return historyMenu }
+        let menu = NSMenu()
+        if eligible {
+            changes = session.objectWillChange.prefix(1).sink { [weak self] _ in
+                self?.historyMenu = nil
+            }
+            historyMenu = menu
+        }
+        populate(menu, scope)
+        return menu
     }
 
     func populate(_ menu: NSMenu, _ scope: Scope) {

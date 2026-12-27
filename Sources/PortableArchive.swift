@@ -122,7 +122,8 @@ struct ArchiveItem: Codable {
             return
         }
         guard !body.concealed, !body.remote, !body.items.isEmpty, body.items.count <= 1000,
-            body.byteCount <= 128 * mebibyte, (body.source?.utf8.count ?? 0) <= 1024,
+            body.byteCount <= 128 * mebibyte, (body.source?.utf8.count ?? 0) <= Payload.sourceByteLimit,
+            body.validSources,
             date != nil, body.fingerprint == digest
         else { throw Issue.format }
         for group in body.items {
@@ -207,7 +208,7 @@ struct PortableArchive: Codable {
             if item.body != nil {
                 if !seen.insert(item.digest).inserted { s.duplicates += 1 }
                 s.counts[item.pin == nil ? .history : .pins, default: 0] += 1
-                if prefs.excludes(item.body?.source) { s.conflicts += 1 }
+                if item.body?.isExcluded(by: prefs) == true { s.conflicts += 1 }
             } else if !seen.contains(item.digest) {
                 s.unmatched += 1
             }

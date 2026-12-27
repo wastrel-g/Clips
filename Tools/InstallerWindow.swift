@@ -123,6 +123,7 @@ final class InstallController: NSObject, NSApplicationDelegate, NSWindowDelegate
     private(set) var installed: URL?
     private(set) var window: NSWindow!
     #if INSTALLER_TEST
+        var checkStage = "prepare"
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(
             "ClipsQA-" + UUID().uuidString, isDirectory: true)
         var destination: URL { root.appendingPathComponent("Applications", isDirectory: true) }
@@ -173,11 +174,17 @@ final class InstallController: NSObject, NSApplicationDelegate, NSWindowDelegate
         window.standardWindowButton(.zoomButton)?.isEnabled = false
         configure()
         window.center()
+        #if INSTALLER_TEST
+            if CommandLine.arguments.contains("--check") {
+                window.alphaValue = 0
+                window.ignoresMouseEvents = true
+                window.orderBack(nil)
+                startCheck()
+                return
+            }
+        #endif
         window.makeKeyAndOrderFront(nil)
         if #available(macOS 14, *) { NSApp.activate() } else { NSApp.activate(ignoringOtherApps: true) }
-        #if INSTALLER_TEST
-            startCheck()
-        #endif
     }
 
     private func label(
@@ -291,6 +298,10 @@ final class InstallController: NSObject, NSApplicationDelegate, NSWindowDelegate
             launch.isHidden = false
             launch.keyEquivalent = "\r"
         case .failure(let issue):
+            #if INSTALLER_TEST
+                let cause = issue as NSError
+                print("Installer result", checkStage, cause.domain, cause.code)
+            #endif
             hint.stringValue = Design.hint
             target.isEnabled = true
             window.invalidateCursorRects(for: source)

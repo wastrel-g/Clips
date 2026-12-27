@@ -50,7 +50,7 @@ struct PasteQueue: Equatable {
     }
 
     mutating func append(_ body: Payload, prefs: Preferences) throws {
-        guard collecting, !body.concealed, !prefs.excludes(body.source), !(prefs.excludeRemote && body.remote) else {
+        guard collecting, !body.concealed, !body.isExcluded(by: prefs), !(prefs.excludeRemote && body.remote) else {
             return
         }
         let size = body.byteCount
@@ -70,7 +70,7 @@ struct PasteQueue: Equatable {
 enum QueueStep { case next, back, repeatCurrent, skip }
 
 extension Clip {
-    func canGroup(_ prefs: Preferences) -> Bool { !hidden && !prefs.excludes(source) }
+    func canGroup(_ prefs: Preferences) -> Bool { !hidden && !isExcluded(by: prefs) }
 }
 
 extension Library {
@@ -97,7 +97,7 @@ extension Library {
             guard let i = positions[capture] else { throw Issue.missing }
             guard records[i].canGroup(prefs) else { throw Issue.privacy }
             let body = try payload(at: i)
-            guard !body.concealed, !prefs.excludes(body.source), !body.remote || !prefs.excludeRemote else {
+            guard !body.concealed, !body.isExcluded(by: prefs), !body.remote || !prefs.excludeRemote else {
                 throw Issue.privacy
             }
             return body

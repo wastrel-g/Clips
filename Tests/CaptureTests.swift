@@ -11,8 +11,20 @@ func checkCaptureModes() throws {
         try expect(s.pollInterval == ms.map { Double($0) / 1000 }, "one capture interval", line: line)
         try expect(s.pollTolerance == tolerance.map { Double($0) / 1000 }, "capture tolerance", line: line)
     }
+    let gaps: [(Int?, Int)] = [
+        (nil, 10), (0, 10), (31, 10), (32, 17), (61, 17), (62, 31), (109, 31),
+        (110, 45), (179, 45), (180, 50), (549, 50), (550, 10), (2000, 10),
+    ]
+    for (gap, expected) in gaps {
+        try expect(
+            Session.followUpInterval(after: gap.map { Double($0) / 1000 }) == Double(expected) / 1000,
+            "bounded follow-up interval for each observed cadence")
+    }
     try cadence(nil)
     s.startTimers()
+    try cadence(10, 0)
+    try spinUntil({ s.pollInterval == 0.075 }, seconds: 2)
+    try cadence(75, 0)
     let idle = try unwrap(s.maintenanceDate)
     try expect(idle.timeIntervalSinceNow > 365 * 86400, "no housekeeping heartbeat without scheduled work")
     s.prefs.clearEvery = 3600
@@ -45,7 +57,7 @@ func checkCaptureModes() throws {
     s.reducePollingIfIdle(at: .greatestFiniteMagnitude)
     try cadence(nil)
     s.togglePause()
-    try cadence(75, 0)
+    try cadence(10, 0)
     s.reducePollingIfIdle(at: .greatestFiniteMagnitude)
     s.prefs.economicalPolling = nil
     try cadence(75, 0)
@@ -56,9 +68,9 @@ func checkCaptureModes() throws {
     while s.pollInterval == 0.5 && Date() < deadline {
         RunLoop.main.run(until: Date().addingTimeInterval(0.01))
     }
-    try cadence(50, 0)
+    try cadence(10, 0)
     try drain(s)
-    while s.pollInterval == 0.05 && Date() < deadline {
+    while s.pollInterval == 0.010 && Date() < deadline {
         RunLoop.main.run(until: Date().addingTimeInterval(0.01))
     }
     try cadence(75, 0)
@@ -87,14 +99,16 @@ func checkCaptureModes() throws {
     s.togglePause()
     try cadence(nil)
     s.togglePause()
-    try cadence(75, 0)
+    try cadence(10, 0)
     s.beginCollection()
     s.suspend(Notification(name: NSWorkspace.willSleepNotification))
     try writer.write(Payload(text: "asleep"), to: board)
     try cadence(nil)
     s.resume(Notification(name: NSWorkspace.didWakeNotification))
+    try cadence(10, 0)
     s.poll(force: true)
     try drain(s)
+    try spinUntil({ s.pollInterval == 0.075 }, seconds: 2)
     try cadence(75, 0)
     try expect(s.pasteQueue == nil && s.history.map(\.title) == ["repeat"], "wake discards stale pasteboard")
     s.beginCollection()

@@ -3,6 +3,43 @@ import Foundation
 /// The encrypted manifest contains only folder properties, relationships and ordered IDs.
 /// Even the names remain encrypted. Each snippet is authenticated against its own opaque key.
 struct SnippetStore {
+    /// A single-field edit builds the new array itself. Keep both immutable
+    /// snapshots so that a later save can prove that no other edit intervened.
+    struct Edit: Sendable {
+        private let before: [Folder]
+        let after: [Folder]
+        private let folder: Int
+        private let position: Int
+        var item: Snippet { after[folder].snippets[position] }
+
+        init(_ value: Snippet, at i: Int, _ j: Int, in current: [Folder], following pending: Edit?) {
+            precondition(value.id == current[i].snippets[j].id)
+            folder = i
+            position = j
+            if let pending, pending.folder == i, pending.position == j, Self.shares(pending.after, current) {
+                before = pending.before
+            } else {
+                before = current
+            }
+            var next = current
+            next[i].snippets[j] = value
+            after = next
+        }
+
+        // Both immutable arrays stay alive during this comparison. A copied
+        // buffer merely falls back to the full diff. No address escapes.
+        private static func shares(_ a: [Folder], _ b: [Folder]) -> Bool {
+            a.count == b.count
+                && a.withUnsafeBufferPointer { left in
+                    b.withUnsafeBufferPointer { left.baseAddress == $0.baseAddress }
+                }
+        }
+
+        func matches(_ old: [Folder], _ new: [Folder]) -> Bool {
+            Self.shares(before, old) && Self.shares(after, new)
+        }
+    }
+
     private struct Entry: Codable {
         var folder: Folder
         // UUIDs in canonical byte order, without one plist string per snippet.
@@ -95,7 +132,12 @@ struct SnippetStore {
 
     /// Called within the caller's transaction. Only advance the in-memory baseline
     /// after COMMIT, including for imports which can fail after writing the snippets.
-    func write(_ value: [Folder]) throws {
+    func write(_ value: [Folder], edit: Edit? = nil) throws {
+        if active, let edit, edit.matches(current, value) {
+            let item = edit.item
+            try vault.put(item, at: Self.key(item.id))
+            return
+        }
         if !active {
             guard confirmed else {
                 try FolderTree.validate(value)
@@ -117,8 +159,13 @@ struct SnippetStore {
                     structural = true
                     break
                 }
-                if old.snippets == new.snippets { continue }
-                for (a, b) in zip(old.snippets, new.snippets) where a != b {
+                let shared = old.snippets.withUnsafeBufferPointer { left in
+                    new.snippets.withUnsafeBufferPointer { left.baseAddress == $0.baseAddress }
+                }
+                if shared { continue }
+                for i in old.snippets.indices where old.snippets[i] != new.snippets[i] {
+                    let a = old.snippets[i]
+                    let b = new.snippets[i]
                     if a.id != b.id {
                         structural = true
                         break

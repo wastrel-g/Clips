@@ -16,7 +16,12 @@ final class DragOffer: Sendable {
         guard let body = state.withLock({ $0 }), body.items.indices.contains(index), body.filesAvailable else {
             return nil
         }
-        return state.withLock { $0?.items[index].first(where: { $0.type == type.rawValue })?.bytes }
+        return state.withLock { current in
+            guard let current else { return nil }
+            if type == .origin { return Data((current.source(at: index) ?? "").utf8) }
+            if type == .remote, current.remote { return Data() }
+            return current.items[index].first(where: { $0.type == type.rawValue })?.bytes
+        }
     }
 
     private final class Provider: NSObject, NSPasteboardItemDataProvider {
@@ -37,8 +42,11 @@ final class DragOffer: Sendable {
         guard let body = state.withLock({ $0 }), body.filesAvailable else { throw Issue.unavailableFile }
         return try body.items.enumerated().map { index, group in
             let item = NSPasteboardItem()
-            let types = group.map { BoardType($0.type) }
-            guard !types.isEmpty, item.setDataProvider(Provider(self, index), forTypes: types) else {
+            guard !group.isEmpty else { throw Issue.write }
+            var types = group.map { BoardType($0.type) }
+            if body.remote { types.append(.remote) }
+            types.append(.origin)
+            guard item.setDataProvider(Provider(self, index), forTypes: types) else {
                 throw Issue.write
             }
             return item
@@ -50,19 +58,27 @@ extension Library {
     func drag(_ captures: [UUID], prefs: Preferences) throws -> DragOffer {
         guard !captures.isEmpty, Set(captures).count == captures.count else { throw Issue.noSelection }
         var groups = [[Flavor]]()
+        var origins = [String]()
+        var remote = false
         var budget = max(32, prefs.itemSize) * mebibyte
         let positions = Dictionary(uniqueKeysWithValues: records.indices.map { (records[$0].captureID, $0) })
         for capture in captures {
             guard let i = positions[capture], records[i].canGroup(prefs) else { throw Issue.privacy }
             let body = try payload(at: i)
-            guard !body.concealed, !prefs.excludes(body.source),
+            guard !body.concealed, !body.isExcluded(by: prefs),
                 !(body.remote && (prefs.excludeRemote || body.kind == .files))
             else { throw Issue.privacy }
             guard body.filesAvailable else { throw Issue.unavailableFile }
             budget -= body.byteCount
             guard budget >= 0, groups.count + body.items.count <= 1000 else { throw Issue.tooLarge }
             groups.append(contentsOf: body.items)
+            origins += body.items.indices.map { body.source(at: $0) ?? "" }
+            remote = remote || body.remote
         }
-        return DragOffer(body: Payload(groups), captures: Set(captures))
+        var offer = Payload(groups, source: origins.first, remote: remote)
+        // A temporary offer already has the exact marker of each item.
+        // String equality would merge canonically equivalent byte sequences.
+        if origins.count > 1 { offer.itemSources = origins }
+        return DragOffer(body: offer, captures: Set(captures))
     }
 }

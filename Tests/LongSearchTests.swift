@@ -69,7 +69,13 @@ func checkExtendedSearch() throws {
         titleRow.prepareSearch()
         let expected = title.drop(while: \.isWhitespace).prefix { !$0.isNewline }
         try expect(titleRow.label == (expected.isEmpty ? titleRow.kind.name : String(expected)), "first nonblank line")
-        try expect(titleRow.shortTitle == (expected.isEmpty ? nil : String(expected.prefix(160))), "short title")
+        let full = expected.isEmpty ? titleRow.kind.name : String(expected)
+        try expect(titleRow.label.shortened(160) == String(full.prefix(160)), "short title")
+        for length in [1, 41, 42, 43, 159, 160, 161, 1000] {
+            let prefix = full.prefix(length)
+            let shown = prefix.endIndex == full.endIndex ? full : String(prefix.dropLast()) + "…"
+            try expect(titleRow.displayTitle(length).utf8.elementsEqual(shown.utf8), "whole title with menu limit")
+        }
     }
     try expect("е\u{301}🧑🏽‍💻".shortened(1) == "е\u{301}" && "abc".shortened(0).isEmpty, "whole graphemes")
     old.textContinues = nil

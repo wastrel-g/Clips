@@ -26,7 +26,7 @@ enum CopyAction: Sendable {
     }
 
     nonisolated func values(_ body: Payload, prefs: Preferences) throws -> [String] {
-        guard !body.concealed, !prefs.excludes(body.source), !(prefs.excludeRemote && body.remote) else {
+        guard !body.concealed, !body.isExcluded(by: prefs), !(prefs.excludeRemote && body.remote) else {
             throw Issue.privacy
         }
         switch self {
@@ -278,7 +278,7 @@ final class CopyPanel: NSObject, NSWindowDelegate {
             @Sendable func decode() throws -> (CGImage, Media.Input) {
                 try Task.checkCancellation()
                 let object = Payload(
-                    [body.items[index]], source: body.source, concealed: body.concealed, remote: body.remote)
+                    [body.items[index]], source: body.source(at: index), concealed: body.concealed, remote: body.remote)
                 var p = prefs
                 p.thumbnails = true
                 guard let stamp = Media.Input(object, prefs: p), let bytes = Media.image(object, prefs: p),
@@ -362,7 +362,7 @@ final class CopyPanel: NSObject, NSWindowDelegate {
                     var p = prefs
                     p.thumbnails = true
                     input = Media.Input(
-                        Payload([body.items[index]], source: body.source, remote: body.remote), prefs: p)
+                        Payload([body.items[index]], source: body.source(at: index), remote: body.remote), prefs: p)
                     guard input != nil else { throw Issue.unavailableFile }
                 }
                 let choices = try operation.values(body, prefs: prefs)

@@ -42,10 +42,15 @@ final class Session: NSObject, ObservableObject {
     @Published private(set) var folders: [Folder] {
         didSet {
             listVersion &+= 1
-            if !editingSnippet { reindexSnippets(previous: oldValue) }
+            if !editingSnippet {
+                pendingEdit = nil
+                reindexSnippets(previous: oldValue)
+            }
         }
     }
+    private var activeFolders = Set<UUID>()
     private var editingSnippet = false
+    private var pendingEdit: SnippetStore.Edit?
     private var includeShortSnippets = false
     private(set) var snippetIndex = [UUID: Data]()
     @Published var message: String?
@@ -121,7 +126,8 @@ final class Session: NSObject, ObservableObject {
     let extendedSearch = ExtendedSearch()
     private var timer: Timer?
     private var quickPolls = 0
-    private static let burstInterval = 0.050
+    private var lastCopy: TimeInterval?
+    private static let burstInterval = 0.010
     private static let fastInterval = 0.075
     private var housekeeping: Timer?
     private var slowAfter: TimeInterval?
@@ -251,7 +257,7 @@ final class Session: NSObject, ObservableObject {
         policyFailed = failed
         recoveringPreferences = invalid
         lastPause = p.paused
-        history = library.records.filter { !p.protect || !$0.hidden }
+        history = Self.visible(library.records, protecting: p.protect)
         savedFilters = library.savedFilters
         folders = try library.takeInitialFolders()
         store = WorkQueue(library)
@@ -274,8 +280,9 @@ final class Session: NSObject, ObservableObject {
     }
 
     private func reindexSnippets(previous: [Folder]) {
-        let before = FolderTree(previous).active
+        let before = activeFolders
         let after = FolderTree(folders).active
+        activeFolders = after
         func includeShort(_ list: [Folder]) -> Bool {
             list.lazy.filter { after.contains($0.id) }.flatMap(\.snippets)
                 .filter { $0.enabled && !$0.text.isEmpty }.prefix(201).count > 200
@@ -358,6 +365,7 @@ final class Session: NSObject, ObservableObject {
         pasteEpoch &+= 1
         saveTask?.cancel()
         savedVersion = folderVersion
+        pendingEdit = nil
         saving = false
         snippetError = false
         pendingPaste = false
@@ -517,6 +525,7 @@ final class Session: NSObject, ObservableObject {
     private func refreshPoller(idle: Bool = false) {
         stopObservingSelection()
         quickPolls = 0
+        lastCopy = nil
         economical = false
         slowAfter = nil
         guard housekeeping != nil, !blocked else {
@@ -538,14 +547,33 @@ final class Session: NSObject, ObservableObject {
             installPoller(every: 0.025, tolerance: 0.004)
         } else if economical {
             installPoller(every: 0.5, tolerance: 0.05)
+        } else if timer == nil {
+            // Starting or resuming recording has no recent cadence to follow.
+            // Use one short observation window, then revert to the idle cost.
+            quickPolls = 55
+            installPoller(every: Self.burstInterval)
         } else {
             installPoller(every: Self.fastInterval)
         }
     }
 
+    // Follow the spacing of accepted copies. An isolated change gets just
+    // five more quick checks. Pauses and policy transitions reset this state.
+    static func followUpInterval(after gap: TimeInterval?) -> TimeInterval {
+        switch gap {
+        case .some(..<0.032): return burstInterval
+        case .some(..<0.062): return 0.017
+        case .some(..<0.110): return 0.031
+        case .some(..<0.180): return 0.045
+        case .some(..<0.550): return 0.050
+        default: return burstInterval
+        }
+    }
+
     private func installPoller(every interval: TimeInterval, tolerance: TimeInterval = 0) {
         guard timer?.timeInterval != interval else { return }
-        let changingBurst = timer?.timeInterval == Self.burstInterval || interval == Self.burstInterval
+        let changingBurst =
+            (timer?.timeInterval ?? Self.fastInterval) < Self.fastInterval || interval < Self.fastInterval
         timer?.invalidate()
         let poller = Timer(timeInterval: interval, repeats: true) { [weak self] timer in
             MainActor.assumeIsolated {
@@ -580,14 +608,16 @@ final class Session: NSObject, ObservableObject {
         let clear = prefs.clearOnQuit && !forUpdate && !readOnly
         let copy = folders
         let save = folderVersion != savedVersion
+        let edit = pendingEdit
         try store.finish { library in
-            if save { try library.saveFolders(copy) }
+            if save { try library.saveFolders(copy, edit: edit) }
             if library.memoryOnly {
                 try library.clear()
             } else if clear {
                 try library.deleteCopies(library.unpinnedCaptures)
             }
         }
+        pendingEdit = nil
         if memoryOnly {
             store.discardCompletions()
             forgetDeletion()
@@ -679,10 +709,24 @@ final class Session: NSObject, ObservableObject {
         refreshUI?()
     }
 
+    // The store mutates its own array on the next commit. Build a separate
+    // snapshot in one allocation and enforce the current protection setting.
+    private static func visible(_ records: [Clip], protecting: Bool) -> [Clip] {
+        guard protecting else { return records }
+        var result = [Clip]()
+        result.reserveCapacity(records.count)
+        if records.contains(where: { $0.hidden }) {
+            for record in records where !record.hidden { result.append(record) }
+        } else {
+            result.append(contentsOf: records)
+        }
+        return result
+    }
+
     private func receive(_ records: [Clip]) {
         if let dragOffer, !dragOffer.captures.isSubset(of: records.map(\.captureID)) { dragOffer.cancel() }
         extendedSearch.retain(records)
-        history = prefs.protect ? records.filter { !$0.hidden } : records
+        history = Self.visible(records, protecting: prefs.protect)
         if let pasteQueue, pasteQueue.snapshots.isEmpty,
             !Set(pasteQueue.order.dropFirst(pasteQueue.position)).isSubset(of: history.map(\.captureID))
         {
@@ -965,10 +1009,11 @@ final class Session: NSObject, ObservableObject {
                     }
                     refreshUI?()
                 } else if timer != nil {
-                    // A second copy can follow closely. Reuse the one timer
-                    // and revert after three unchanged ticks, even in fast mode.
-                    quickPolls = 3
-                    installPoller(every: Self.burstInterval)
+                    let now = ProcessInfo.processInfo.systemUptime
+                    let interval = Self.followUpInterval(after: lastCopy.map { now - $0 })
+                    lastCopy = now
+                    quickPolls = interval < 0.020 ? 5 : (interval < 0.050 ? 4 : 3)
+                    installPoller(every: interval)
                 }
                 add(payload, boardVersion: sample.count, sourceApp: source)
             } else if sample.count != observed, sample.needsQuickRetry, captureEpoch == epoch, !blocked {
@@ -1063,7 +1108,7 @@ final class Session: NSObject, ObservableObject {
     ) {
         let captured = prefs
         let epoch = captureEpoch
-        guard !blocked, !captured.excludes(body.source) else {
+        guard !blocked, !body.isExcluded(by: captured) else {
             completion?(false)
             return
         }
@@ -1211,7 +1256,7 @@ final class Session: NSObject, ObservableObject {
                     guard ticket.valid, library.records.contains(where: { $0.captureID == version }) else { return }
                     let body = try library.payload(id)
                     guard body.items.indices.contains(index), !body.concealed else { return }
-                    image = Payload([body.items[index]], source: body.source, remote: body.remote)
+                    image = Payload([body.items[index]], source: body.source(at: index), remote: body.remote)
                 }
                 guard ticket.valid, let image, let input = Media.Input(image, prefs: settings),
                     let bytes = Media.image(image, prefs: settings), input.isCurrent, ticket.valid,
@@ -1553,16 +1598,26 @@ extension Session {
         else { return }
         let previous = folders[i].snippets[j]
         guard item.id == previous.id, previous != item else { return }
+        // Small folders are cheap to compare. For a large one, let the store
+        // verify the exact before/after snapshots instead of scanning every row.
+        let edit: SnippetStore.Edit?
         var copy = folders
-        copy[i].snippets[j] = item
+        if copy[i].snippets.count >= 2048 {
+            let change = SnippetStore.Edit(item, at: i, j, in: copy, following: pendingEdit)
+            copy = change.after
+            edit = change
+        } else {
+            copy[i].snippets[j] = item
+            edit = nil
+        }
         guard previous.enabled == item.enabled, previous.shortcut == item.shortcut,
             previous.text.isEmpty == item.text.isEmpty
         else { return updateFolders(copy, delay: true) }
+        pendingEdit = edit
         editingSnippet = true
         folders = copy
         editingSnippet = false
-        if previous.text != item.text, item.enabled, !item.text.isEmpty, FolderTree(folders).active.contains(copy[i].id)
-        {
+        if previous.text != item.text, item.enabled, !item.text.isEmpty, activeFolders.contains(copy[i].id) {
             let long = item.text.utf8.count > Snippet.longTextBytes
             if long || includeShortSnippets {
                 snippetIndex[item.id] =
@@ -1628,8 +1683,10 @@ extension Session {
         folderWrites += 1
         let version = folderVersion
         let state = folders
+        let edit = pendingEdit
+        pendingEdit = nil
         store.perform(
-            { try $0.saveFolders(state) },
+            { try $0.saveFolders(state, edit: edit) },
             completion: { [weak self] result in
                 guard let self else { return }
                 switch result {
@@ -1646,8 +1703,7 @@ extension Session {
     }
 
     func snippet(_ id: UUID) -> Snippet? {
-        let active = FolderTree(folders).active
-        for folder in folders where active.contains(folder.id) {
+        for folder in folders where activeFolders.contains(folder.id) {
             if let item = folder.snippets.first(where: { $0.id == id && $0.enabled }) { return item }
         }
         return nil
@@ -1715,20 +1771,24 @@ extension Session {
                     switch pick {
                     case .history(let id):
                         let body = try lib.payload(id)
-                        if body.concealed && captured.protect { throw Issue.privacy }
+                        if (body.concealed && captured.protect) || body.isExcluded(by: captured) {
+                            throw Issue.privacy
+                        }
                         if !planForApp.plain && !body.filesAvailable { throw Issue.unavailableFile }
                         return (try planForApp.plain ? body.plain() : body, nil, false)
                     case .address(let id):
-                        guard let record = lib.records.first(where: { $0.id == id }), !record.hidden,
+                        guard let record = lib.records.first(where: { $0.id == id }), record.canGroup(captured),
                             let link = record.address
                         else { throw Issue.noText }
                         return (Payload(text: link), nil, false)
                     case .paths(let id):
                         let body = try lib.payload(id)
-                        guard !body.concealed, !body.fileURLs.isEmpty else { throw Issue.privacy }
+                        guard !body.concealed, !body.isExcluded(by: captured), !body.fileURLs.isEmpty else {
+                            throw Issue.privacy
+                        }
                         return (Payload(text: body.fileURLs.map(\.path).joined(separator: "\n")), nil, false)
                     case .recognized(let id):
-                        guard let clip = lib.records.first(where: { $0.id == id }), !clip.hidden,
+                        guard let clip = lib.records.first(where: { $0.id == id }), clip.canGroup(captured),
                             let text = try lib.fullRecognition(clip), !text.isEmpty
                         else { throw Issue.noText }
                         return (Payload(text: text), nil, false)
@@ -1747,7 +1807,7 @@ extension Session {
                             let record = snapshot[i - 1]
                             let id = record.id
                             guard !record.hidden,
-                                record.size <= mebibyte * 2, !captured.excludes(record.source),
+                                record.size <= mebibyte * 2, !record.isExcluded(by: captured),
                                 let text = try lib.payload(id).text
                             else { throw Issue.privacy }
                             return text
@@ -1779,7 +1839,7 @@ extension Session {
                         var receipt: PasteTarget.Receipt?
                         if verb == .pasteRemove, !demo, let pid, pid != getpid(), target == pid, !blocked,
                             prefs.automatic, !planForApp.manual, let bundle = planForApp.bundle,
-                            !prefs.excludes(bundle), !prefs.excludes(value.source), !value.concealed, !value.remote,
+                            !prefs.excludes(bundle), !value.isExcluded(by: prefs), !value.concealed, !value.remote,
                             value.items.count == 1, value.items[0].count == 1, value.byteCount <= 4096,
                             value.items[0][0].type == BoardType.string.rawValue,
                             let row = history.first(where: { $0.captureID == selectedCopy }),
@@ -2016,7 +2076,7 @@ extension Session {
             batchNotice?(queue.atEnd ? feedback : feedback + tr("queue.next.hint", next))
         }
         if let body = queue.snapshots[capture] {
-            guard !blocked, !body.concealed, !prefs.excludes(body.source), !(prefs.excludeRemote && body.remote)
+            guard !blocked, !body.concealed, !body.isExcluded(by: prefs), !(prefs.excludeRemote && body.remote)
             else {
                 batchError(Issue.privacy)
                 return

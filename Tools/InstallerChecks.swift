@@ -15,21 +15,33 @@ extension InstallController {
                             folder, language: CommandLine.arguments[i + 2], action: CommandLine.arguments[i + 3])
                         NSApp.terminate(nil)
                     } catch {
-                        print("Installer checks failed", error)
+                        let cause = error as NSError
+                        print(
+                            "Installer checks failed", CommandLine.arguments[i + 2], CommandLine.arguments[i + 3],
+                            self.checkStage, cause.domain, cause.code)
                         try? FileManager.default.removeItem(at: self.root)
                         exit(1)
                     }
                 }
             }
-        } catch { exit(1) }
+        } catch {
+            let cause = error as NSError
+            print("Installer checks failed", checkStage, cause.domain, cause.code)
+            try? FileManager.default.removeItem(at: root)
+            exit(1)
+        }
     }
 
     private func snapshot(_ output: URL, name: String) throws {
+        checkStage = "snapshot-view"
         guard let view = window.contentView else { throw InstallIssue.copy }
         view.layoutSubtreeIfNeeded()
+        checkStage = "snapshot-bitmap"
         guard let image = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { throw InstallIssue.copy }
         view.cacheDisplay(in: view.bounds, to: image)
+        checkStage = "snapshot-png"
         guard let png = image.representation(using: .png, properties: [:]) else { throw InstallIssue.copy }
+        checkStage = "snapshot-write"
         try png.write(to: output.appendingPathComponent(name + ".png"))
     }
 
@@ -39,6 +51,7 @@ extension InstallController {
         let folder = personal ? home.appendingPathComponent("Applications", isDirectory: true) : destination
         let fs = FileManager.default
         try fs.createDirectory(at: output, withIntermediateDirectories: true)
+        checkStage = "geometry"
         let size = NSSize(width: InstallerDesign.width, height: InstallerDesign.height)
         let fields = window.contentView?.subviews.compactMap { $0 as? NSTextField } ?? []
         guard !window.styleMask.contains(.resizable), window.contentMinSize == size, window.contentMaxSize == size,
@@ -48,6 +61,7 @@ extension InstallController {
             label.frame.width >= label.intrinsicContentSize.width,
             (label.frame.midX < surface.bounds.midX) == (language == "fa")
         else { throw InstallIssue.damaged }
+        checkStage = "language"
         guard Language.resolved.rawValue == language,
             window.title == InstallerDesign.heading,
             fields.contains(where: {
@@ -59,21 +73,26 @@ extension InstallController {
                 == tr("clips.installer")
         else { throw InstallIssue.damaged }
         try snapshot(output, name: "installer" + suffix)
+        checkStage = "payload"
         let contents = try InstallPayload.packaged()
+        checkStage = "reject-corrupt"
         let invalid = InstallPayload(archive: contents.archive, digest: "wrong")
         do {
             _ = try invalid.install(in: destination)
             throw InstallIssue.copy
         } catch InstallIssue.damaged {}
+        checkStage = "cleanup-corrupt"
         guard try fs.contentsOfDirectory(atPath: (personal ? root : destination).path).isEmpty else {
             throw InstallIssue.copy
         }
+        checkStage = "return-button"
         let button = surface.subviews.compactMap { $0 as? NSButton }.first { $0.keyEquivalent == "\r" }
         guard let button, button.isEnabled,
             let source = surface.subviews.compactMap({ $0 as? NSImageView }).first,
             (source.frame.midX > button.frame.midX) == (language == "fa")
         else { throw InstallIssue.copy }
         let end = Date().addingTimeInterval(15)
+        checkStage = "trigger"
         switch action {
         case "return":
             guard
@@ -104,9 +123,15 @@ extension InstallController {
             while !busy && installed == nil && Date() < end { try await Task.sleep(nanoseconds: 20_000_000) }
         default: throw InstallIssue.copy
         }
+        checkStage = "busy"
         guard (busy && !windowShouldClose(window)) || (personal && installed != nil) else { throw InstallIssue.copy }
+        checkStage = "wait-for-completion"
         while busy && Date() < end { try await Task.sleep(nanoseconds: 20_000_000) }
-        guard let target = installed, target == folder.appendingPathComponent("Clips.app", isDirectory: true),
+        checkStage = "destination"
+        guard let target = installed, target == folder.appendingPathComponent("Clips.app", isDirectory: true)
+        else { throw InstallIssue.copy }
+        checkStage = "success-ui"
+        guard
             fields.contains(where: {
                 $0.stringValue == InstallerDesign.success
                     && (language != "fa" || $0.baseWritingDirection == .rightToLeft)
@@ -126,14 +151,17 @@ extension InstallController {
             !launch.isHidden, launch.keyEquivalent == "\r", surface.bounds.contains(launch.frame),
             !launch.frame.intersects(reveal.frame), (launch.frame.midX < reveal.frame.midX) == (language == "fa")
         else { throw InstallIssue.copy }
+        checkStage = "validation"
         try InstallPayload.validate(target)
         try snapshot(output, name: "installer-done" + suffix)
+        checkStage = "duplicate"
         let file = target.appendingPathComponent("Contents/MacOS/Clips")
         let original = try Data(contentsOf: file)
         do {
             _ = try contents.install(in: folder)
             throw InstallIssue.copy
         } catch InstallIssue.occupied {}
+        checkStage = "cleanup-duplicate"
         guard try fs.contentsOfDirectory(atPath: folder.path) == ["Clips.app"],
             original == (try Data(contentsOf: file))
         else { throw InstallIssue.copy }

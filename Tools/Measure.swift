@@ -160,6 +160,8 @@ struct Measure {
                     s.startTimers()
                     run(12)
                     s.reducePollingIfIdle(at: .greatestFiniteMagnitude)
+                    // Measure established cadence, after the bounded startup burst.
+                    if !saving { try wait { s.pollInterval == 0.075 } }
                     precondition(s.pollInterval == (saving ? 0.5 : 0.075))
                     let start = now
                     var sent = 0
@@ -215,7 +217,7 @@ struct Measure {
         s.board.clearContents()
         precondition(s.board.setString("first after 90s", forType: .string))
         try wait { s.history.first?.title == "first after 90s" }
-        precondition(s.pollInterval == 0.05)
+        precondition(s.pollInterval == 0.010)
         try wait { s.pollInterval == 0.075 }
     }
 

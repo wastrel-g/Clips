@@ -39,7 +39,9 @@ $(BUILD)/Clips: $(BUILD)/Clips-arm64 $(BUILD)/Clips-x86_64
 $(BUILD)/Clips.icns: Tools/Icon.swift Makefile | $(BUILD)
 	$(SWIFT) $(FLAGS) Tools/Icon.swift -o $(BUILD)/icon
 	$(BUILD)/icon $(BUILD)/Clips.iconset
-	iconutil -c icns $(BUILD)/Clips.iconset -o $@
+	iconutil -c icns $(BUILD)/Clips.iconset -o $(BUILD)/Icon-stage.icns
+	$(BUILD)/icon $(BUILD)/Icon-stage.icns --pack
+	mv $(BUILD)/Icon-stage.icns $@
 
 # Changing identity also invalidates a previously signed bundle.
 $(BUILD)/sign-identity: force | $(BUILD)
@@ -117,6 +119,11 @@ $(BUILD)/update-113: Tools/UpdateChecks.swift Makefile | $(BUILD)
 	git archive v1.1.3 Sources | tar -xf - -C $(BUILD)/from-113
 	$(SWIFT) $(FLAGS) -D UPDATE_CHECK -D PREVIOUS_113 $(BUILD)/from-113/Sources/*.swift Tools/UpdateChecks.swift -o $@
 
+$(BUILD)/update-114: Tools/UpdateChecks.swift Makefile | $(BUILD)
+	mkdir -p $(BUILD)/from-114
+	git archive v1.1.4 Sources | tar -xf - -C $(BUILD)/from-114
+	$(SWIFT) $(FLAGS) -D UPDATE_CHECK -D PREVIOUS_114 $(BUILD)/from-114/Sources/*.swift Tools/UpdateChecks.swift -o $@
+
 $(BUILD)/update-old: $(SOURCES) Tools/UpdateChecks.swift Makefile | $(BUILD)
 	$(SWIFT) $(FLAGS) -D UPDATE_CHECK $(SOURCES) Tools/UpdateChecks.swift -o $@
 
@@ -126,7 +133,7 @@ $(BUILD)/update-new: $(SOURCES) Tools/UpdateChecks.swift Makefile | $(BUILD)
 $(BUILD)/update-fixture: Sources/Release.swift Sources/UpdateInstallation.swift Tools/UpdateFixture.swift Makefile | $(BUILD)
 	$(SWIFT) $(FLAGS) Sources/Release.swift Sources/UpdateInstallation.swift Tools/UpdateFixture.swift -o $@
 
-update-check: $(BUILD)/update-legacy $(BUILD)/update-110 $(BUILD)/update-111 $(BUILD)/update-112 $(BUILD)/update-113 $(BUILD)/update-old $(BUILD)/update-new $(BUILD)/update-fixture $(BUILD)/Clips.icns
+update-check: $(BUILD)/update-legacy $(BUILD)/update-110 $(BUILD)/update-111 $(BUILD)/update-112 $(BUILD)/update-113 $(BUILD)/update-114 $(BUILD)/update-old $(BUILD)/update-new $(BUILD)/update-fixture $(BUILD)/Clips.icns
 	Tools/UpdateCheck.sh
 
 $(BUILD)/sign-update: Sources/Release.swift Tools/SignUpdate.swift | $(BUILD)
@@ -248,4 +255,4 @@ $(BUILD)/rollback-104: Tools/RollbackCheck.swift Makefile | $(BUILD)
 
 rollback-check: $(BUILD)/rollback-current $(BUILD)/rollback-104
 	@set -eu; umask 077; stage=$$(mktemp -d "$${TMPDIR:-/tmp}/Clips-rollback.XXXXXXXX"); \
-	trap 'rm -rf "$$stage"' EXIT; $(BUILD)/rollback-current "$$stage"; $(BUILD)/rollback-104 "$$stage"
+	trap 'rm -rf "$$stage"' EXIT; $(BUILD)/rollback-current "$$stage" $(BUILD)/rollback-104

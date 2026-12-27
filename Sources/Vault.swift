@@ -97,7 +97,9 @@ final class Vault {
             if !filters.isEmpty { try backup.put(filters, at: "filters") }
             for item in records {
                 let key = "body/" + item.id.uuidString
-                guard let payload = try get(key, as: Payload.self), payload.fingerprint == item.digest else {
+                guard let payload = try get(key, as: Payload.self), payload.validSources,
+                    payload.fingerprint == item.digest
+                else {
                     throw Issue.read
                 }
                 try backup.put(payload, at: key)
@@ -251,8 +253,16 @@ final class Vault {
     }
 
     func seal<T: Encodable>(_ value: T, id: String) throws -> Data {
-        if let payload = value as? Payload, payload.byteCount >= mebibyte {
-            return try sealLargePayload(payload, id: id)
+        if let payload = value as? Payload {
+            let count = payload.byteCount
+            if count >= mebibyte { return try sealLargePayload(payload, id: id) }
+            // The object graph pays for itself on substantial data. Keep
+            // Codable for small entries and groups with many tiny flavors.
+            if count >= 4096, payload.items.reduce(0, { $0 + $1.count }) <= count / 4096 {
+                let bytes = try PropertyListSerialization.data(
+                    fromPropertyList: Self.binaryBody(payload), format: .binary, options: 0)
+                return try encrypt(bytes, id: id)
+            }
         }
         return try encrypt(encoder.encode(value), id: id)
     }
@@ -263,17 +273,14 @@ final class Vault {
     private func sealLargePayload(_ payload: Payload, id: String) throws -> Data {
         let length = payload.byteCount
         guard length < Self.maximumRecordBytes else { throw Issue.tooLarge }
-        let capacity = min(Self.maximumRecordBytes, length + mebibyte)
+        // A group can have a distinct origin per item. These strings are
+        // metadata, outside byteCount. Binary plists can store them as UTF-16.
+        let origins = payload.itemSources?.reduce(0) { $0 + 2 * $1.utf16.count } ?? 0
+        let capacity = min(Self.maximumRecordBytes, length + mebibyte + origins)
         guard let raw = mmap(nil, capacity, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0), raw != MAP_FAILED
         else { throw Issue.tooBusy }
         defer { munmap(raw, capacity) }
-        let entries = payload.items.map { group in
-            group.map { ["type": $0.type as NSString, "bytes": $0.bytes as NSData] as NSDictionary }
-        }
-        var properties: [String: Any] = [
-            "items": entries, "concealed": payload.concealed, "remote": payload.remote,
-        ]
-        if let source = payload.source { properties["source"] = source }
+        let properties = Self.binaryBody(payload)
         guard let stream = CFWriteStreamCreateWithBuffer(nil, raw.assumingMemoryBound(to: UInt8.self), capacity),
             CFWriteStreamOpen(stream)
         else { throw Issue.write }
@@ -281,6 +288,20 @@ final class Vault {
         CFWriteStreamClose(stream)
         guard size > 0, size <= capacity else { throw Issue.tooLarge }
         return try encrypt(Data(bytesNoCopy: raw, count: size, deallocator: .none), id: id)
+    }
+
+    // Both binary plist writers must preserve the Payload and Flavor schema,
+    // including the exact per-item source strings. Only the buffer differs.
+    private static func binaryBody(_ payload: Payload) -> [String: Any] {
+        let entries = payload.items.map { group in
+            group.map { ["type": $0.type as NSString, "bytes": $0.bytes as NSData] as NSDictionary }
+        }
+        var properties: [String: Any] = [
+            "items": entries, "concealed": payload.concealed, "remote": payload.remote,
+        ]
+        if let source = payload.source { properties["source"] = source }
+        if let origins = payload.itemSources { properties["itemSources"] = origins }
+        return properties
     }
 
     private func encrypt(_ plaintext: Data, id: String) throws -> Data {
@@ -606,7 +627,7 @@ final class Library {
 
     private func verifyContents(_ clip: Clip) throws {
         guard let payload = try vault.get("body/" + clip.id.uuidString, as: Payload.self),
-            payload.fingerprint == clip.digest
+            payload.validSources, payload.fingerprint == clip.digest
         else { throw Issue.read }
         if clip.ocrBytes != nil {
             guard let text = try vault.get("ocr/" + clip.id.uuidString, as: [String].self), text.count == 1
@@ -627,8 +648,68 @@ final class Library {
         records = readable
         didEnterRecovery?(records, unreadable)
     }
+    // Keep the relative order of equal ranks. Sorting the much smaller list
+    // of positions avoids repeatedly moving titles, indexes and thumbnails.
+    private static func arrange(_ rows: inout [Clip], by sort: Position) {
+        guard rows.count > 1 else { return }
+        let created = sort == .created
+        if rows.count < 24 {
+            rows.sort { created ? $0.created > $1.created : $0.lastUse > $1.lastUse }
+            return
+        }
+        var order = rows.indices.map { (offset: $0, rank: created ? rows[$0].created : rows[$0].lastUse) }
+        guard order.indices.dropFirst().contains(where: { order[$0 - 1].rank < order[$0].rank }) else { return }
+        order.sort { $0.rank > $1.rank }
+        rows = order.map { rows[$0.offset] }
+    }
+
+    private func persist(
+        _ clip: Clip, body: Data?, ocr: Data?, removeOCR: Bool
+    ) throws {
+        let key = clip.id.uuidString
+        if let body { try vault.write(body, at: "body/" + key) }
+        if let ocr {
+            try vault.write(ocr, at: "ocr/" + key)
+        } else if removeOCR {
+            try vault.remove("ocr/" + key)
+        }
+        try vault.put(clip, at: "clip/" + key)
+    }
+
+    // Only take this path with a valid retention certificate. No row can
+    // be evicted if the full set still fits and the protection policy is
+    // unchanged. A touch either preserves order or creates the newest rank.
+    private func replaceIfRetained(
+        _ clip: Clip, prefs: Preferences, body: Data?, ocr: Data?
+    ) throws -> Bool {
+        guard let last = retained, last.sort == prefs.sort, last.protect == prefs.protect,
+            records.count <= prefs.maxItems, !clip.hidden, let first = records.first,
+            let i = records.firstIndex(where: { $0.id == clip.id })
+        else { return false }
+        let prior = records[i]
+        guard !prior.hidden, prior.digest == clip.digest, prior.created == clip.created else { return false }
+        let move = prefs.sort == .used && clip.lastUse != prior.lastUse
+        guard !move || clip.lastUse > first.lastUse else { return false }
+        let bytes = last.bytes - prior.footprint + clip.footprint
+        guard bytes <= prefs.maxSize * mebibyte else { return false }
+        try vault.transaction {
+            try persist(clip, body: body, ocr: ocr, removeOCR: prior.ocrBytes != nil && clip.ocrBytes == nil)
+        }
+        // A failed COMMIT must leave both the old copy and the indexes intact.
+        let counts = digestCounts
+        if move && i != 0 {
+            records.remove(at: i)
+            records.insert(clip, at: 0)
+        } else {
+            records[i] = clip
+        }
+        digestCounts = counts
+        retained = (prefs.sort, prefs.protect, bytes)
+        return true
+    }
+
     func sortOnly(_ sort: Position) {
-        records.sort { sort == .created ? $0.created > $1.created : $0.lastUse > $1.lastUse }
+        Self.arrange(&records, by: sort)
     }
     func exportReadable(to url: URL) throws {
         guard !memoryOnly else { throw Issue.privacy }
@@ -659,9 +740,9 @@ final class Library {
             throw Issue.read
         }
     }
-    func saveFolders(_ folders: [Folder]) throws {
+    func saveFolders(_ folders: [Folder], edit: SnippetStore.Edit? = nil) throws {
         guard !recovering, !unreadableFolders else { throw Issue.recovery }
-        try home.transaction { try snippets.write(folders) }
+        try home.transaction { try snippets.write(folders, edit: edit) }
         snippets.committed(folders)
     }
     func payload(_ id: UUID) throws -> Payload {
@@ -674,7 +755,7 @@ final class Library {
         let row = records[index]
         do {
             guard let value = try vault.get("body/" + row.id.uuidString, as: Payload.self),
-                value.fingerprint == row.digest
+                value.validSources, value.fingerprint == row.digest
             else { throw Issue.read }
             return value
         } catch Issue.read {
@@ -706,7 +787,8 @@ final class Library {
     ) throws -> UUID? {
         let byteCount = body.byteCount
         guard !body.items.isEmpty, !body.items.contains(where: \.isEmpty), byteCount > 0 else { return nil }
-        guard !body.concealed || !prefs.protect, !body.remote || !prefs.excludeRemote, !prefs.excludes(body.source)
+        guard body.validSources else { throw Issue.format }
+        guard !body.concealed || !prefs.protect, !body.remote || !prefs.excludeRemote, !body.isExcluded(by: prefs)
         else { return nil }
         guard byteCount <= prefs.itemSize * mebibyte else {
             throw Issue.size(byteCount, prefs.itemSize * mebibyte)
@@ -742,7 +824,7 @@ final class Library {
         // The digest omits the source and sorts flavors. Only reuse a verified, identical body.
         // Keep the extra decode bounded, even when the per-item limit is much higher.
         if let prior = previous, prior.source == body.source, (mebibyte...32 * mebibyte).contains(byteCount),
-            try payload(prior.id) == body
+            try payload(prior.id).matchesStoredBody(body)
         {
             try commit(clip, prefs: prefs)
         } else {
@@ -762,7 +844,7 @@ final class Library {
     }
     func setPinned(_ pinned: Bool, captureID: UUID, prefs: Preferences) throws {
         guard var clip = records.first(where: { $0.captureID == captureID }) else { throw Issue.changed }
-        guard !clip.hidden, !pinned || !prefs.excludes(clip.source) else { throw Issue.privacy }
+        guard !clip.hidden, !pinned || !clip.isExcluded(by: prefs) else { throw Issue.privacy }
         guard pinned != clip.isPinned else { return }
         clip.pinnedAt = pinned ? Date() : nil
         try commit(clip, prefs: prefs)
@@ -869,7 +951,7 @@ final class Library {
                 }
             }
         }
-        guard !clip.hidden, !prefs.excludes(clip.source), !records.contains(where: { $0.id == clip.id }),
+        guard !clip.hidden, !clip.isExcluded(by: prefs), !records.contains(where: { $0.id == clip.id }),
             records.count < prefs.maxItems,
             records.reduce(clip.footprint, { $0 + $1.footprint }) <= prefs.maxSize * mebibyte
         else { throw Issue.changed }
@@ -926,6 +1008,7 @@ final class Library {
                 return
             }
         }
+        if !inserting, let updated, try replaceIfRetained(updated, prefs: prefs, body: body, ocr: ocr) { return }
         var next = records
         var removeOCR = false
         if let updated {
@@ -936,7 +1019,7 @@ final class Library {
                 next.append(updated)
             }
         }
-        next.sort { prefs.sort == .created ? $0.created > $1.created : $0.lastUse > $1.lastUse }
+        Self.arrange(&next, by: prefs.sort)
         // Reserve count and bytes before trimming, without reordering the macro history.
         var slots = prefs.maxItems
         var available = prefs.maxSize * mebibyte
@@ -971,13 +1054,7 @@ final class Library {
         if updated != nil || !removed.isEmpty {
             try vault.transaction {
                 if let clip = updated {
-                    if let body { try vault.write(body, at: "body/" + clip.id.uuidString) }
-                    if let ocr {
-                        try vault.write(ocr, at: "ocr/" + clip.id.uuidString)
-                    } else if removeOCR {
-                        try vault.remove("ocr/" + clip.id.uuidString)
-                    }
-                    try vault.put(clip, at: "clip/" + clip.id.uuidString)
+                    try persist(clip, body: body, ocr: ocr, removeOCR: removeOCR)
                 }
                 for id in removed { try vault.removeCopy(id) }
             }
@@ -995,6 +1072,7 @@ extension Clip {
         if let indexedText { units += indexedText.utf16.count }
         if let address { units += address.utf16.count }
         if let source { units += source.utf16.count }
+        if let additionalSources { for source in additionalSources { units += source.utf16.count } }
         return size + (thumbnail?.count ?? 0) + (ocrBytes ?? 0) + units * 2 + markBytes + 1024
     }
 }
@@ -1151,7 +1229,7 @@ extension Library {
             // Only board bytes are examined. A file representation never causes
             // the referenced path to be read, resolved or embedded.
             let original = try payload(at: index)
-            guard !original.concealed, !original.remote, !prefs.excludes(original.source) else { continue }
+            guard !original.concealed, !original.remote, !original.isExcluded(by: prefs) else { continue }
             let body = original.portable
             if include { bytes += body.byteCount }
             guard bytes <= 128 * mebibyte else { throw Issue.tooLarge }
@@ -1339,7 +1417,7 @@ extension Library {
     }
     private func prefsExclude(_ item: ArchiveItem, _ prefs: Preferences) -> Bool {
         guard let body = item.body else { return false }
-        return prefs.excludes(body.source)
+        return body.isExcluded(by: prefs)
             || body.items.joined().contains { flavor in
                 guard let kind = BoardType(flavor.type).kind else { return true }
                 return !prefs.enabled.contains(kind)

@@ -52,10 +52,10 @@ enum SmartAction: Sendable {
         _ original: Payload, index: Int, prefs: Preferences, recipe: ImageRecipe? = nil,
         keyboard: TextLayout.Keyboard = .mac
     ) throws -> Output {
-        guard original.items.indices.contains(index), !original.concealed, !prefs.excludes(original.source),
+        guard original.items.indices.contains(index), !original.concealed, !original.isExcluded(by: prefs),
             !original.remote || !prefs.excludeRemote
         else { throw Issue.privacy }
-        let one = Payload([original.items[index]], source: original.source, remote: original.remote)
+        let one = Payload([original.items[index]], source: original.source(at: index), remote: original.remote)
         try Task.checkCancellation()
         switch self {
         case .image:
@@ -142,13 +142,13 @@ struct ActionObject: Sendable {
     /// Only small action descriptors leave the worker. The original is re-read
     /// and checked by capture ID when a command is actually invoked.
     static func describe(_ body: Payload, prefs: Preferences) throws -> [ActionObject] {
-        guard !body.concealed, !prefs.excludes(body.source), !(body.remote && prefs.excludeRemote) else {
+        guard !body.concealed, !body.isExcluded(by: prefs), !(body.remote && prefs.excludeRemote) else {
             throw Issue.privacy
         }
         var result = [ActionObject]()
         for (i, group) in body.items.enumerated() {
             try Task.checkCancellation()
-            let one = Payload([group], source: body.source, remote: body.remote)
+            let one = Payload([group], source: body.source(at: i), remote: body.remote)
             var object = ActionObject(index: i, kind: one.kind)
             var direct = [SmartAction]()
             let file = try? one.file(at: 0)

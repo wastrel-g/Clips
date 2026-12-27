@@ -13,26 +13,44 @@ enum UpdateFixture {
         guard process.terminationStatus == 0 else { throw UpdateError.install }
     }
 
+    // Launch Services does not pass our stdin across a supervised restart.
+    // Keep a FIFO open for both copies. Only its name exists on disk. A bounded
+    // supply covers the initial open, restart, verification and rollback.
+    private static func launch(_ root: URL) throws {
+        let path = root.appendingPathComponent("storage.pipe").path
+        guard mkfifo(path, 0o600) == 0 else { throw UpdateError.location }
+        defer { unlink(path) }
+        let fd = open(path, O_RDWR | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { throw UpdateError.location }
+        let pipe = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? pipe.close() }
+        let key = SymmetricKey(size: .bits256)
+        let bytes = key.withUnsafeBytes { Data($0) }
+        for _ in 0..<8 { try pipe.write(contentsOf: bytes) }
+        try run("/usr/bin/open", ["-n", "-g", root.appendingPathComponent("Applications/Clips.app").path])
+        let result = root.appendingPathComponent("result").path
+        for _ in 0..<(root.lastPathComponent == "interactive" ? 3200 : 450) {
+            if FileManager.default.fileExists(atPath: result) { return }
+            Thread.sleep(forTimeInterval: 0.1)
+        }
+    }
+
     @MainActor static func main() throws {
         let args = CommandLine.arguments
         let fs = FileManager.default
         let root = URL(fileURLWithPath: args[1], isDirectory: true)
+        if args.count == 3 && args[2] == "--run" {
+            try launch(root)
+            return
+        }
         let from110 = root.lastPathComponent.hasSuffix("110")
         let from111 = root.lastPathComponent.hasSuffix("111")
         let from112 = root.lastPathComponent.hasSuffix("112")
         let from113 = root.lastPathComponent.hasSuffix("113")
-        let patch = from113 ? 3 : (from112 ? 2 : (from111 ? 1 : 0))
+        let from114 = root.lastPathComponent.hasSuffix("114")
+        let patch = from114 ? 4 : (from113 ? 3 : (from112 ? 2 : (from111 ? 1 : 0)))
         let key = Curve25519.Signing.PrivateKey()
-        // The retiring and replacement test processes share a disposable
-        // storage key for this fixture only. Never consult the user's Keychain.
         try fs.createDirectory(at: root, withIntermediateDirectories: true)
-        let material = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
-        guard
-            fs.createFile(
-                atPath: root.appendingPathComponent("test.key").path, contents: material,
-                attributes: [.posixPermissions: 0o600]
-            )
-        else { throw UpdateError.location }
         let id = "dev.wstrl.Clips.updatecheck." + UUID().uuidString
         let template = try Data(contentsOf: URL(fileURLWithPath: "Resources/Info.plist"))
         for (index, directory) in ["Applications", "release"].enumerated() {
@@ -54,7 +72,7 @@ enum UpdateFixture {
                 to: contents.appendingPathComponent("Resources/Clips.icns"))
             guard var values = try PropertyListSerialization.propertyList(from: template, format: nil) as? [String: Any]
             else { throw UpdateError.invalid }
-            let modern = from110 || from111 || from112 || from113
+            let modern = from110 || from111 || from112 || from113 || from114
             let version = modern ? "1.1.\(index + patch)" : "1.0.\(index + 2)"
             let build = index + (modern ? 6 + patch : 3)
             values["CFBundleIdentifier"] = id

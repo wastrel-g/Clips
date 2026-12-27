@@ -273,9 +273,10 @@ extension Payload {
 
     /// Build every item before touching the destination. Never flatten representations across items.
     func objects() throws -> [NSPasteboardItem] {
-        guard !items.isEmpty else { throw Issue.write }
-        let origin = Data((source ?? "").utf8)
-        return try items.map { group in
+        guard !items.isEmpty, validSources else { throw Issue.write }
+        let sharedSource = Data((source ?? "").utf8)
+        return try items.enumerated().map { index, group in
+            let origin = itemSources.map { Data($0[index].utf8) } ?? sharedSource
             guard !group.isEmpty else { throw Issue.write }
             let item = NSPasteboardItem()
             for f in group {
@@ -339,6 +340,25 @@ struct BoardMonitor {
         }
     }
 
+    // The Swift overlay copies the mutable NSData returned by AppKit before
+    // we can check its length. Invoke the same public selector, then take
+    // exactly one immutable snapshot. Large snapshots own anonymous pages,
+    // released on the last Data reference even when malloc retains large blocks.
+    private static func bytes(_ item: NSPasteboardItem, _ type: BoardType, used: Int, limit: Int) throws -> Data? {
+        guard
+            let input = item.perform(
+                #selector(NSPasteboardItem.data(forType:)), with: type.rawValue as NSString
+            )?.takeUnretainedValue() as? NSData
+        else { return nil }
+        let length = input.length
+        guard length <= limit - used else { throw Issue.size(used + length, limit) }
+        guard length >= 4 * mebibyte else { return Data(referencing: input) }
+        guard let raw = mmap(nil, length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0), raw != MAP_FAILED
+        else { return Data(referencing: input) }
+        input.getBytes(raw, length: length)
+        return Data(bytesNoCopy: raw, count: length, deallocator: .unmap)
+    }
+
     static func read(
         _ board: NSPasteboard, expected: Int, active: String?, previous: String?, prefs: Preferences
     ) throws -> Payload? {
@@ -364,13 +384,19 @@ struct BoardMonitor {
         // Reject private types before asking any provider for bytes. Check
         // origins on every item as well as root-only declarations.
         var origin: String?
+        var declaredSources = [Int: String]()
+        var rootSource: String?
         if allTypes.contains(.origin) {
             for i in entries.indices where itemTypes[i].contains(.origin) {
                 guard let name = entries[i].string(forType: .origin), !prefs.excludes(name) else { return nil }
+                guard name.utf8.count <= Payload.sourceByteLimit else { throw Issue.tooLarge }
+                declaredSources[i] = name
                 if origin == nil { origin = name }
             }
             if root.contains(.origin) {
                 guard let name = board.string(forType: .origin), !prefs.excludes(name) else { return nil }
+                guard name.utf8.count <= Payload.sourceByteLimit else { throw Issue.tooLarge }
+                rootSource = name
                 if origin == nil { origin = name }
             }
         }
@@ -382,7 +408,7 @@ struct BoardMonitor {
             guard let kind = type.kind, prefs.enabled.contains(kind) else { return false }
             return !(remote && kind == .files) && type != .legacyFiles
         }
-        func collect(_ types: [BoardType], read: (BoardType) -> Data?) throws -> [Flavor] {
+        func collect(_ types: [BoardType], declared: Bool, read: (BoardType) throws -> Data?) throws -> [Flavor] {
             var result: [Flavor] = []
             for t in types where accept(t) {
                 let key = t.canonical
@@ -391,14 +417,19 @@ struct BoardMonitor {
                 if key == .tiff && result.contains(where: { $0.type == BoardType.png.rawValue }) { continue }
                 if key == .tiff && types.contains(.png)
                     && !result.contains(where: { $0.type == BoardType.png.rawValue }),
-                    let png = read(.png), !png.isEmpty
+                    let png = try read(.png), !png.isEmpty
                 {
                     consumed += png.count
                     guard consumed <= limit else { throw Issue.size(consumed, limit) }
                     result.append(Flavor(BoardType.png.rawValue, png))
                     continue
                 }
-                guard let data = read(t), !data.isEmpty else { continue }
+                guard let data = try read(t), !data.isEmpty else {
+                    // A provider can publish a type before its data. Retry the
+                    // entire copy. Root-only conversions from AppKit are optional.
+                    if declared { throw Issue.changed }
+                    continue
+                }
                 consumed += data.count
                 guard consumed <= limit else { throw Issue.size(consumed, limit) }
                 result.append(Flavor(key.rawValue, data))
@@ -409,13 +440,23 @@ struct BoardMonitor {
         groups.reserveCapacity(entries.count)
         for i in entries.indices {
             let item = entries[i]
-            let group = try collect(itemTypes[i]) { type in
+            // No aliases, optional conversions or competing representations.
+            // Ownership, privacy, size and both declaration checks are shared.
+            if itemTypes[i].count == 1, itemTypes[i].first == .string, prefs.enabled.contains(.text) {
+                guard let text = try Self.bytes(item, .string, used: consumed, limit: limit), !text.isEmpty else {
+                    throw Issue.changed
+                }
+                consumed += text.count
+                groups.append([Flavor(BoardType.string.rawValue, text)])
+                continue
+            }
+            let group = try collect(itemTypes[i], declared: true) { type in
                 // The modern UTF-8 type already carries the canonical bytes.
                 // Only convert legacy text declarations and URL property lists.
                 if type != .string && (type.canonical == .string || type.canonical == .URL) {
                     if let s = item.string(forType: type) { return Data(s.utf8) }
                 }
-                return item.data(forType: type)
+                return try Self.bytes(item, type, used: consumed, limit: limit)
             }
             if !group.isEmpty { groups.append(group) }
         }
@@ -430,7 +471,7 @@ struct BoardMonitor {
                     && !($0.canonical == .tiff
                         && (contains(.png) || contains(.jpeg)))
             }
-            let fallback = try collect(extra) { type in
+            let fallback = try collect(extra, declared: entries.isEmpty) { type in
                 if type != .string, type.canonical == .string || type.canonical == .URL,
                     let text = board.string(forType: type)
                 {
@@ -454,6 +495,15 @@ struct BoardMonitor {
                 return [Flavor(BoardType.fileURL.rawValue, data)]
             }
         }
+        // A provider can replace the origin value without changing its type.
+        for (i, name) in declaredSources {
+            guard entries[i].string(forType: .origin)?.utf8.elementsEqual(name.utf8) == true else {
+                throw Issue.changed
+            }
+        }
+        if let rootSource, board.string(forType: .origin)?.utf8.elementsEqual(rootSource.utf8) != true {
+            throw Issue.changed
+        }
         try checkDeclarations()
         guard !groups.isEmpty else {
             if allTypes.contains(where: accept) { throw Issue.changed }
@@ -464,7 +514,18 @@ struct BoardMonitor {
         }
         if origin == nil { origin = active }
         let secret = allTypes.contains(.secret) || allTypes.contains(BoardType("com.agilebits.onepassword"))
-        return Payload(groups, source: origin.map { String($0.prefix(255)) }, concealed: secret, remote: remote)
+        guard (origin?.utf8.count ?? 0) <= Payload.sourceByteLimit else { throw Issue.tooLarge }
+        var value = Payload(groups, source: origin, concealed: secret, remote: remote)
+        if groups.count > 1, groups.count == entries.count, !declaredSources.isEmpty {
+            let origins = groups.indices.map { index in
+                declaredSources[index] ?? rootSource ?? active ?? ""
+            }
+            if origins.contains(where: { !($0.utf8.elementsEqual((value.source ?? "").utf8)) }) {
+                value.itemSources = origins
+                guard value.validSources else { throw Issue.tooLarge }
+            }
+        }
+        return value
     }
 
     mutating func write(_ value: Payload, to board: NSPasteboard, expected: Int? = nil, localOnly: Bool = false) throws
@@ -472,6 +533,7 @@ struct BoardMonitor {
         // The root setters only address the first item. Restrict them to
         // native byte representations, with no privacy or remote promises.
         // All other copies are fully prepared before taking ownership.
+        guard value.validSources else { throw Issue.write }
         let direct: Bool
         if value.items.count == 1, !value.concealed, !value.remote, let first = value.items[0].first {
             let group = value.items[0]
@@ -495,6 +557,7 @@ struct BoardMonitor {
             (localOnly || value.concealed) ? board.prepareForNewContents(with: .currentHostOnly) : board.clearContents()
         count = own
         if let items {
+            guard board.changeCount == own else { throw Issue.changed }
             guard board.writeObjects(items) else { throw board.changeCount == own ? Issue.write : Issue.changed }
         } else {
             for flavor in value.items[0] {

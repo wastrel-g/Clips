@@ -37,9 +37,15 @@ If you’re running 1.1.0 or earlier and may need to roll back, back up your clo
 
 Allow clipboard reading if macOS asks. To set up [automatic paste](docs/README.en.md#automatic-paste), go to **General** in Clips, turn on **Paste automatically after selection** and click **Set up automatic paste**. You can always paste manually with <kbd>⌘V</kbd>.
 
-The app and installer are signed locally without a Developer ID certificate or Apple notarization. See [Apple’s guidance on unverified apps](https://support.apple.com/guide/mac-help/mh40616/mac) if macOS displays a warning. The [release page](https://github.com/wastrel-g/Clips/releases/tag/v1.1.4) includes SHA-256 checksums and a standalone app archive.
+The app and installer are signed locally without a Developer ID certificate or Apple notarization. See [Apple’s guidance on unverified apps](https://support.apple.com/guide/mac-help/mh40616/mac) if macOS displays a warning. The [release page](https://github.com/wastrel-g/Clips/releases/tag/v1.1.5) includes SHA-256 checksums and a standalone app archive.
 
-## What’s new in 1.1.4
+## What’s new in 1.1.5
+
+Clips adapts its checks during a burst of copies. It keeps each item’s source when a group comes from several apps and discards an incomplete group. Two copies that replace one another between checks can still leave only the last item in history.
+
+The history menu can reuse an unchanged list. Search checks large text in blocks and still looks past the preview. Editing an individual snippet in a large folder can save just that change. If many images arrive at once, Clips queues the remaining previews by entry ID and checks that each copy is still current before processing it.
+
+## Previously in 1.1.4
 
 On a new installation, Clips accepts up to 64 MiB per copy. Existing limits stay in place. With automatic paste enabled, press **F8** on a history result to paste and delete. If Clips cannot verify the insertion, it keeps the entry for confirmation. You can undo eligible deletions for ten seconds. See the [guide](docs/README.en.md#local-storage) for storage and idle polling.
 

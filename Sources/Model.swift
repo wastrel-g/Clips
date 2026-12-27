@@ -203,7 +203,8 @@ struct Preferences: Codable, Equatable {
     ]
     var inlineCount = 10
     var folderSize = 10
-    var titleLength = 42
+    static let defaultTitleLength = 42
+    var titleLength = Self.defaultTitleLength
     var tooltips = true
     var tipLength = 200
     var icons = false
@@ -280,6 +281,8 @@ struct Flavor: Codable, Equatable {
 struct Payload: Codable, Equatable {
     var items: [[Flavor]]
     var source: String?
+    // Absent for legacy and single-origin copies. Order matches items exactly.
+    var itemSources: [String]?
     var concealed: Bool
     var remote: Bool
 
@@ -292,6 +295,34 @@ struct Payload: Codable, Equatable {
     init(text: String, concealed: Bool = false) {
         self.init([[Flavor("public.utf8-plain-text", Data(text.utf8))]], concealed: concealed)
     }
+    func source(at index: Int) -> String? {
+        guard let itemSources, itemSources.indices.contains(index) else { return source }
+        return itemSources[index]
+    }
+
+    // Also used by the portable archive. A prefix is not an identity:
+    // two different sources can share all their initial characters.
+    static let sourceByteLimit = 1024
+    var validSources: Bool {
+        guard let itemSources else { return true }
+        return items.count > 1 && itemSources.count == items.count
+            && itemSources.allSatisfy { $0.utf8.count <= Self.sourceByteLimit }
+    }
+
+    // A duplicate may reuse an encrypted body only if the pasteboard
+    // representations, including the original UTF-8 markers, are identical.
+    func matchesStoredBody(_ other: Payload) -> Bool {
+        guard self == other, (source ?? "").utf8.elementsEqual((other.source ?? "").utf8) else { return false }
+        if let itemSources, let prior = other.itemSources {
+            return zip(itemSources, prior).allSatisfy { $0.utf8.elementsEqual($1.utf8) }
+        }
+        return true
+    }
+
+    func isExcluded(by prefs: Preferences) -> Bool {
+        prefs.excludes(source) || itemSources?.contains(where: prefs.excludes) == true
+    }
+
     /// Per-copy limits count the bytes of all accepted representations, without storage overhead.
     var byteCount: Int { items.reduce(0) { $0 + $1.reduce(0) { $0 + $1.bytes.count } } }
     var fingerprint: Data {
@@ -372,8 +403,28 @@ struct SearchWords {
         return terms
     }
 
+    // Width and diacritic folding are identities only on this fast path.
+    // Test the whole UTF-8 buffer, including the last partial word.
+    private static func ascii(_ buffer: UnsafeBufferPointer<UInt8>) -> Bool {
+        let raw = UnsafeRawBufferPointer(buffer)
+        var i = 0
+        while i + 8 <= raw.count {
+            let block = raw.loadUnaligned(fromByteOffset: i, as: UInt64.self)
+            guard block & 0x8080_8080_8080_8080 == 0 else { return false }
+            i += 8
+        }
+        while i < raw.count {
+            if raw[i] >= 128 { return false }
+            i += 1
+        }
+        return true
+    }
+
     static func normalize(_ text: String) -> Data {
-        Data(text.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: nil).utf8)
+        var copy = text
+        if copy.withUTF8(ascii) { return Data(copy.lowercased().utf8) }
+        return Data(
+            text.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: nil).utf8)
     }
 
     // Localized matching also handles compatibility forms (e.g. ① and 1), combining
@@ -413,6 +464,7 @@ struct Clip: Identifiable, Codable, Equatable {
     var kind: Kind
     var hidden: Bool
     var source: String?
+    var additionalSources: [String]?
     var thumbnail: Data?
     var recognized: String?
     var ocrBytes: Int?
@@ -444,7 +496,7 @@ struct Clip: Identifiable, Codable, Equatable {
     var formats: [Kind]?
     private(set) var searchIndex: Data?
     private var firstLine: String?
-    private(set) var shortTitle: String?
+    private var defaultTitle: String?
     var supportsPlain: Bool { offersPlain ?? [.text, .rtf, .url].contains(kind) }
     var searchBody: String {
         [title, indexedText, address, recognized, source].compactMap { $0 }.joined(separator: "\n")
@@ -455,7 +507,12 @@ struct Clip: Identifiable, Codable, Equatable {
         return "\(count) " + (groupKinds ?? [kind]).map(\.name).joined(separator: ", ")
     }
 
+    func isExcluded(by prefs: Preferences) -> Bool {
+        prefs.excludes(source) || additionalSources?.contains(where: prefs.excludes) == true
+    }
+
     mutating func indexPayload(_ payload: Payload) {
+        additionalSources = payload.itemSources.map { Set($0).filter { $0 != source }.sorted() }
         guard !hidden else { return }
         let info = payload.indexDetails
         title = info.title
@@ -471,7 +528,8 @@ struct Clip: Identifiable, Codable, Equatable {
         imageItems = images.isEmpty ? nil : images
     }
     private enum CodingKeys: String, CodingKey {
-        case id, created, lastUse, date, digest, size, title, kind, hidden, source, thumbnail, recognized
+        case id, created, lastUse, date, digest, size, title, kind, hidden, source, additionalSources, thumbnail,
+            recognized
         case copiedAt, pinnedAt, copyID, imageRevision, imageItems, scannedImages, objectCount, offersPlain, address,
             indexedText, ocrBytes, textContinues, tags, collections,
             groupKinds, formats
@@ -480,6 +538,8 @@ struct Clip: Identifiable, Codable, Equatable {
     mutating func prepareSearch() {
         guard !hidden else {
             searchIndex = nil
+            firstLine = nil
+            defaultTitle = nil
             return
         }
         if textContinues == nil {
@@ -490,7 +550,9 @@ struct Clip: Identifiable, Codable, Equatable {
         }
         searchIndex = SearchWords.normalize(searchBody)
         firstLine = Self.line(title)
-        shortTitle = firstLine?.shortened(160)
+        // The panel commonly displays the same rows after each keystroke.
+        // Keep only the rendered default beside the original first line.
+        defaultTitle = firstLine?.clipped(Preferences.defaultTitleLength)
     }
     private static func line(_ value: String) -> String? {
         // A whole single-line title can share the original string. Avoid
@@ -510,6 +572,10 @@ struct Clip: Identifiable, Codable, Equatable {
         if searchIndex != nil { return kind.name }
         return Self.line(title) ?? kind.name
     }
+    func displayTitle(_ length: Int) -> String {
+        if !hidden, length == Preferences.defaultTitleLength, let defaultTitle { return defaultTitle }
+        return label.clipped(length)
+    }
     var icon: String { hidden ? "lock" : kind.symbol }
     func matches(_ words: SearchWords) -> Bool {
         var cache = [Kind: [SearchWords.Word]]()
@@ -519,7 +585,11 @@ struct Clip: Identifiable, Codable, Equatable {
     func matches(_ words: SearchWords, kinds: inout [Kind: [SearchWords.Word]]) -> Bool {
         guard !words.parts.isEmpty else { return true }
         guard !hidden else { return false }
-        let terms = words.terms(for: kind, cache: &kinds)
+        return matchesTerms(words.terms(for: kind, cache: &kinds))
+    }
+
+    func matchesTerms(_ terms: [SearchWords.Word]) -> Bool {
+        guard !hidden else { return false }
         let body = searchIndex ?? SearchWords.normalize(searchBody)
         return terms.allSatisfy { body.containsSearchBytes($0.folded) }
     }

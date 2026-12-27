@@ -9,7 +9,7 @@ extension Media {
         private let files: [String: FileStamp]
         init?(_ payload: Payload, prefs: Preferences) {
             guard !payload.concealed, prefs.enabled.contains(.image), prefs.ocr || prefs.thumbnails,
-                !prefs.excludes(payload.source), !(prefs.excludeRemote && payload.remote)
+                !payload.isExcluded(by: prefs), !(prefs.excludeRemote && payload.remote)
             else { return nil }
             var hash = SHA256()
             var stamps = [String: FileStamp]()
@@ -84,14 +84,61 @@ final class MediaWork {
     private var requests = [Data: Request]()
     private var order = [Data]()
     private var running = false
-    var pending: Int { requests.count }
-    var pendingCopies: Int { requests.values.reduce(0) { $0 + $1.members.count } }
+    // Keep only identifiers and revision hashes beyond the decoder window.
+    // Re-open a complete, authenticated original on the store queue, checking
+    // the capture and file identity again before allowing any later work.
+    private struct Deferred: Sendable {
+        let capture: UUID
+        let revision: Data
+        let force: Bool
+    }
+    private var deferred = [Deferred]()
+    private var reloading: Deferred?
+    var readyCount: Int { requests.count }
+    var pending: Int { requests.count + deferred.count + (reloading == nil ? 0 : 1) }
+    var pendingCopies: Int {
+        requests.values.reduce(deferred.count + (reloading == nil ? 0 : 1)) { $0 + $1.members.count }
+    }
+
+    private func retry(_ session: Session) {
+        guard !deferred.isEmpty, reloading == nil, !session.blocked else { return }
+        let job = deferred.removeFirst()
+        reloading = job
+        let prefs = session.prefs
+        let token = ticket
+        session.store.perform(
+            { lib -> Media.Input? in
+                guard token.valid, let clip = lib.records.first(where: { $0.captureID == job.capture }),
+                    clip.canGroup(prefs)
+                else { return nil }
+                let body = try lib.payload(clip.id)
+                guard token.valid, let input = Media.Input(body, prefs: prefs), input.revision == job.revision
+                else { return nil }
+                return input
+            },
+            completion: { [weak self, weak session] result in
+                guard let self, let session, token.valid else { return }
+                self.reloading = nil
+                defer { self.processNext(session) }
+                do {
+                    guard !session.blocked, let input = try result.get(),
+                        let clip = session.history.first(where: { $0.captureID == job.capture })
+                    else {
+                        if job.force && !session.blocked { session.report(Issue.changed) }
+                        return
+                    }
+                    self.schedule(input, for: clip, in: session, force: job.force)
+                } catch { session.report(error) }
+            })
+    }
 
     func cancel() {
         ticket.cancel()
         ticket = Ticket()
         requests.removeAll()
         order.removeAll()
+        reloading = nil
+        deferred.removeAll()
     }
 
     func schedule(_ input: Media.Input, for clip: Clip, in session: Session, force: Bool = false) {
@@ -101,8 +148,9 @@ final class MediaWork {
         else { return }
         // A single repeated image can outlive many generations of a short
         // history while Vision is busy. Drop evicted members as well as jobs.
-        if pendingCopies >= session.prefs.maxItems || pending >= 64 {
+        if pendingCopies >= session.prefs.maxItems || readyCount >= 64 {
             let live = Set(session.history.map(\.captureID))
+            deferred.removeAll { !live.contains($0.capture) }
             let active = running ? order.first : nil
             for key in order {
                 guard let members = requests[key]?.members else { continue }
@@ -117,8 +165,14 @@ final class MediaWork {
         }
         let key = input.revision
         if requests[key] == nil {
-            guard pending < 64 else {
-                session.notify(tr("media.deferred"))
+            guard readyCount < 64 else {
+                let job = Deferred(capture: clip.captureID, revision: key, force: force)
+                if let index = deferred.firstIndex(where: { $0.capture == job.capture }) {
+                    if force { deferred[index] = job }
+                } else {
+                    if deferred.isEmpty { session.notify(tr("media.deferred")) }
+                    deferred.append(job)
+                }
                 return
             }
             requests[key] = Request(input: input, members: [:], force: force)
@@ -130,7 +184,11 @@ final class MediaWork {
     }
 
     private func processNext(_ session: Session) {
-        guard !running, let key = order.first, let work = requests[key] else { return }
+        guard !running else { return }
+        guard let key = order.first, let work = requests[key] else {
+            retry(session)
+            return
+        }
         running = true
         let store = session.store
         let p = session.prefs

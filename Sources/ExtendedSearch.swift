@@ -107,7 +107,17 @@ final class ExtendedSearch: Sendable {
             var previous = Data()
             while start < field.endIndex {
                 try Task.checkCancellation()
-                let end = field.index(start, offsetBy: 16384, limitedBy: field.endIndex) ?? field.endIndex
+                // Jump by byte count only if it lands on a Character boundary.
+                // Otherwise count whole graphemes as before, including CRLF,
+                // combining sequences and multi-scalar emoji.
+                let end: String.Index
+                if let step = field.utf8.index(start, offsetBy: 65536, limitedBy: field.endIndex) {
+                    end =
+                        step.samePosition(in: field)
+                        ?? field.index(start, offsetBy: 16384, limitedBy: field.endIndex) ?? field.endIndex
+                } else {
+                    end = field.endIndex
+                }
                 let block = SearchWords.normalize(String(field[start..<end]))
                 if cacheable && normalized.count + block.count + 1 <= available {
                     normalized.append(block)

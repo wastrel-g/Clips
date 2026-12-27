@@ -59,6 +59,10 @@ struct InstallPayload {
         guard renamex_np(source.path, destination.path, UInt32(RENAME_EXCL)) == 0 else {
             if errno == EEXIST { throw InstallIssue.occupied }
             if errno == EACCES || errno == EPERM { throw InstallIssue.permission }
+            #if INSTALLER_TEST
+                let code = errno
+                print("Installer result rename", NSPOSIXErrorDomain, code)
+            #endif
             throw InstallIssue.copy
         }
         return destination

@@ -331,6 +331,7 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
     private var directionConstraints = [NSLayoutConstraint]()
     private var suggestion: String?
     private var searchRevision = 0
+    private var lastQueryTime: UInt64?
     private var deferredKeys: Set<KeyMod>?
     private var emptyAction: String?
     private var awaitingCapture = false
@@ -612,6 +613,7 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
         awaitingCapture = false
         deferredKeys = nil
         searchRevision += 1
+        lastQueryTime = nil
         defer { hiding = false }
         if let clickMonitor {
             NSEvent.removeMonitor(clickMonitor)
@@ -745,6 +747,9 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
         table.setAccessibilityLabel(tr("results"))
         searchRevision += 1
         let revision = searchRevision
+        let now = DispatchTime.now().uptimeNanoseconds
+        let gap = (queryTask != nil || extendedTask != nil) ? lastQueryTime.map { now &- $0 } : nil
+        lastQueryTime = term.isEmpty ? nil : now
         queryTask?.cancel()
         extendedTask?.cancel()
         extendedTask = nil
@@ -778,17 +783,38 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
                 else { return }
                 self.queryTask = nil
                 self.present(rows, keep: keep)
-                self.searchTail(snapshot, rows, revision: revision, query: term, composing: composing)
+                self.searchTail(snapshot, rows, revision: revision, query: term, composing: composing, gap: gap)
             }
         } else {
             let first = find()
             present(first, keep: keep)
-            searchTail(snapshot, first, revision: revision, query: term, composing: composing)
+            searchTail(snapshot, first, revision: revision, query: term, composing: composing, gap: gap)
         }
     }
 
+    // Give small, bounded searches an earlier start. Larger histories
+    // retain the full debounce before reading any encrypted bodies.
+    nonisolated static func tailDelay(_ clips: [Clip], query: String, gap: UInt64?) -> UInt64 {
+        guard !query.dropFirst().isEmpty else { return 80_000_000 }
+        var remaining = 2 * mebibyte
+        var count = 0
+        for clip in clips where clip.needsFullSearch {
+            count += 1
+            guard count <= 8, clip.size >= 0, clip.size <= remaining else { return 80_000_000 }
+            remaining -= clip.size
+            if let bytes = clip.ocrBytes {
+                guard bytes >= 0, bytes <= remaining else { return 80_000_000 }
+                remaining -= bytes
+            }
+        }
+        // Avoid repeatedly starting a full search just before another
+        // character arrives, even if a series of edits is still in progress.
+        let margin = min(gap ?? 0, 60_000_000) + 20_000_000
+        return max(40_000_000, margin)
+    }
+
     private func searchTail(
-        _ snapshot: SearchSnapshot, _ first: SearchResult, revision: Int, query: String, composing: Bool
+        _ snapshot: SearchSnapshot, _ first: SearchResult, revision: Int, query: String, composing: Bool, gap: UInt64?
     ) {
         guard !composing, revision == searchRevision, !query.isEmpty, !session.protectedSession,
             scope == .history || scope == .main, snapshot.history.contains(where: \.needsFullSearch)
@@ -801,7 +827,10 @@ final class SearchPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
         extendedTask = Task { [weak self] in
             do {
                 try Task.checkCancellation()
-                if !search.ready(snapshot.history) { try await Task.sleep(nanoseconds: 80_000_000) }
+                if !search.ready(snapshot.history) {
+                    try await Task.sleep(nanoseconds: Self.tailDelay(snapshot.history, query: query, gap: gap))
+                    try Task.checkCancellation()
+                }
                 let worker = Task.detached(priority: .utility) {
                     try search.search(
                         snapshot, scope: scope, query: query, filter: filter, selecting: selecting, store: store,
